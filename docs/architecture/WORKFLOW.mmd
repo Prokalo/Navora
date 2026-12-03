@@ -1,0 +1,108 @@
+%% Navora — Agentic Factory | Workflow v0.6 (proposed revision label)
+%% v0.5 blueprint + human resolutions D01–D05
+%% SDD + RPI | Adaptive execution | Initial attempt + max 2 automatic retries per spec
+%% See ARCHITECTURE.md for remaining open decisions and retry scope notes.
+flowchart TD
+    HUMAN_REQUEST["Human task"]
+    HUMAN_REQUEST --> ENTRY{"Trivial task handled directly?"}
+    subgraph OUTSIDE["L0 — Outside Navora"]
+        direction TB
+        CLI["Direct coding tool (Claude Code / Codex)"] --> VERIFY["Verify result; no factory spec, research or plan"]
+    end
+    ENTRY -->|YES| CLI
+    ENTRY -->|NO| SPEC
+
+    subgraph ORCH["1. Adaptive Orchestration"]
+        direction TB
+        SPEC["Input Spec (spec.md)"] --> ORCHESTRATOR["Orchestrator: assess complexity, risk and dependencies"]
+        ORCHESTRATOR --> L1["L1 · Simple (0–49%)"]
+        ORCHESTRATOR --> L2["L2 · Complex (50–74%)"]
+        ORCHESTRATOR --> L3["L3 · Highly complex (75–100%)"]
+        L2 --> RESEARCH2["Researcher"] --> RESEARCH_DOC["research.md"] --> PLAN2["Planner"] --> PLAN_DOC["plan.md"]
+        L3 --> RESEARCH3["Researcher"] --> PLAN3["Planner"] --> DECOMPOSE["Decompose (sub-specs)"] --> PARALLEL["Parallel L1/L2 sub-pipelines; separate child branches"]
+    end
+
+    subgraph CHILD["2A. L3 child pipeline (one per sub-spec, in parallel)"]
+        direction TB
+        CHILD_ROUTE{"Child complexity (L1 / L2)?"}
+        CHILD_ROUTE -->|L1| CHILD_BUILDER["Builder (child branch)"]
+        CHILD_ROUTE -->|L2| CHILD_RPI["Researcher → research.md → Planner → plan.md"] --> CHILD_BUILDER
+        CHILD_BUILDER --> CHILD_REVIEWER["Reviewer (code and sub-spec)"] --> CHILD_REVIEW_GATE{"Review pass?"}
+        CHILD_REVIEW_GATE -->|YES| CHILD_TESTS["Tests (unit / integration)"] --> CHILD_TEST_GATE{"Tests pass?"}
+        CHILD_TEST_GATE -->|YES| CHILD_READY["Child branch ready; no independent delivery PR"]
+        CHILD_REVIEW_GATE -->|NO| CHILD_REWORK["Child rework"]
+        CHILD_TEST_GATE -->|NO| CHILD_REWORK
+    end
+    PARALLEL --> CHILD_ROUTE
+    CHILD_READY --> JOIN{"All child branches ready?"}
+    JOIN -->|NO| WAIT["Wait for remaining children; blocked children cannot satisfy join"]
+    WAIT -. "Re-evaluate on child readiness" .-> JOIN
+    JOIN -->|YES| INTEGRATE["Integrate (parent): one atomic parent branch"]
+    INTEGRATE --> INTEGRATION_GATE{"Integration successful?"}
+    INTEGRATION_GATE -->|NO| DIAGNOSE_CHILD["Analyze integration failure; identify affected child branches"]
+    DIAGNOSE_CHILD -->|Affected children identified| CHILD_REWORK
+    %% Diagnosis algorithm and unattributable integration failure handling remain open (D03).
+    %% Affected children must pass review and tests again before rejoining parent integration.
+
+    subgraph PIPE["2B. Standalone spec / integrated parent delivery pipeline"]
+        direction TB
+        BUILDER["Builder (standalone or parent rework)"] --> REVIEWER["Reviewer (code and spec)"] --> REVIEW_GATE{"Review pass?"}
+        REVIEW_GATE -->|YES| TESTS["Tests (unit / integration)"] --> TEST_GATE{"Tests pass?"}
+        TEST_GATE -->|YES| CONTROLLER["Delivery Controller: commit, push, create/update PR; L3 parent only"]
+        CONTROLLER --> GREPTILE["Greptile PR Review"] --> CI["CI + Conflict Check"] --> PREMERGE_GATE{"All pre-merge checks pass?"}
+        PREMERGE_GATE -->|YES| APPROVAL["Human Approval (required)"] --> APPROVAL_GATE{"Approved?"}
+        APPROVAL_GATE -->|YES| MERGE["Merge to main"] --> MERGE_GATE{"Merge success?"}
+        MERGE_GATE -->|YES| DEPLOY["Auto Deploy"] --> DEPLOY_GATE{"Deploy success?"}
+        DEPLOY_GATE -->|YES| DONE["Done (deployed)"]
+        DEPLOY_GATE -->|NO| PROD_ESCALATE["Escalate to Human (production failure); no autonomous production changes"]
+        REVIEW_GATE -->|NO| REWORK_REVIEW["Rework: review"]
+        TEST_GATE -->|NO| REWORK_TEST["Rework: tests"]
+        PREMERGE_GATE -->|NO| REWORK_PR["Rework: PR / pre-merge checks"]
+        APPROVAL_GATE -->|NO| REWORK_APPROVAL["Rework: approval rejection"]
+        MERGE_GATE -->|NO| REWORK_MERGE["Rework: merge"]
+    end
+    L1 --> BUILDER
+    PLAN_DOC --> BUILDER
+    INTEGRATION_GATE -->|YES| TESTS
+
+    subgraph RETRY["3. Shared Retry and Escalation (initial + 2 retries)"]
+        direction TB
+        SHARED["Rework: retain failing scope and shared retry count"] --> RETRY_GATE{"Fewer than 2 automatic retries used?"}
+        RETRY_GATE -->|YES| INCREMENT["Authorize retry; increment count once"] --> RETRY_SCOPE{"Failing scope?"}
+        RETRY_GATE -->|NO| HUMAN_ESCALATE["Notify human; pause affected execution; stop automatic retries"]
+        HUMAN_ESCALATE --> HUMAN_DECISION{"Human decision (required; D05)"}
+        HUMAN_DECISION -->|Return to Builder| HUMAN_RESUME["Record human instructions and explicitly authorized additional retry budget"]
+        HUMAN_DECISION -->|Revise spec and replan| HUMAN_REPLAN["Record decision; revise affected spec and replan"]
+        HUMAN_REPLAN --> REPLAN_RESUME["Resume implementation only after replanning; exact re-entry and accounting TBD"]
+        HUMAN_DECISION -->|Cancel execution| HUMAN_CANCEL["Record decision; cancel affected execution"]
+    end
+    CHILD_REWORK --> SHARED
+    REWORK_REVIEW --> SHARED
+    REWORK_TEST --> SHARED
+    REWORK_PR --> SHARED
+    REWORK_APPROVAL --> SHARED
+    REWORK_MERGE --> SHARED
+    RETRY_SCOPE -->|Child| CHILD_BUILDER
+    RETRY_SCOPE -->|Standalone or parent| BUILDER
+    HUMAN_RESUME --> RETRY_SCOPE
+    %% Human-authorized continuation does not reset the original automatic budget.
+    %% D05 notification, persistence, additional-budget mechanics, revised-spec re-entry and cancellation propagation remain open.
+    %% Production failure never enters the automatic rework loop.
+    %% Aggregate parent retry accounting remains open (D04).
+
+    subgraph ARTIFACTS["RPI Artifacts (logical chain; adaptive by complexity)"]
+        direction LR
+        ART_SPEC["spec.md"] --> ART_RESEARCH["research.md"] --> ART_PLAN["plan.md"] --> ART_PR["PR + execution report"]
+    end
+
+    classDef rework fill:#fff3dd,stroke:#b7791f,color:#222;
+    classDef success fill:#e7f5e5,stroke:#39834b,color:#222;
+    classDef production fill:#fce8e8,stroke:#b33a3a,color:#222;
+    classDef human fill:#fff3dd,stroke:#b7791f,color:#222;
+    classDef pending fill:#f0f0f0,stroke:#777,stroke-dasharray:5 3,color:#222;
+    class CHILD_REWORK,REWORK_REVIEW,REWORK_TEST,REWORK_PR,REWORK_APPROVAL,REWORK_MERGE,SHARED,INCREMENT rework;
+    class DONE success;
+    class PROD_ESCALATE production;
+    class HUMAN_ESCALATE,HUMAN_DECISION,HUMAN_RESUME,HUMAN_REPLAN,HUMAN_CANCEL,APPROVAL human;
+    class REPLAN_RESUME pending;
+    class DIAGNOSE_CHILD rework;
