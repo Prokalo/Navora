@@ -22,7 +22,6 @@ from pydantic_settings.sources import DotEnvSettingsSource, EnvSettingsSource
 NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 PositiveSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)]
 Temperature = Annotated[float, Field(ge=0, allow_inf_nan=False, strict=True)]
-TopP = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False, strict=True)]
 
 
 def _repository_path(value: Any) -> Any:
@@ -71,7 +70,6 @@ class AgentConfig(ConfigModel):
     agent_model: NonEmptyString | None = None
     agent_temperature: Temperature | None = None
     agent_reasoning: JsonValue = None
-    agent_top_p: TopP | None = None
 
 
 class SecurityConfig(ConfigModel):
