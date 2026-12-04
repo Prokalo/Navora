@@ -1,17 +1,22 @@
 # Navora
 
-Navora's foundation defines configuration, execution identity and state, typed
-agent handoffs, and SQLite storage for checkpoints, events, and notifications.
+Navora is an agentic software factory under development. Its current foundation
+defines typed agent handoffs and execution state, and uses SQLite to persist
+checkpoint references, events, and pending notifications.
 
-Run the local demo with `uv run python -m navora.demo`. It invokes five fake
-agents, reopens a temporary SQLite database, reconstructs task rows, and sends
-one clarification request through a fake notification adapter.
+## Run locally
 
-Run the test suite with `uv run pytest`. To configure a target, set
-`project_name` and `repository_path` in `navora.toml`. Use `.env.example` as
-a reference for provider credential names.
+Requires Python 3.14+ and [uv](https://docs.astral.sh/uv/).
 
-The runtime supplies a checkpoint verifier to the SQLite store. The LangGraph
-adapter checks an exact checkpoint reference, and dependent execution requires
-an explicit external-operation reconciliation check. Notification adapters
-acknowledge delivery and deduplicate replays using the event ID.
+```sh
+uv run python -m navora.demo
+uv run pytest
+```
+
+The demo runs offline with five fake agents, a temporary SQLite database, and a
+fake notification adapter. It prints task status recovered from the database.
+
+## Configure a target
+
+Set `project_name` and `repository_path` in `navora.toml`. The demo runs without
+a target or provider credentials.
