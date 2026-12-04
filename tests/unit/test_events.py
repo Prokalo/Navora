@@ -17,6 +17,6 @@ def test_event_round_trip_and_scope():
     with pytest.raises(ValidationError):
         replay.event_id = uuid4()
     for fields in ({"execution_id": uuid4()}, {"timestamp": datetime.now()},
-                   {"payload": {"task_id": uuid4()}}, {"event_type": "run.completed"}):
+                   {"payload": {"task_id": uuid4()}}, {"event_type": "run.completed"}, {"event_type": []}):
         with pytest.raises(ValidationError):
             Event.model_validate({**event.model_dump(), **fields})

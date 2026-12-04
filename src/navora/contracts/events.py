@@ -195,10 +195,12 @@ class Event(Record):
     @model_validator(mode="before")
     @classmethod
     def parse_payload(cls, value):
-        if isinstance(value, dict) and value.get("event_type") in PAYLOAD_TYPES:
-            schema = PAYLOAD_TYPES[value["event_type"]]
-            if isinstance(value.get("payload"), dict):
-                return {**value, "payload": schema.model_validate(value["payload"])}
+        if isinstance(value, dict):
+            event_type = value.get("event_type")
+            if isinstance(event_type, str) and event_type in PAYLOAD_TYPES:
+                schema = PAYLOAD_TYPES[event_type]
+                if isinstance(value.get("payload"), dict):
+                    return {**value, "payload": schema.model_validate(value["payload"])}
         return value
 
     @model_validator(mode="after")
