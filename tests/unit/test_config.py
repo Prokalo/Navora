@@ -57,7 +57,6 @@ def test_precedence_and_per_role_settings(monkeypatch):
     assert load_config().agents["builder"].agent_model == "dotenv"
 
     monkeypatch.setenv("NAVORA_AGENTS__BUILDER__AGENT_MODEL", "env")
-    monkeypatch.setenv("NAVORA_AGENTS__BUILDER__AGENT_TOP_P", "0.8")
     monkeypatch.setenv("NAVORA_EXECUTION__EXECUTION_TIMEOUT", "2.5")
     assert load_config().agents["builder"].agent_model == "env"
 
@@ -69,7 +68,6 @@ def test_precedence_and_per_role_settings(monkeypatch):
         "agent_model": "override",
         "agent_temperature": 0.2,
         "agent_reasoning": {"budget": 600},
-        "agent_top_p": 0.8,
     }
     assert config.agents["reviewer"].model_dump(exclude_none=True) == {"agent_model": "review-model"}
     assert "placeholder-test-value" not in config.model_dump_json()
@@ -130,11 +128,6 @@ def test_fixed_environment_values_require_the_expected_type(monkeypatch, variabl
         ("agent_temperature", float("inf")),
         ("agent_temperature", float("nan")),
         ("agent_temperature", True),
-        ("agent_top_p", -0.01),
-        ("agent_top_p", 1.01),
-        ("agent_top_p", float("-inf")),
-        ("agent_top_p", float("nan")),
-        ("agent_top_p", "0.5"),
     ],
 )
 def test_invalid_sampling_settings(field, bad):
@@ -142,13 +135,14 @@ def test_invalid_sampling_settings(field, bad):
         load_config(overrides={"agents": {"builder": {field: bad}}})
 
 
-@pytest.mark.parametrize("top_p", [0, 1])
-def test_sampling_boundaries(top_p):
-    config = load_config(
-        overrides={"agents": {"builder": {"agent_temperature": 0, "agent_top_p": top_p}}}
-    )
-    assert config.agents["builder"].agent_top_p == top_p
+def test_sampling_boundaries():
+    config = load_config(overrides={"agents": {"builder": {"agent_temperature": 0}}})
     assert config.agents["builder"].agent_temperature == 0
+
+
+def test_removed_top_p_is_rejected():
+    with pytest.raises(ConfigurationError, match="Unknown setting"):
+        load_config(overrides={"agents": {"builder": {"agent_top_p": 0.5}}})
 
 
 @pytest.mark.parametrize(
