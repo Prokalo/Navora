@@ -6,10 +6,12 @@ from uuid import uuid4
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.base import empty_checkpoint
+from pydantic import ValidationError
 
 from navora.contracts.agent import AgentResult, ReviewerOutput
 from navora.contracts.events import (
-    ApprovalRequired, Destination, Dispatcher, Event, InputRequired, InterventionRequired, Lifecycle,
+    AgentStarted, ApprovalRequired, Destination, Dispatcher, Event, EventType, InputRequired,
+    InterventionRequired, Lifecycle, UsageUpdated,
 )
 from navora.contracts.identity import ExecutionIdentity
 from navora.contracts.monitor import aggregate_usage, project_tasks
@@ -245,3 +247,87 @@ def test_real_langgraph_checkpoint_reference():
     verifier = langgraph_checkpoint_verifier(saver)
     assert verifier(CheckpointLink(thread_id="test", checkpoint_id=checkpoint["id"]))
     assert not verifier(CheckpointLink(thread_id="wrong", checkpoint_id=checkpoint["id"]))
+
+
+def test_agent_events_require_a_correlated_invocation(storage):
+    checkpoint, store, _ = storage
+    root = checkpoint.specs[0]
+    child = SpecState(
+        spec_id=uuid4(), parent_spec_id=root.spec_id, spec_name="Child scope",
+        complexity="L1", current_stage="BUILD", status="PENDING",
+    )
+    root = root.model_copy(update={"complexity": "L3", "child_spec_ids": (child.spec_id,)})
+    checkpoint = checkpoint.model_copy(update={"specs": (root, child)})
+    store.save_checkpoint(checkpoint)
+    invocation = checkpoint.executions[-1]
+    fields = {
+        "event_type": EventType.AGENT_STARTED, "run_id": checkpoint.run.run_id,
+        "spec_id": root.spec_id, "execution_id": invocation.execution_id, "timestamp": NOW,
+        "payload": AgentStarted(agent_role=invocation.agent_role, task_id=invocation.task_id),
+    }
+    for changes in (
+        {"execution_id": uuid4()},
+        {"spec_id": child.spec_id},
+        {"payload": AgentStarted(agent_role="builder", task_id=invocation.task_id)},
+        {"payload": AgentStarted(agent_role=invocation.agent_role, task_id=uuid4())},
+    ):
+        with pytest.raises(ValueError, match="invocation"):
+            store.append_event(Publication(event=Event.emit(**(fields | changes))))
+    assert store.events(checkpoint.run.run_id) == ()
+    assert store.append_event(Publication(event=Event.emit(**fields))).sequence_number == 1
+
+
+def test_automatic_retries_survive_each_restart_and_cannot_reset(storage):
+    checkpoint, store, links = storage
+    run_id = checkpoint.run.run_id
+
+    def at_retry(count):
+        spec = SpecState.model_validate({**checkpoint.specs[0].model_dump(), "retries_used": count})
+        return checkpoint.model_copy(update={"specs": (spec,)})
+
+    for count in range(3):
+        saved = store.save_checkpoint(at_retry(count), expected_revision=count)
+        store = SQLiteStore(store.path, links.__contains__)
+        assert store.load_checkpoint(run_id) == saved
+        assert store.load_checkpoint(run_id).checkpoint.specs[0].retries_used == count
+
+    with pytest.raises(ValueError, match="automatic retry change"):
+        store.save_checkpoint(at_retry(0), expected_revision=3)
+    with pytest.raises(ValidationError, match="retries_used"):
+        at_retry(3)
+    assert store.load_checkpoint(run_id) == saved
+
+
+def test_usage_event_replay_preserves_final_corrected_total(storage):
+    checkpoint, store, links = storage
+    store.save_checkpoint(checkpoint)
+    invocation = checkpoint.executions[-1]
+    run_id = checkpoint.run.run_id
+
+    def publish(**usage):
+        event = Event.emit(
+            event_type=EventType.AGENT_USAGE_UPDATED, run_id=run_id,
+            spec_id=checkpoint.run.root_spec_id, execution_id=invocation.execution_id,
+            timestamp=NOW, payload=UsageUpdated(**usage),
+        )
+        return store.append_event(Publication(event=event))
+
+    partial = publish(input_tokens=8, total_tokens=12, usage_status="PARTIAL")
+    final = publish(input_tokens=8, output_tokens=2, total_tokens=10, usage_status="FINAL")
+    reopened = SQLiteStore(store.path, links.__contains__)
+    assert reopened.append_event(Publication(event=partial)) == partial
+    assert reopened.append_event(Publication(event=final)) == final
+    history = reopened.events(run_id)
+    assert history == (partial, final)
+
+    # A replaying consumer keeps the highest recorded sequence per invocation.
+    latest = {}
+    for event in (final, *history, partial):
+        previous = latest.get(event.execution_id)
+        if previous is None or event.sequence_number > previous.sequence_number:
+            latest[event.execution_id] = event
+    metrics = Metrics.model_validate(latest[invocation.execution_id].payload.model_dump())
+    assert metrics.usage_status == "FINAL"
+    assert metrics.total_tokens == 10
+    updated_invocation = invocation.model_copy(update={"metrics": metrics})
+    assert aggregate_usage((checkpoint.executions[0], updated_invocation)).total_tokens == 15
