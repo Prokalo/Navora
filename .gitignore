@@ -1,2 +1,3 @@
-# Source Truth info 
 specs/
+.env
+__pycache__/

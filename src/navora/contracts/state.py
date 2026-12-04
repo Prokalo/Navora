@@ -1,0 +1,297 @@
+"""Durable state and lightweight planning records."""
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Annotated, Literal, Self
+
+from pydantic import UUID4, AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+from navora.config import NonEmptyString
+
+Timestamp = Annotated[AwareDatetime, AfterValidator(lambda value: value.astimezone(UTC))]
+Count = Annotated[int, Field(strict=True, ge=0)]
+Budget = Annotated[int, Field(strict=True, gt=0)]
+
+
+class Record(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True, revalidate_instances="always")
+
+
+class Status(StrEnum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    WAITING = "WAITING"
+    RETRYING = "RETRYING"
+    PAUSED = "PAUSED"
+    BLOCKED = "BLOCKED"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+TERMINAL = frozenset({Status.COMPLETED, Status.FAILED, Status.CANCELLED})
+
+
+class Stage(StrEnum):
+    ORCHESTRATE = "ORCHESTRATE"
+    RESEARCH = "RESEARCH"
+    PLAN = "PLAN"
+    DECOMPOSE = "DECOMPOSE"
+    BUILD = "BUILD"
+    REVIEW = "REVIEW"
+    TEST = "TEST"
+    INTEGRATE = "INTEGRATE"
+    DELIVER_PR = "DELIVER_PR"
+    GREPTILE_REVIEW = "GREPTILE_REVIEW"
+    CI_CONFLICT_CHECK = "CI_CONFLICT_CHECK"
+    HUMAN_APPROVAL = "HUMAN_APPROVAL"
+    MERGE = "MERGE"
+    DEPLOY = "DEPLOY"
+    DONE = "DONE"
+
+
+class Complexity(StrEnum):
+    L1 = "L1"
+    L2 = "L2"
+    L3 = "L3"
+
+
+class Role(StrEnum):
+    ORCHESTRATOR = "orchestrator"
+    RESEARCHER = "researcher"
+    PLANNER = "planner"
+    BUILDER = "builder"
+    REVIEWER = "reviewer"
+
+
+class UsageStatus(StrEnum):
+    UNAVAILABLE = "UNAVAILABLE"
+    PARTIAL = "PARTIAL"
+    FINAL = "FINAL"
+
+
+class Metrics(Record):
+    duration_ms: Count | None = None
+    input_tokens: Count | None = None
+    output_tokens: Count | None = None
+    total_tokens: Count | None = None
+    usage_status: UsageStatus = UsageStatus.UNAVAILABLE
+
+    @model_validator(mode="after")
+    def validate_usage(self) -> Self:
+        measured = any(value is not None for value in (
+            self.input_tokens, self.output_tokens, self.total_tokens
+        ))
+        if measured == (self.usage_status == UsageStatus.UNAVAILABLE):
+            raise ValueError("Usage status must reflect availability of reported counts")
+        return self
+
+
+class ExecutionError(Record):
+    code: NonEmptyString
+    message: NonEmptyString
+    kind: Literal["runtime", "invalid_output", "interrupted"]
+
+
+class RunState(Record):
+    project_id: UUID4
+    run_id: UUID4
+    status: Status
+    root_spec_id: UUID4
+    created_at: Timestamp
+    updated_at: Timestamp
+
+    @model_validator(mode="after")
+    def validate_dates(self) -> Self:
+        if self.updated_at < self.created_at:
+            raise ValueError("Run update cannot precede creation")
+        return self
+
+
+class SpecState(Record):
+    spec_id: UUID4
+    parent_spec_id: UUID4 | None = None
+    spec_name: NonEmptyString
+    complexity: Complexity
+    current_stage: Stage
+    status: Status
+    child_spec_ids: tuple[UUID4, ...] = ()
+    retries_used: Annotated[int, Field(strict=True, ge=0, le=2)] = 0
+    branch_name: NonEmptyString | None = None
+    artifact_refs: tuple[NonEmptyString, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_lineage(self) -> Self:
+        if self.spec_id == self.parent_spec_id or self.spec_id in self.child_spec_ids:
+            raise ValueError("Specification cannot be its own parent or child")
+        if self.parent_spec_id and (self.complexity == Complexity.L3 or self.child_spec_ids):
+            raise ValueError("Child specifications must be L1 or L2 leaves")
+        if self.child_spec_ids and self.complexity != Complexity.L3:
+            raise ValueError("Only L3 specifications can have children")
+        if self.parent_spec_id and self.current_stage in {
+            Stage.INTEGRATE, Stage.DELIVER_PR, Stage.GREPTILE_REVIEW,
+            Stage.CI_CONFLICT_CHECK, Stage.HUMAN_APPROVAL, Stage.MERGE, Stage.DEPLOY, Stage.DONE,
+        }:
+            raise ValueError("Child specifications belong to the pre-integration pipeline")
+        return self
+
+    @property
+    def ready_for_integration(self) -> bool:
+        return (
+            self.parent_spec_id is not None and self.branch_name is not None
+            and self.status == Status.COMPLETED and self.current_stage == Stage.TEST
+        )
+
+
+class TaskState(Record):
+    task_id: UUID4
+    spec_id: UUID4
+    task_name: NonEmptyString
+    stage: Stage
+    status: Status
+    execution_ids: tuple[UUID4, ...] = ()
+    dependency_ids: tuple[UUID4, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_dependencies(self) -> Self:
+        if self.task_id in self.dependency_ids:
+            raise ValueError("Task cannot depend on itself")
+        return self
+
+
+class AgentExecutionState(Record):
+    execution_id: UUID4
+    agent_id: UUID4
+    agent_role: Role
+    task_id: UUID4
+    status: Status
+    started_at: Timestamp | None = None
+    finished_at: Timestamp | None = None
+    result_ref: NonEmptyString | None = None
+    error: ExecutionError | None = None
+    metrics: Metrics | None = None
+
+    @model_validator(mode="after")
+    def validate_dates(self) -> Self:
+        if self.status == Status.RUNNING and self.started_at is None:
+            raise ValueError("Running invocation requires a start time")
+        if self.finished_at is not None and (
+            self.started_at is None or self.finished_at < self.started_at
+            or self.status in {Status.RUNNING, Status.PENDING}
+        ):
+            raise ValueError("Invalid invocation finish time")
+        if self.status in TERMINAL and self.started_at is not None and self.finished_at is None:
+            raise ValueError("Terminal invocation with a start requires a finish time")
+        return self
+
+    def age_seconds(self, now: datetime, *, interrupted: bool = False) -> float | None:
+        if self.started_at is None:
+            return None
+        if self.finished_at is not None:
+            return (self.finished_at - self.started_at).total_seconds()
+        if self.status == Status.RUNNING and not interrupted:
+            if now.utcoffset() is None:
+                raise ValueError("Projection time must be timezone aware")
+            return max(0.0, (now - self.started_at).total_seconds())
+        return None
+
+
+class DecisionType(StrEnum):
+    APPROVAL = "APPROVAL"
+    INTERVENTION = "INTERVENTION"
+    INPUT = "INPUT"
+
+
+class DecisionStatus(StrEnum):
+    PENDING = "PENDING"
+    RESOLVED = "RESOLVED"
+
+
+class Action(StrEnum):
+    APPROVE = "APPROVE"
+    REJECT = "REJECT"
+    RETURN_TO_BUILDER = "RETURN_TO_BUILDER"
+    REVISE_AND_REPLAN = "REVISE_AND_REPLAN"
+    CANCEL = "CANCEL"
+    CLARIFY = "CLARIFY"
+
+
+DECISION_ACTIONS = {
+    DecisionType.APPROVAL: frozenset({Action.APPROVE, Action.REJECT}),
+    DecisionType.INTERVENTION: frozenset({Action.RETURN_TO_BUILDER, Action.REVISE_AND_REPLAN, Action.CANCEL}),
+    DecisionType.INPUT: frozenset({Action.CLARIFY}),
+}
+
+
+class HumanDecisionState(Record):
+    decision_id: UUID4
+    spec_id: UUID4
+    decision_type: DecisionType
+    status: DecisionStatus = DecisionStatus.PENDING
+    reason: NonEmptyString
+    available_actions: tuple[Action, ...]
+    selected_action: Action | None = None
+    instructions: NonEmptyString | None = None
+    requested_at: Timestamp
+    resolved_at: Timestamp | None = None
+    evidence_refs: tuple[NonEmptyString, ...] = ()
+    pr_url: NonEmptyString | None = None
+    commit_sha: NonEmptyString | None = None
+    additional_retry_budget: Budget | None = None
+
+    @model_validator(mode="after")
+    def validate_decision(self) -> Self:
+        expected = DECISION_ACTIONS[self.decision_type]
+        if set(self.available_actions) != expected or len(self.available_actions) != len(expected):
+            raise ValueError("Actions must match the decision type")
+        if self.decision_type == DecisionType.APPROVAL and not (self.pr_url and self.commit_sha):
+            raise ValueError("Approval requires a PR and commit")
+        if self.status == DecisionStatus.PENDING:
+            if any(value is not None for value in (self.selected_action, self.resolved_at, self.instructions)):
+                raise ValueError("Pending decisions cannot contain a response")
+        elif (self.selected_action not in expected or self.resolved_at is None
+              or self.resolved_at < self.requested_at):
+            raise ValueError("Resolved decision requires a valid action and resolution time")
+        if (self.selected_action == Action.RETURN_TO_BUILDER) != (self.additional_retry_budget is not None):
+            raise ValueError("Return to Builder requires explicit additional retry authorization")
+        if self.selected_action in {Action.CLARIFY, Action.RETURN_TO_BUILDER, Action.REVISE_AND_REPLAN} and not self.instructions:
+            raise ValueError("Selected action requires written instructions")
+        return self
+
+
+class TaskStep(Record):
+    task_id: UUID4
+    task_name: NonEmptyString
+    objective: NonEmptyString
+    dependency_ids: tuple[UUID4, ...] = ()
+    success_criteria: tuple[NonEmptyString, ...]
+
+    @model_validator(mode="after")
+    def validate_dependencies(self) -> Self:
+        if self.task_id in self.dependency_ids:
+            raise ValueError("Task cannot depend on itself")
+        return self
+
+
+class ChildSpec(Record):
+    spec_id: UUID4
+    parent_spec_id: UUID4
+    spec_name: NonEmptyString
+    specification: NonEmptyString
+    complexity_level: Literal[Complexity.L1, Complexity.L2]
+    dependency_ids: tuple[UUID4, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_dependencies(self) -> Self:
+        if self.spec_id == self.parent_spec_id or self.spec_id in self.dependency_ids:
+            raise ValueError("Child cannot reference itself as parent or dependency")
+        return self
+
+
+def validate_children(parent_id: UUID4, children: tuple[ChildSpec, ...]) -> None:
+    identifiers = {child.spec_id for child in children}
+    if len(identifiers) != len(children) or any(
+        child.parent_spec_id != parent_id or not set(child.dependency_ids) <= identifiers
+        for child in children
+    ):
+        raise ValueError("Invalid child lineage or dependency reference")

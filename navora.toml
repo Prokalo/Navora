@@ -1,0 +1,16 @@
+[project]
+base_branch = "main"
+# Set project_name and repository_path when configuring a target.
+
+[execution]
+max_auto_retries = 2
+
+[agents]
+# Add role-specific settings under tables such as [agents.builder].
+
+[security]
+human_approval_required = true
+autonomous_production_changes = false
+
+[observability]
+log_level = "INFO"
