@@ -1,0 +1,11 @@
+# inactivity_seconds: null disables the inactivity clock for quiet operations.
+timeouts:
+  read_only:
+    inactivity_seconds: 30
+    absolute_seconds: 120
+  model_inference:
+    inactivity_seconds: 180
+    absolute_seconds: 600
+  tests:
+    inactivity_seconds: 300
+    absolute_seconds: 1800

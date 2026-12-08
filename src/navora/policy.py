@@ -1,0 +1,272 @@
+"""Owner-editable SPEC-002 policy: strict YAML, validated, versioned and pinned per run."""
+
+from collections.abc import Hashable
+from hashlib import sha256
+from pathlib import Path
+from typing import Annotated, Literal, Self
+
+import yaml
+from pydantic import Field, ValidationError, model_validator
+
+from navora.config import ConfigModel, ConfigurationError, NonEmptyString
+from navora.contracts.state import Role
+from navora.ledger.store import canonical
+
+Positive = Annotated[int, Field(strict=True, gt=0)]
+Seconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+Money = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+Ratio = Annotated[float, Field(gt=0, lt=1)]
+
+
+class Retries(ConfigModel):
+    """Values may be lowered; the approved ceilings cannot be raised."""
+    runtime: Annotated[int, Field(strict=True, ge=0, le=3)] = 3
+    model_correction: Annotated[int, Field(strict=True, ge=0, le=2)] = 2
+    specification: Annotated[int, Field(strict=True, ge=0, le=2)] = 2
+    diagnostic_rounds: Annotated[int, Field(strict=True, ge=1, le=3)] = 3
+
+
+class Limits(ConfigModel):
+    max_steps: Positive = 10
+    max_tool_calls: Positive = 30
+    inactivity_timeout_seconds: Seconds = 900
+    absolute_timeout_seconds: Seconds = 3600
+
+    @model_validator(mode="after")
+    def validate_timeouts(self) -> Self:
+        if self.inactivity_timeout_seconds > self.absolute_timeout_seconds:
+            raise ValueError("Inactivity timeout cannot exceed the absolute limit")
+        return self
+
+
+class Concurrency(ConfigModel):
+    global_max_active_agents: Positive = 3
+    per_run_max_active_agents: Positive = 3
+
+    @model_validator(mode="after")
+    def validate_caps(self) -> Self:
+        if self.per_run_max_active_agents > self.global_max_active_agents:
+            raise ValueError("Per-run concurrency cannot exceed the global cap")
+        return self
+
+
+class Budgets(ConfigModel):
+    max_spec_tokens: Positive | None = None
+    max_spec_cost_usd: Money | None = None
+    max_run_cost_usd: Money | None = None
+
+
+class PersistencePolicy(ConfigModel):
+    database: NonEmptyString = "navora.db"
+    startup_reconciliation: Literal[True] = True
+
+
+class FactoryPolicy(ConfigModel):
+    retries: Retries = Field(default_factory=Retries)
+    execution_defaults: Limits = Field(default_factory=Limits)
+    concurrency: Concurrency = Field(default_factory=Concurrency)
+    budgets: Budgets = Field(default_factory=Budgets)
+    persistence: PersistencePolicy = Field(default_factory=PersistencePolicy)
+
+
+class ContextPolicy(ConfigModel):
+    warning_threshold: Ratio = 0.35
+    quality_threshold: Ratio = 0.40
+    compaction_target: Ratio = 0.25
+    enforce_quality_threshold: Literal[False] = False
+    compaction_mode: Literal["deterministic"] = "deterministic"
+    semantic_summarization: Literal[False] = False
+    automatic_rollover: Literal[False] = False
+
+    @model_validator(mode="after")
+    def validate_order(self) -> Self:
+        if not self.compaction_target < self.warning_threshold <= self.quality_threshold:
+            raise ValueError("Context thresholds require target < warning <= quality")
+        return self
+
+
+class NotificationPolicy(ConfigModel):
+    channel: Literal["telegram"] = "telegram"
+    transport: Literal["mock"] = "mock"
+    inactivity_warning_ratio: Ratio = 0.75
+    absolute_warning_ratio: Ratio = 0.75
+    context_thresholds: tuple[Ratio, Ratio] = (0.35, 0.40)
+    deduplicate: Literal[True] = True
+    emit_progress_events: bool = True
+    emit_context_alerts: bool = True
+
+
+class Timeout(ConfigModel):
+    inactivity_seconds: Seconds | None = None
+    absolute_seconds: Seconds
+
+    @model_validator(mode="after")
+    def validate_timeouts(self) -> Self:
+        if self.inactivity_seconds is not None and self.inactivity_seconds > self.absolute_seconds:
+            raise ValueError("Inactivity timeout cannot exceed the absolute limit")
+        return self
+
+
+class Timeouts(ConfigModel):
+    read_only: Timeout = Timeout(inactivity_seconds=30, absolute_seconds=120)
+    model_inference: Timeout = Timeout(inactivity_seconds=180, absolute_seconds=600)
+    tests: Timeout = Timeout(inactivity_seconds=300, absolute_seconds=1800)
+
+
+class ToolsPolicy(ConfigModel):
+    timeouts: Timeouts = Field(default_factory=Timeouts)
+
+
+class Authorization(ConfigModel):
+    default_policy: Literal["deny"] = "deny"
+    allow_unrestricted_shell: Literal[False] = False
+    allow_agent_policy_changes: Literal[False] = False
+
+
+class Isolation(ConfigModel):
+    workspace_scoped: Literal[True] = True
+    sandbox_required_for_untrusted_execution: Literal[True] = True
+    network_default: Literal["deny"] = "deny"
+    allowed_destinations: Annotated[tuple[str, ...], Field(max_length=0)] = ()
+
+
+class Secrets(ConfigModel):
+    expose_to_model: Literal[False] = False
+    redact_from_logs: Literal[True] = True
+
+
+class HumanApproval(ConfigModel):
+    channel: Literal["telegram"] = "telegram"
+    expiration_seconds: Positive = 86400
+    single_use: Literal[True] = True
+    bind_to_commit: Literal[True] = True
+    revalidate_required_checks: Literal[True] = True
+    allowed_actors: tuple[NonEmptyString, ...] = ()
+    allowed_chats: tuple[NonEmptyString, ...] = ()
+
+
+class Audit(ConfigModel):
+    enabled: Literal[True] = True
+    append_only: Literal[True] = True
+    fail_closed: Literal[True] = True
+
+
+class SecurityPolicy(ConfigModel):
+    authorization: Authorization = Field(default_factory=Authorization)
+    isolation: Isolation = Field(default_factory=Isolation)
+    secrets: Secrets = Field(default_factory=Secrets)
+    human_approval: HumanApproval = Field(default_factory=HumanApproval)
+    audit: Audit = Field(default_factory=Audit)
+
+
+class RoleExecution(ConfigModel):
+    max_steps: Positive | None = None
+    max_tool_calls: Positive | None = None
+    inactivity_timeout_seconds: Seconds | None = None
+    absolute_timeout_seconds: Seconds | None = None
+
+
+class RoleBudgets(ConfigModel):
+    max_total_tokens: Positive | None = None
+    max_cost_usd: Money | None = None
+
+
+class AgentPolicy(ConfigModel):
+    agent: Role
+    execution: RoleExecution = Field(default_factory=RoleExecution)
+    budgets: RoleBudgets = Field(default_factory=RoleBudgets)
+
+
+class Policy(ConfigModel):
+    factory: FactoryPolicy = Field(default_factory=FactoryPolicy)
+    context: ContextPolicy = Field(default_factory=ContextPolicy)
+    notifications: NotificationPolicy = Field(default_factory=NotificationPolicy)
+    security: SecurityPolicy = Field(default_factory=SecurityPolicy)
+    tools: ToolsPolicy = Field(default_factory=ToolsPolicy)
+    agents: dict[Role, AgentPolicy] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_consistency(self) -> Self:
+        if self.notifications.context_thresholds != (
+            self.context.warning_threshold, self.context.quality_threshold
+        ):
+            raise ValueError("Notification thresholds contradict the context policy")
+        if any(role != item.agent for role, item in self.agents.items()):
+            raise ValueError("Agent policy is filed under another role")
+        for role in self.agents:
+            self.limits(role)
+        return self
+
+    @property
+    def version(self) -> str:
+        return "cfg-" + sha256(canonical(self.model_dump(mode="json")).encode()).hexdigest()[:24]
+
+    def limits(self, role: Role) -> Limits:
+        """Factory defaults, then role overrides."""
+        override = self.agents.get(role)
+        values = self.factory.execution_defaults.model_dump()
+        if override:
+            values |= override.execution.model_dump(exclude_none=True)
+        return Limits.model_validate(values)
+
+    def role_budgets(self, role: Role) -> RoleBudgets:
+        override = self.agents.get(role)
+        return override.budgets if override else RoleBudgets()
+
+    def restrict(self, **limits) -> Self:
+        """A run override may only tighten execution limits."""
+        defaults = self.factory.execution_defaults.model_dump()
+        for name, value in limits.items():
+            if name not in defaults or value > defaults[name]:
+                raise ConfigurationError("Run overrides may only lower known execution limits")
+        data = self.model_dump()
+        data["factory"]["execution_defaults"] |= limits
+        for agent in data["agents"].values():
+            for name, value in limits.items():
+                if agent["execution"].get(name) is not None:
+                    agent["execution"][name] = min(agent["execution"][name], value)
+        return type(self).model_validate(data)
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """Safe loading that rejects duplicate keys instead of keeping the last one."""
+
+
+def _mapping(loader: _StrictLoader, node: yaml.MappingNode):
+    keys = [loader.construct_object(key, deep=True) for key, _ in node.value]
+    if any(not isinstance(key, Hashable) for key in keys) or len(set(keys)) != len(keys):
+        raise yaml.constructor.ConstructorError(None, None, "duplicate or invalid key", node.start_mark)
+    return loader.construct_mapping(node)
+
+
+_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
+
+
+def _read(path: Path) -> dict:
+    try:
+        value = yaml.load(path.read_text(encoding="utf-8"), Loader=_StrictLoader)
+    except (OSError, UnicodeError, yaml.YAMLError):
+        raise ConfigurationError(f"Unable to read {path.name}; check presence and syntax") from None
+    if not isinstance(value, dict):
+        raise ConfigurationError(f"{path.name} must contain a mapping")
+    return value
+
+
+def load_policy(directory: Path = Path("config")) -> Policy:
+    """Load every policy file; a missing or unknown file or setting is an error."""
+    directory = Path(directory)
+    names = ("factory", "context", "notifications", "security", "tools")
+    expected = {f"{name}.yaml" for name in names} | {f"agents/{role.value}.yaml" for role in Role}
+    present = {path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file()}
+    if unknown := sorted(name for name in present - expected if not Path(name).name.startswith(".")):
+        raise ConfigurationError(f"Unknown policy files: {', '.join(unknown)}")
+    data = {name: _read(directory / f"{name}.yaml") for name in names}
+    data["agents"] = {role.value: _read(directory / "agents" / f"{role.value}.yaml") for role in Role}
+    try:
+        return Policy.model_validate(data)
+    except ValidationError as error:
+        problems = "; ".join(
+            f"{'.'.join(map(str, item['loc']))}: {item['msg']}"
+            for item in error.errors(include_input=False, include_context=False, include_url=False)
+        )
+        raise ConfigurationError(problems) from None
