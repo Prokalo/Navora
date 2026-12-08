@@ -171,7 +171,7 @@ RPI is adaptive: L0 is outside the factory and needs no factory artifacts; L1 do
 Suggested repository placement:
 
 ```text
-navora/
+Navora/
 ├── AGENTS.md
 └── docs/
     └── architecture/
