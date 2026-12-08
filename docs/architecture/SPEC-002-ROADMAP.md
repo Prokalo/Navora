@@ -42,10 +42,10 @@ Deviations and limits:
   `Policy`. The handler and reconcile callbacks are still fields of the definition;
   they are excluded from manifests, digests and schemas. Separating them belongs to 02.4.
 - `ReplayPolicy.NEVER` was added to the 02.2 enum.
-- A run records its registry digest. Any change to tool metadata or schemas (including
-  one caused by a Pydantic upgrade) blocks resuming that run; historical builds cannot
-  be restored. Runs pinned before 02.3 have no digest and are not checked.
-- A blocked run raises out of `Runtime.recover()`, so later runs are not recovered.
+- A run pins the version and digest of each tool (T14, `ARCHITECTURE.md` §5). Runs
+  created before that have no pins: they bind by their configuration, unverified.
+- `Runtime.recover()` returns a `BLOCKED` outcome with an `error` for a run it cannot
+  recover (T15). Recovery is sequential, so a run that hangs still delays the others.
 - Revocations are a contract and a pure function (`survives_revocation`). Nothing
   distributes or checks them (02.4).
 - Resource scopes filter the schemas shown to models. The engine does not enforce them

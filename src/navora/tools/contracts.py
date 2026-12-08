@@ -221,6 +221,11 @@ class ToolDefinition:
             "parameters": self.input_model.model_json_schema(),
         }
 
+    @property
+    def digest(self) -> str:
+        """Identity of the published declaration; the handler is not covered (T14)."""
+        return sha256(canonical(self.metadata()).encode()).hexdigest()
+
     def metadata(self) -> dict[str, JsonValue]:
         data = {
             item.name: getattr(self, item.name) for item in fields(self)
@@ -362,6 +367,11 @@ class RegistrySnapshot:
     def digest(self) -> str:
         return "reg-" + sha256(self.manifest.encode()).hexdigest()[:24]
 
+    @property
+    def pins(self) -> dict[str, list[str]]:
+        """What a run records: the exact version and declaration behind each name."""
+        return {name: [tool.version, tool.digest] for name, tool in sorted(self.selected.items())}
+
     def resolve(self, identity: ToolIdentity) -> ToolDefinition:
         tool = self.definitions.get((identity.name, identity.version))
         if tool is None:
@@ -397,8 +407,29 @@ class ToolRegistry:
 
     def freeze(
         self, *, disabled: tuple[str, ...] = (), selected: tuple[ToolIdentity, ...] = (),
+        pins: Mapping[str, tuple[str, str]] | None = None,
     ) -> RegistrySnapshot:
-        """Bind each name to one exact version. There is no "latest"."""
+        """Bind each name to one exact version. There is no "latest".
+
+        With `pins`, bind exactly what a run recorded, whatever has been published since.
+        """
+        bound = self._select(disabled, selected) if pins is None else self._restore(pins)
+        self._frozen = True
+        return RegistrySnapshot(
+            definitions=MappingProxyType(dict(self._tools)), selected=MappingProxyType(bound),
+            schemas=MappingProxyType({name: canonical(tool.schema()) for name, tool in bound.items()}),
+            manifest=canonical([self._tools[key].metadata() for key in sorted(self._tools, key=_order)]),
+        )
+
+    def _restore(self, pins: Mapping[str, tuple[str, str]]) -> dict[str, ToolDefinition]:
+        bound = {}
+        for name, (version, digest) in pins.items():
+            tool = self._tools.get((name, version))
+            _require(tool is not None and tool.digest == digest, f"Pinned tool {name} {version} is missing or modified")
+            bound[name] = tool
+        return bound
+
+    def _select(self, disabled: tuple[str, ...], selected: tuple[ToolIdentity, ...]) -> dict[str, ToolDefinition]:
         versions: dict[str, list[str]] = {}
         for name, version in sorted(self._tools, key=_order):
             versions.setdefault(name, []).append(version)
@@ -413,9 +444,4 @@ class ToolRegistry:
                 continue
             _require(name in chosen or len(available) == 1, f"Select one version of {name}")
             bound[name] = self._tools[name, chosen.get(name, available[0])]
-        self._frozen = True
-        return RegistrySnapshot(
-            definitions=MappingProxyType(dict(self._tools)), selected=MappingProxyType(bound),
-            schemas=MappingProxyType({name: canonical(tool.schema()) for name, tool in bound.items()}),
-            manifest=canonical([self._tools[key].metadata() for key in sorted(self._tools, key=_order)]),
-        )
+        return bound

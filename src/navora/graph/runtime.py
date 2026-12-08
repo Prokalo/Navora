@@ -1,5 +1,6 @@
 """Composition root: wire the services to a run and drive its master graph."""
 
+import logging
 import sqlite3
 import time
 from collections.abc import Callable
@@ -10,9 +11,12 @@ from uuid import UUID
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
+from navora.config import ConfigurationError
 from navora.contracts.identity import ProjectIdentity, RunIdentity, SpecIdentity
 from navora.contracts.intake import ContextRef, SpecIntake, authorize_intake
-from navora.contracts.state import AcceptanceCriterion, Record, Requirement, Status, TERMINAL
+from navora.contracts.state import (
+    AcceptanceCriterion, ErrorCategory, ExecutionError, Record, Requirement, Status, TERMINAL,
+)
 from navora.graph.agent import AgentGraph
 from navora.graph.master import MasterGraph
 from navora.graph.models import ModelAdapter
@@ -21,12 +25,15 @@ from navora.graph.retry import RetryEngine
 from navora.graph.services import Services
 from navora.graph.workflow_tools import Backend, workflow_tools
 from navora.human import HumanGate, HumanReply, Notifier, Transport
-from navora.ledger.store import Ledger
+from navora.ledger.store import Ledger, PersistenceFailure
 from navora.policy import Policy
 from navora.tools.contracts import ToolRegistry
 from navora.tools.engine import ToolEngine
 from navora.tools.git_tags import fetch_git_tags
 from navora.tools.retrieval import retrieval_tools
+
+
+logger = logging.getLogger(__name__)
 
 
 class PendingDecision(Record):
@@ -40,6 +47,8 @@ class RunOutcome(Record):
     run_id: UUID
     status: Status
     pending: PendingDecision | None = None
+    # Set when recovery refused the run; `status` is then BLOCKED and nothing stored was changed to say so.
+    error: ExecutionError | None = None
 
 
 class Runtime:
@@ -66,7 +75,7 @@ class Runtime:
         saver.setup()
         return saver
 
-    def services(self, policy: Policy) -> Services:
+    def services(self, policy: Policy, pins: dict | None = None) -> Services:
         notifier = Notifier(self.ledger, self.transport)
         registry = ToolRegistry((
             fetch_git_tags(policy.tools.timeouts.read_only.absolute_seconds), *retrieval_tools(self.ledger),
@@ -74,7 +83,7 @@ class Runtime:
         ))
         engine = ToolEngine(
             self.ledger, registry, policy, protected_paths=self.protected_paths, sleep=self.sleep,
-            crash=self.crash, monotonic=self.monotonic, alert=notifier,
+            crash=self.crash, monotonic=self.monotonic, alert=notifier, pins=pins,
         )
         agents = AgentGraph(
             self.ledger, engine, self.model, policy, repository=self.repository, alert=notifier, sleep=self.sleep,
@@ -91,11 +100,14 @@ class Runtime:
         state = self.ledger.state(run_id)
         policy = Policy.model_validate(state.config)
         if policy.version != state.config_version:
-            raise ValueError("Pinned configuration does not match its recorded version")
-        pinned = self.ledger.find(run_id, "config.pinned", "config").data.get("registry")  # absent before 02.3
-        if pinned and pinned != self.services(policy).engine.registry.digest:
-            raise ValueError("The pinned tool registry is not available; the run cannot resume")
+            raise ConfigurationError("Pinned configuration does not match its recorded version")
         return policy
+
+    def run_services(self, run_id: UUID) -> Services:
+        """Services bound to what the run pinned: its configuration and its tool versions."""
+        policy = self.pinned_policy(run_id)
+        # Runs created before T14 recorded no tool pins and bind by their configuration.
+        return self.services(policy, self.ledger.find(run_id, "config.pinned", "config").data.get("tools"))
 
     def intake(
         self, *, project_id: UUID, spec_name: str, objective: str, requirements: tuple[Requirement, ...],
@@ -116,13 +128,16 @@ class Runtime:
         )
         run_id = intake.identity.run_id
         # Building the registry first makes a bad tool selection fail before the run exists.
-        registry = self.services(self.policy).engine.registry.digest
+        registry = self.services(self.policy).engine.registry
         self.ledger.record(
             run_id, "run.created", "run", {"project_id": intake.identity.project_id, "intake": intake},
         )
         self.ledger.record(
             run_id, "config.pinned", "config",
-            {"version": self.policy.version, "config": self.policy.model_dump(mode="json"), "registry": registry},
+            {
+                "version": self.policy.version, "config": self.policy.model_dump(mode="json"),
+                "registry": registry.digest, "tools": registry.pins,
+            },
         )
         return run_id
 
@@ -137,7 +152,7 @@ class Runtime:
         return {"configurable": {"thread_id": str(run_id)}, "recursion_limit": 200}
 
     def graph(self, run_id: UUID) -> MasterGraph:
-        return MasterGraph(self.services(self.pinned_policy(run_id)), self.checkpointer)
+        return MasterGraph(self.run_services(run_id), self.checkpointer)
 
     def _drive(self, run_id: UUID, value) -> RunOutcome:
         self.graph(run_id).graph.invoke(value, self._config(run_id))
@@ -153,7 +168,7 @@ class Runtime:
     def reconcile(self, run_id: UUID) -> ReconciliationReport:
         return reconcile(
             self.ledger, self.checkpointer, run_id,
-            lambda: self.services(self.pinned_policy(run_id)).engine,
+            lambda: self.run_services(run_id).engine,
         )
 
     def resume(self, run_id: UUID) -> RunOutcome:
@@ -165,7 +180,7 @@ class Runtime:
         report = self.reconcile(run_id)
         state = self.ledger.state(run_id)
         if report.unresolved:
-            services = self.services(self.pinned_policy(run_id))
+            services = self.run_services(run_id)
             services.run_status(run_id, Status.PAUSED, f"unresolved:{report.unresolved[0]}", "Uncertain side effect")
             services.notifier(
                 run_id=run_id, spec_id=state.run.root_spec_id, kind="run.halted",
@@ -187,12 +202,29 @@ class Runtime:
         """Validate and persist the decision first, then wake the graph."""
         with run_lock(self.ledger.path, reply.run_id):
             self.reconcile(reply.run_id)
-            self.services(self.pinned_policy(reply.run_id)).gate.submit(reply)
+            self.run_services(reply.run_id).gate.submit(reply)
             return self._resume(reply.run_id)
 
     def recover(self) -> tuple[RunOutcome, ...]:
-        """Startup: reconcile every unfinished run before any normal dispatch."""
-        return tuple(
-            self.resume(run_id) for run_id in self.ledger.run_ids()
-            if self.ledger.state(run_id).run is None or self.ledger.state(run_id).run.status not in TERMINAL
+        """Startup: reconcile every unfinished run. One that cannot recover is reported, not fatal (T15)."""
+        outcomes = []
+        for run_id in self.ledger.run_ids():
+            try:
+                state = self.ledger.state(run_id)
+                if state.run is None or state.run.status not in TERMINAL:
+                    outcomes.append(self.resume(run_id))
+            except Exception as failure:
+                outcomes.append(self._unrecovered(run_id, failure))
+        return tuple(outcomes)
+
+    @staticmethod
+    def _unrecovered(run_id: UUID, failure: Exception) -> RunOutcome:
+        # Only our own messages are known to be free of stored values.
+        known = isinstance(failure, PersistenceFailure | ConfigurationError)
+        error = ExecutionError(
+            code="recovery_failed", message=str(failure) if known else type(failure).__name__,
+            kind=ErrorCategory.PERSISTENCE_FAILURE if isinstance(failure, PersistenceFailure)
+            else ErrorCategory.UNEXPECTED_FAILURE,
         )
+        logger.error("Run %s was not recovered: %s", run_id, error.message)
+        return RunOutcome(run_id=run_id, status=Status.BLOCKED, error=error)

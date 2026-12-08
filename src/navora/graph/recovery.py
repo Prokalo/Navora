@@ -49,19 +49,25 @@ def run_lock(database: Path, run_id: UUID) -> Iterator[None]:
 def rebuild_projections(ledger: Ledger) -> tuple[UUID, ...]:
     """Operator step after a state schema change; see docs/architecture/SPEC-002-LEDGER-RECOVERY.md.
 
-    Every run's history is verified before anything is written, so one damaged log
-    leaves all stored state untouched. Events and evidence are never modified.
+    Each run is verified before its state is written. A damaged run is left untouched
+    and reported after every other run has been rebuilt. Events are never modified.
     """
-    run_ids = ledger.run_ids()
-    for run_id in run_ids:
-        ledger.replay(run_id)
-        if ledger.projected_cursor(run_id) > ledger.head(run_id):
-            # Rebuilding would erase the only sign that events are missing.
-            raise ReconciliationBlocked("Stored state is ahead of the log; restore the database from a backup")
-    for run_id in run_ids:
-        with run_lock(ledger.path, run_id):
-            ledger.rebuild(run_id)
-    return run_ids
+    rebuilt, failed = [], []
+    for run_id in ledger.run_ids():
+        try:
+            with run_lock(ledger.path, run_id):
+                ledger.replay(run_id)
+                if ledger.projected_cursor(run_id) > ledger.head(run_id):
+                    # Rebuilding would erase the only sign that events are missing.
+                    raise ReconciliationBlocked("Stored state is ahead of the log; restore the database from a backup")
+                ledger.rebuild(run_id)
+            rebuilt.append(run_id)
+        except Exception as failure:
+            reason = str(failure) if isinstance(failure, PersistenceFailure) else type(failure).__name__
+            failed.append(f"{run_id}: {reason}")
+    if failed:
+        raise ReconciliationBlocked(f"Rebuilt {len(rebuilt)} runs; not rebuilt: {'; '.join(failed)}")
+    return tuple(rebuilt)
 
 
 def reconcile(ledger: Ledger, saver, run_id: UUID, engine_for) -> ReconciliationReport:
