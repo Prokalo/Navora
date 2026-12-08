@@ -1,0 +1,243 @@
+"""The single path from a requested operation to its effect.
+
+Ledger check -> authorization -> argument validation -> intent -> execution ->
+output validation -> redaction -> outcome. Default deny at every step.
+"""
+
+import time
+from collections.abc import Callable
+from fnmatch import fnmatch
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from navora.contracts.execution import OperationRecord, ReplayPolicy, ToolStatus
+from navora.contracts.state import Action, DecisionStatus, DecisionType, ErrorCategory, ExecutionError
+from navora.identifiers import derive
+from navora.ledger.projection import RunProjection
+from navora.ledger.redaction import redact
+from navora.ledger.store import Ledger, PersistenceFailure, evidence_ref, plain
+from navora.policy import Policy
+from navora.tools.contracts import (
+    NOT_EXECUTED, Actor, Risk, ToolCall, ToolContext, ToolDefinition, ToolRegistry, ToolResult,
+    TransientFailure, UncertainEffect,
+)
+
+PROTECTED_NAMES = (".git", ".env", ".env.*", ".navora", "*.db", "*.db-wal", "*.db-shm", "*.pem", "id_rsa*")
+
+_TERMINAL = {ToolStatus.COMPLETED, ToolStatus.DENIED, ToolStatus.FAILED}
+_INTERRUPTED = {ToolStatus.RUNNING, ToolStatus.VALIDATING, ToolStatus.RECONCILING, ToolStatus.PAUSED}
+
+
+def _error(category: ErrorCategory, code: str, message: str) -> ExecutionError:
+    return ExecutionError(code=code, message=message, kind=category)
+
+
+def path_violation(value: str, root: Path, protected: tuple[Path, ...]) -> bool:
+    """Resolve symlinks and `..` before deciding whether a path stays inside its root."""
+    if "\0" in value:
+        return True
+    root = root.resolve()
+    resolved = (root / value).resolve()
+    if not resolved.is_relative_to(root):
+        return True
+    if any(resolved == item or resolved.is_relative_to(item) for item in protected):
+        return True
+    return any(fnmatch(part.lower(), pattern) for part in resolved.relative_to(root).parts for pattern in PROTECTED_NAMES)
+
+
+class ToolEngine:
+    def __init__(
+        self, ledger: Ledger, registry: ToolRegistry, policy: Policy, *,
+        protected_paths: tuple[Path, ...] = (), sleep: Callable[[float], None] = time.sleep,
+        crash: Callable[[str], None] = lambda point: None,
+    ):
+        self.ledger, self.registry, self.policy = ledger, registry, policy
+        self.protected = tuple(Path(item).resolve() for item in (ledger.path, *protected_paths))
+        self.sleep, self.crash = sleep, crash
+
+    def execute(self, context: ToolContext, call: ToolCall, *, operation_key: str) -> ToolResult:
+        """`operation_key` is the caller's logical position; replaying it never repeats an effect."""
+        operation_id = derive(context.run_id, "tool", operation_key)
+        tool = self.registry.get(call.name)
+        arguments_ref = evidence_ref(call.arguments)
+        operation = self._operation(context, operation_id)
+        if operation is None:
+            self.ledger.record(
+                context.run_id, "tool.requested", str(operation_id), {
+                    "name": call.name, "version": tool.version if tool else None, "actor": context.actor,
+                    "call_id": call.call_id, "arguments_ref": arguments_ref,
+                    "replay_policy": tool.replay_policy if tool else ReplayPolicy.SAFE_READ,
+                }, spec_id=context.spec_id, operation_id=operation_id, causation_id=context.execution_id,
+                evidence=(call.arguments,),
+            )
+        else:
+            request = self.ledger.find(context.run_id, "tool.requested", str(operation_id))
+            if operation.name != call.name or request.data["arguments_ref"] != arguments_ref:
+                raise PersistenceFailure("Operation identity reused for a different request")
+            if operation.status in _TERMINAL:
+                return self._result(context, operation_id, reused=True)
+
+        operation = self._operation(context, operation_id)
+        if operation.status in _INTERRUPTED:
+            if (resolved := self._reconcile(context, tool, call, operation_id)) is not None:
+                return resolved
+
+        # Authorization is rechecked at every execution, including after a resume.
+        if denial := self._authorize(context, tool, call):
+            return self._finish(context, operation_id, "tool.denied", denial)
+        try:
+            arguments = tool.input_model.model_validate(call.arguments)
+        except ValidationError as error:
+            fields = ", ".join(".".join(map(str, item["loc"])) or "arguments" for item in error.errors())
+            return self._finish(context, operation_id, "tool.failed", _error(
+                ErrorCategory.INVALID_OUTPUT, "invalid_arguments", f"Arguments failed validation: {fields}",
+            ))
+        if self._operation(context, operation_id).status == ToolStatus.REQUESTED:
+            self._advance(context, operation_id, "tool.authorized")
+        return self._run(context, tool, arguments, call, operation_id)
+
+    def _run(self, context, tool: ToolDefinition, arguments, call, operation_id) -> ToolResult:
+        attempts_allowed = 1 + self.policy.factory.retries.runtime
+        while True:
+            if self._operation(context, operation_id).attempts >= attempts_allowed:
+                return self._finish(context, operation_id, "tool.failed", _error(
+                    ErrorCategory.TRANSIENT_FAILURE, "retries_exhausted", "Runtime retry budget is exhausted",
+                ))
+            self._advance(context, operation_id, "tool.started")
+            self.crash("before_execution")
+            try:
+                output = tool.handler(context, arguments)
+                self.crash("after_effect")
+            except TransientFailure:
+                error = _error(ErrorCategory.TRANSIENT_FAILURE, "transient", "The operation failed transiently")
+                attempts = self._operation(context, operation_id).attempts
+                if attempts >= attempts_allowed:
+                    return self._finish(context, operation_id, "tool.failed", error)
+                self._advance(context, operation_id, "tool.retrying", {"error": error})
+                self.sleep(min(2 ** (attempts - 1), 30))
+                continue
+            except PersistenceFailure:
+                raise
+            except Exception as failure:
+                if tool.replay_policy == ReplayPolicy.SAFE_READ and not isinstance(failure, UncertainEffect):
+                    return self._finish(context, operation_id, "tool.failed", _error(
+                        ErrorCategory.UNEXPECTED_FAILURE, "tool_error", f"Tool raised {type(failure).__name__}",
+                    ))
+                if (resolved := self._reconcile(context, tool, call, operation_id)) is not None:
+                    return resolved
+                continue
+            return self._complete(context, tool, call, operation_id, output)
+
+    def _complete(self, context, tool, call, operation_id, output) -> ToolResult:
+        self._advance(context, operation_id, "tool.validating")
+        try:
+            validated = tool.output_model.model_validate(output)
+        except ValidationError:
+            error = _error(ErrorCategory.UNEXPECTED_FAILURE, "invalid_tool_output", "Output failed validation")
+            if tool.replay_policy == ReplayPolicy.SAFE_READ:
+                return self._finish(context, operation_id, "tool.failed", error)
+            self._advance(context, operation_id, "tool.reconciling")
+            return self._finish(context, operation_id, "tool.paused", _error(
+                ErrorCategory.UNCERTAIN_SIDE_EFFECT, "invalid_tool_output", "Effect unverified: invalid output",
+            ))
+        content = redact(plain(validated))
+        self._advance(context, operation_id, "tool.completed", {"result_ref": evidence_ref(content)}, (content,))
+        self.crash("after_result")
+        return self._result(context, operation_id)
+
+    def _reconcile(self, context, tool, call, operation_id) -> ToolResult | None:
+        """Settle a started operation with no recorded outcome. None means it is safe to execute."""
+        if self._operation(context, operation_id).status != ToolStatus.RECONCILING:
+            self._advance(context, operation_id, "tool.reconciling")
+        if tool is not None and tool.replay_policy == ReplayPolicy.SAFE_READ:
+            self._advance(context, operation_id, "tool.retrying")
+            return None
+        outcome = None
+        if tool is not None and tool.reconcile is not None:
+            try:
+                outcome = tool.reconcile(context, tool.input_model.model_validate(call.arguments))
+            except Exception:
+                outcome = None
+        if outcome is NOT_EXECUTED:
+            self._advance(context, operation_id, "tool.retrying")
+            return None
+        if outcome is not None:
+            try:
+                content = redact(plain(tool.output_model.model_validate(outcome)))
+            except ValidationError:
+                pass
+            else:
+                self._advance(
+                    context, operation_id, "tool.completed", {"result_ref": evidence_ref(content)}, (content,),
+                )
+                return self._result(context, operation_id)
+        return self._finish(context, operation_id, "tool.paused", _error(
+            ErrorCategory.UNCERTAIN_SIDE_EFFECT, "unresolved_effect", "The effect could not be verified",
+        ))
+
+    def _authorize(self, context: ToolContext, tool: ToolDefinition | None, call: ToolCall) -> ExecutionError | None:
+        def deny(code: str, message: str) -> ExecutionError:
+            return _error(ErrorCategory.AUTHORIZATION_DENIED, code, message)
+
+        if tool is None:
+            return deny("unknown_tool", "No such tool is registered")
+        if context.actor not in tool.allowed_actors:
+            return deny("actor_not_permitted", "This role may not use the tool")
+        if context.actor != Actor.CONTROLLER and not tool.model_callable:
+            return deny("workflow_only", "The operation is driven by the workflow, not by a model")
+        state = self.ledger.state(context.run_id)
+        if str(context.spec_id) not in state.specs and str(context.spec_id) != str(state.run.root_spec_id):
+            return deny("unknown_scope", "The specification is not part of this run")
+        if tool.risk == Risk.T2 and context.workspace is None:
+            return deny("no_workspace", "Mutation requires an assigned writable workspace")
+        if tool.risk in {Risk.T4, Risk.T5} and not context.workflow_authorized:
+            return deny("not_workflow_authorized", "External mutation requires workflow authorization")
+        if tool.risk == Risk.T5 and state.spec(context.spec_id).parent_spec_id is not None:
+            return deny("child_delivery", "Child specifications are never merged or deployed")
+        if tool.requires_approval and not self._approved(state, context, tool):
+            return deny("approval_required", "No valid human authorization covers this operation")
+        root = context.workspace or context.repository
+        for name in tool.path_arguments:
+            value = call.arguments.get(name)
+            if isinstance(value, str) and path_violation(value, root, self.protected):
+                return deny("path_violation", "Path escapes the assigned scope or targets a protected file")
+        return None
+
+    @staticmethod
+    def _approved(state: RunProjection, context: ToolContext, tool: ToolDefinition) -> bool:
+        decision = state.decisions.get(str(context.approval_id))
+        binding = state.bindings.get(str(context.approval_id))
+        delivery = state.delivery
+        return bool(
+            decision is not None and binding is not None
+            and decision.decision_type == DecisionType.APPROVAL
+            and decision.status == DecisionStatus.RESOLVED and decision.selected_action == Action.APPROVE
+            and binding.consumed and binding.action == tool.approval_action
+            and decision.spec_id == context.spec_id
+            and decision.commit_sha == context.commit_sha == delivery.commit_sha
+            and decision.pr_url == delivery.pr_url and delivery.checks_passed is True
+            and (delivery.merged_sha is not None) == tool.requires_merged
+        )
+
+    def _operation(self, context: ToolContext, operation_id) -> OperationRecord | None:
+        return self.ledger.state(context.run_id).operations.get(str(operation_id))
+
+    def _advance(self, context, operation_id, event_type, data=None, evidence=()) -> None:
+        revision = self._operation(context, operation_id).revision
+        self.ledger.record(
+            context.run_id, event_type, f"{operation_id}:{revision}", data, spec_id=context.spec_id,
+            operation_id=operation_id, evidence=evidence,
+        )
+
+    def _finish(self, context, operation_id, event_type, error: ExecutionError) -> ToolResult:
+        self._advance(context, operation_id, event_type, {"error": error})
+        return self._result(context, operation_id)
+
+    def _result(self, context, operation_id, *, reused: bool = False) -> ToolResult:
+        operation = self._operation(context, operation_id)
+        output = self.ledger.evidence(operation.result_ref) if operation.result_ref else None
+        return ToolResult(
+            operation_id=operation_id, name=operation.name, status=operation.status, output=output,
+            result_ref=operation.result_ref, error=operation.error, reused=reused,
+        )

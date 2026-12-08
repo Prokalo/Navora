@@ -66,6 +66,17 @@ SIDE_EFFECTS: dict[Risk, SideEffect] = {
 }
 
 
+class TransientFailure(Exception):
+    """A failure known to have had no effect; bounded retry is safe."""
+
+
+class UncertainEffect(Exception):
+    """The operation may or may not have taken effect."""
+
+
+NOT_EXECUTED = object()
+
+
 @dataclass(frozen=True)
 class ToolContext:
     """Identity and authority supplied by the runtime, never by model arguments."""
@@ -100,7 +111,10 @@ class ToolDefinition:
     network_access: bool = False
     mock: bool = False
     path_arguments: tuple[str, ...] = ()
-    reconcile: Callable[[ToolContext, Record], Record | None] | None = None
+    approval_action: str | None = None  # which human decision authorizes a gated operation
+    requires_merged: bool = False  # deployment policy: only after the approved merge
+    # Returns the verified outcome, NOT_EXECUTED when proven not to have happened, or None if unknown.
+    reconcile: Callable[[ToolContext, Record], "Record | object | None"] | None = None
 
     def schema(self) -> dict[str, JsonValue]:
         return {
@@ -141,6 +155,8 @@ class ToolRegistry:
         read_only = tool.side_effect == SideEffect.READ_ONLY
         if read_only != (tool.replay_policy == ReplayPolicy.SAFE_READ):
             raise ValueError("Only reads may be replayed without reconciliation")
+        if tool.requires_approval and tool.approval_action is None:
+            raise ValueError("Gated tools must name the authorizing decision")
         if tool.risk == Risk.T5 and not tool.requires_approval:
             raise ValueError("Critical operations require authorization")
         if tool.risk in {Risk.T4, Risk.T5} and tool.model_callable:

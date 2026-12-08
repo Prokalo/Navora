@@ -278,6 +278,7 @@ class OperationRecord(Record):
     replay_policy: ReplayPolicy
     spec_id: UUID4 | None = None
     attempts: Count = 0
+    revision: Count = 0  # counts lifecycle transitions, giving each one a unique event key
     result_ref: NonEmptyString | None = None
     error: ExecutionError | None = None
 

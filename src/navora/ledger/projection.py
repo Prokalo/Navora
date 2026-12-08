@@ -268,7 +268,7 @@ def _operation(state, event, status: ToolStatus, **changes) -> None:
     operation = state.operations[key]
     if status not in TOOL_TRANSITIONS[operation.status]:
         raise ValueError(f"Operation cannot move from {operation.status} to {status}")
-    state.operations[key] = evolve(operation, status=status, **changes)
+    state.operations[key] = evolve(operation, status=status, revision=operation.revision + 1, **changes)
 
 
 @on("tool.requested")
