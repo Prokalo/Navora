@@ -1,5 +1,5 @@
 import subprocess
-from uuid import uuid4
+from dataclasses import replace
 
 import pytest
 
@@ -181,3 +181,26 @@ def test_crashed_safe_read_is_replayed(ledger, context):
         ToolEngine(ledger, registry, Policy(), crash=crash).execute(context(), call(), operation_key="k")
     assert ToolEngine(ledger, registry, Policy()).execute(
         context(), call(), operation_key="k").status == ToolStatus.COMPLETED
+
+
+@pytest.mark.parametrize("alert_fails", [False, True])
+def test_overrunning_read_is_interrupted_even_when_notification_fails(ledger, context, alert_fails):
+    now = [0.0]
+    alerts = []
+
+    def slow(tool_context, arguments):
+        now[0] += 500
+        tool_context.progress("heartbeat")
+        raise AssertionError("controlled interruption did not happen")
+
+    def alert(**fields):
+        alerts.append(fields["kind"])
+        if alert_fails:
+            raise ConnectionError("telegram down")
+
+    tool = replace(fetch_git_tags(), handler=slow)
+    engine = ToolEngine(
+        ledger, ToolRegistry((tool,)), Policy(), sleep=lambda _: None, monotonic=lambda: now[0], alert=alert)
+    result = engine.execute(context(), call(), operation_key="k")
+    assert result.error.kind == ErrorCategory.TRANSIENT_FAILURE
+    assert "execution.absolute_timeout" in alerts

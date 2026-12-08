@@ -24,9 +24,10 @@ from navora.contracts.state import (
 from navora.graph.models import ModelAdapter, ModelRequest, ModelResponse
 from navora.identifiers import derive
 from navora.ledger.store import Ledger, PersistenceFailure, canonical, evidence_ref, plain
-from navora.policy import Policy
+from navora.policy import Policy, Timeout
 from navora.tools.contracts import Actor, ToolContext, TransientFailure
 from navora.tools.engine import ToolEngine
+from navora.watchdog import TIMEOUTS, Watchdog, WatchdogState
 
 INSTRUCTIONS = {
     Role.ORCHESTRATOR: "Assess complexity, risk and dependencies of the specification.",
@@ -57,6 +58,7 @@ class AgentState(TypedDict, total=False):
     input_tokens: int
     output_tokens: int
     result: AgentResult
+    watchdog: Watchdog
 
 
 def _failure(category: ErrorCategory, code: str, message: str) -> ExecutionError:
@@ -67,8 +69,9 @@ class AgentGraph:
     def __init__(
         self, ledger: Ledger, engine: ToolEngine, model: ModelAdapter, policy: Policy, *, repository: Path,
         alert: Callable[..., None] = lambda **fields: None, sleep: Callable[[float], None] = time.sleep,
-        crash: Callable[[str], None] = lambda point: None,
+        crash: Callable[[str], None] = lambda point: None, monotonic: Callable[[], float] = time.monotonic,
     ):
+        self.monotonic = monotonic
         self.ledger, self.engine, self.model, self.policy = ledger, engine, model, policy
         self.repository, self.alert, self.sleep, self.crash = repository, alert, sleep, crash
         self.builder = ContextBuilder(policy.context)
@@ -104,6 +107,7 @@ class AgentGraph:
                 "request": request, "task_name": task_name or f"{request.role.value} invocation",
                 "stage": stage or STAGES[request.role], "diagnosis_id": diagnosis_id, "messages": [],
                 "step": 0, "tool_calls": 0, "corrections": 0, "input_tokens": 0, "output_tokens": 0,
+                "watchdog": self._watchdog(request),
             },
             {"recursion_limit": 4 * limits.max_steps + 10},
         )
@@ -112,6 +116,48 @@ class AgentGraph:
     async def execute(self, request: AgentInput) -> AgentResult:
         """Satisfies the Foundation `Agent` protocol."""
         return self.run(request)
+
+    def _watchdog(self, request: AgentInput) -> Watchdog:
+        """Active time already spent on this invocation survives a restart."""
+        limits = self.policy.limits(request.role)
+        execution_id = str(request.identity.execution_id)
+        spent = max((
+            event.data["active_seconds"] for event in self.ledger.events(request.identity.run_id)
+            if event.type == "execution.progress" and event.data.get("execution_id") == execution_id
+        ), default=0)
+        return Watchdog(
+            Timeout(
+                inactivity_seconds=limits.inactivity_timeout_seconds,
+                absolute_seconds=limits.absolute_timeout_seconds,
+            ), clock=self.monotonic, notifications=self.policy.notifications,
+            restored=WatchdogState(active_seconds=spent),
+        )
+
+    def _supervise(self, state: AgentState, phase: str) -> ExecutionError | None:
+        """Record progress, warn, and report an expired agent limit."""
+        identity = state["request"].identity
+        watchdog = state["watchdog"]
+        signals = watchdog.progress()
+        key = f"{identity.execution_id}:{state['step']}:{phase}"
+        if self.ledger.find(identity.run_id, "execution.progress", key) is None:
+            self.ledger.record(
+                identity.run_id, "execution.progress", key,
+                {"execution_id": identity.execution_id, "active_seconds": watchdog.state.active_seconds},
+                spec_id=identity.spec_id,
+            )
+        for signal in signals:
+            event_type = "execution.timeout" if signal in TIMEOUTS else "execution.warning"
+            if self.ledger.find(identity.run_id, event_type, f"{key}:{signal}") is None:
+                self.ledger.record(
+                    identity.run_id, event_type, f"{key}:{signal}", {"signal": signal}, spec_id=identity.spec_id,
+                )
+            self.alert(
+                run_id=identity.run_id, spec_id=identity.spec_id, kind=f"execution.{signal}",
+                dedup_key=f"watchdog:{identity.execution_id}:{signal}", message=f"Agent {signal}",
+            )
+        if TIMEOUTS & set(signals):
+            return _failure(ErrorCategory.BUDGET_EXCEEDED, "agent_timeout", "Agent time limit reached")
+        return None
 
     def _prepare(self, state: AgentState) -> dict:
         identity = state["request"].identity
@@ -173,6 +219,8 @@ class AgentGraph:
         return None
 
     def _context(self, state: AgentState) -> dict:
+        if expired := self._supervise(state, "context"):
+            return self._finish(state, expired)
         if problem := self._budget_problem(state):
             return self._finish(state, _failure(ErrorCategory.BUDGET_EXCEEDED, "budget", problem))
         request = state["request"]
@@ -251,8 +299,15 @@ class AgentGraph:
     def _complete(self, call: ModelRequest) -> tuple[ModelResponse | None, ExecutionError | None]:
         attempts = 1 + self.policy.factory.retries.runtime
         for attempt in range(1, attempts + 1):
+            watchdog = Watchdog(
+                self.policy.tools.timeouts.model_inference, clock=self.monotonic,
+                notifications=self.policy.notifications,
+            )
             try:
-                return ModelResponse.model_validate(self.model.complete(call)), None
+                response = ModelResponse.model_validate(self.model.complete(call))
+                if TIMEOUTS & set(watchdog.poll()):
+                    raise TransientFailure
+                return response, None
             except TransientFailure:
                 if attempt < attempts:
                     self.sleep(min(2 ** (attempt - 1), 30))

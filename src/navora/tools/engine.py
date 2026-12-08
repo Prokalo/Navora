@@ -6,6 +6,7 @@ output validation -> redaction -> outcome. Default deny at every step.
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from navora.tools.contracts import (
     NOT_EXECUTED, Actor, Risk, ToolCall, ToolContext, ToolDefinition, ToolRegistry, ToolResult,
     TransientFailure, UncertainEffect,
 )
+from navora.watchdog import TIMEOUTS, OperationTimeout, Watchdog
 
 PROTECTED_NAMES = (".git", ".env", ".env.*", ".navora", "*.db", "*.db-wal", "*.db-shm", "*.pem", "id_rsa*")
 
@@ -50,8 +52,10 @@ class ToolEngine:
     def __init__(
         self, ledger: Ledger, registry: ToolRegistry, policy: Policy, *,
         protected_paths: tuple[Path, ...] = (), sleep: Callable[[float], None] = time.sleep,
-        crash: Callable[[str], None] = lambda point: None,
+        crash: Callable[[str], None] = lambda point: None, monotonic: Callable[[], float] = time.monotonic,
+        alert: Callable[..., None] = lambda **fields: None,
     ):
+        self.monotonic, self.alert = monotonic, alert
         self.ledger, self.registry, self.policy = ledger, registry, policy
         self.protected = tuple(Path(item).resolve() for item in (ledger.path, *protected_paths))
         self.sleep, self.crash = sleep, crash
@@ -106,10 +110,20 @@ class ToolEngine:
                 ))
             self._advance(context, operation_id, "tool.started")
             self.crash("before_execution")
+            watchdog, report = self._watch(context, tool, operation_id)
             try:
-                output = tool.handler(context, arguments)
+                supervised = replace(context, progress=lambda milestone="progress": report(
+                    watchdog.progress(milestone), interrupt=True,
+                ))
+                output = tool.handler(supervised, arguments)
+                # A read that overran is discarded; a mutation that returned has a known outcome.
+                report(watchdog.poll(), interrupt=tool.replay_policy == ReplayPolicy.SAFE_READ)
                 self.crash("after_effect")
-            except TransientFailure:
+            except (TransientFailure, OperationTimeout) as failure:
+                if isinstance(failure, OperationTimeout) and tool.replay_policy != ReplayPolicy.SAFE_READ:
+                    if (resolved := self._reconcile(context, tool, call, operation_id)) is not None:
+                        return resolved
+                    continue
                 error = _error(ErrorCategory.TRANSIENT_FAILURE, "transient", "The operation failed transiently")
                 attempts = self._operation(context, operation_id).attempts
                 if attempts >= attempts_allowed:
@@ -128,6 +142,35 @@ class ToolEngine:
                     return resolved
                 continue
             return self._complete(context, tool, call, operation_id, output)
+
+    def _watch(self, context, tool: ToolDefinition, operation_id):
+        watchdog = Watchdog(
+            getattr(self.policy.tools.timeouts, tool.timeout_class), clock=self.monotonic,
+            notifications=self.policy.notifications,
+        )
+        attempt = self._operation(context, operation_id).attempts
+
+        def report(signals, *, interrupt: bool) -> None:
+            for signal in signals:
+                timed_out = signal in TIMEOUTS
+                self.ledger.record(
+                    context.run_id, "execution.timeout" if timed_out else "execution.warning",
+                    f"{operation_id}:{attempt}:{signal}:{watchdog.state.active_seconds:.3f}",
+                    {"signal": signal, "tool": tool.name}, spec_id=context.spec_id, operation_id=operation_id,
+                )
+                try:  # a failed notification never disables the limit
+                    self.alert(
+                        run_id=context.run_id, spec_id=context.spec_id, kind=f"execution.{signal}",
+                        dedup_key=f"watchdog:{operation_id}:{attempt}:{signal}", message=f"{tool.name}: {signal}",
+                    )
+                except PersistenceFailure:
+                    raise
+                except Exception:
+                    pass
+            if interrupt and (expired := TIMEOUTS & set(signals)):
+                raise OperationTimeout(sorted(expired)[0])
+
+        return watchdog, report
 
     def _complete(self, context, tool, call, operation_id, output) -> ToolResult:
         self._advance(context, operation_id, "tool.validating")
