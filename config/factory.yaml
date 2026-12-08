@@ -1,0 +1,21 @@
+# Owner-editable factory defaults. Agents cannot change these.
+retries:
+  runtime: 3            # transient retries per logical operation (max 3)
+  model_correction: 2   # per logical agent invocation (max 2)
+  specification: 2      # automatic rework per logical spec (max 2, Workflow v0.6)
+  diagnostic_rounds: 3  # per investigation (max 3)
+execution_defaults:
+  max_steps: 10
+  max_tool_calls: 30
+  inactivity_timeout_seconds: 900
+  absolute_timeout_seconds: 3600
+concurrency:            # enforced when real parallelism arrives (phase 05)
+  global_max_active_agents: 3
+  per_run_max_active_agents: 3
+budgets:                # null = pending calibration (phase 03); real models require finite values
+  max_spec_tokens: null
+  max_spec_cost_usd: null
+  max_run_cost_usd: null
+persistence:
+  database: navora.db
+  startup_reconciliation: true

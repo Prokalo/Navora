@@ -87,10 +87,25 @@ class Metrics(Record):
         return self
 
 
+class ErrorCategory(StrEnum):
+    TRANSIENT_FAILURE = "transient_failure"
+    INVALID_OUTPUT = "invalid_output"
+    VALIDATION_FAILURE = "validation_failure"
+    AUTHORIZATION_DENIED = "authorization_denied"
+    BUDGET_EXCEEDED = "budget_exceeded"
+    UNCERTAIN_SIDE_EFFECT = "uncertain_side_effect"
+    MISSING_INFORMATION = "missing_information"
+    PERSISTENCE_FAILURE = "persistence_failure"
+    DEPLOYMENT_FAILURE = "deployment_failure"
+    INTERRUPTED = "interrupted"
+    UNEXPECTED_FAILURE = "unexpected_failure"
+
+
 class ExecutionError(Record):
     code: NonEmptyString
     message: NonEmptyString
-    kind: Literal["runtime", "invalid_output", "interrupted"]
+    # "runtime" is the Foundation spelling; see execution.categorize for how it routes.
+    kind: Literal["runtime"] | ErrorCategory
 
 
 class RunState(Record):

@@ -1,0 +1,8 @@
+channel: telegram
+transport: mock  # real transport is a later phase
+inactivity_warning_ratio: 0.75
+absolute_warning_ratio: 0.75
+context_thresholds: [0.35, 0.40]
+deduplicate: true
+emit_progress_events: true
+emit_context_alerts: true

@@ -1,28 +1,52 @@
 # Navora
 
-Navora is an agentic software factory under development. Its current foundation
-defines typed agent handoffs and execution state, and uses SQLite to persist
-checkpoint references, events, and pending notifications.
+Navora is an agentic software factory under development. The foundation defines
+typed agent handoffs and execution state. The core graph (SPEC-002) runs the whole
+workflow **offline**: models, parallel work, delivery and every unsafe operation are
+mocked. A passing mock run is not evidence of production readiness.
 
 ## Run locally
 
 Requires Python 3.14+ and [uv](https://docs.astral.sh/uv/).
 
 ```sh
-uv run python -m navora.demo
+uv run python -m navora.graph.demo   # core graph: L3 run with one integration failure
+uv run python -m navora.demo         # foundation demo
 uv run pytest
 ```
 
-The demo runs offline with five fake agents, a temporary SQLite database, and a
-fake notification adapter. It prints task status recovered from the database.
+Neither demo needs a provider, credentials or a network.
+
+## Core graph
+
+| Where | What |
+|---|---|
+| `src/navora/graph/` | Master, spec, agent and diagnostic LangGraph graphs; retries; recovery |
+| `src/navora/ledger/` | Append-only SQLite event log; application state is derived from it |
+| `src/navora/tools/` | Default-deny tool engine; the only real tool is local `fetch_git_tags` |
+| `src/navora/context/` | Scoped context with deterministic, retrievable compaction |
+| `src/navora/human.py` | Human gate and mock Telegram |
+| `config/` | Owner-editable limits and security policy, pinned per run |
+
+`config/security.yaml` ships with no allowed human responders, so no approval can
+succeed until the owner adds actor and chat IDs.
+
+### Where it stops on purpose
+
+These have no approved policy yet, so the run pauses or blocks instead of guessing:
+
+- complexity scores between 49 and 50, or 74 and 75;
+- "revise the specification and replan" re-entry;
+- propagating the cancellation of one L3 child;
+- recovery from exhausted technical or model failures;
+- clarification requested during the initial assessment.
+
+Still mocked or deferred: real models and SDK sandbox (phase 03), complexity scoring
+(04), parallel workers and real branch integration (05), GitHub, Greptile and CI (06),
+real Telegram (07). Timeouts are cooperative: a tool that never reports back cannot be
+preempted until it runs in an isolated process.
 
 ## Configure a target
 
 Set `project_name` and `repository_path` in `navora.toml`. The demo runs without
 a target or provider credentials.
-
-## Today’s progress
-
-- Implemented the SPEC-001 foundation, including typed agent handoffs, execution tracking, and SQLite persistence.
-- Added an offline demo for agent handoffs, state recovery, and notifications.
-- Verified all 71 tests, including invocation correlation, retry persistence, and usage replay.

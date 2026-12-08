@@ -1,0 +1,155 @@
+"""Typed contracts for graph-driven operations, bound to a backend.
+
+Phase 02 binds a mock backend: nothing here touches a repository or a service.
+"""
+
+from typing import Literal, Protocol
+
+from navora.contracts.execution import ReplayPolicy
+from navora.contracts.state import Record
+from navora.tools.contracts import Actor, Risk, SideEffect, ToolContext, ToolDefinition
+
+
+class TestRequest(Record):
+    suite: Literal["unit", "integration", "parent"]
+    subject: str
+    commit_sha: str
+
+
+class TestReport(Record):
+    passed: bool
+    failures: tuple[str, ...] = ()
+
+
+class MergeChildRequest(Record):
+    base_commit: str
+    child_commit: str
+    child_spec_id: str
+
+
+class MergeChildResult(Record):
+    merged: bool
+    integrated_commit: str | None = None
+
+
+class Candidate(Record):
+    commit_sha: str
+
+
+class Failure(Record):
+    test: str
+    owner_spec_ids: tuple[str, ...] = ()
+
+
+class FailedTests(Record):
+    failures: tuple[Failure, ...] = ()
+    infrastructure: bool = False
+
+
+class Conflict(Record):
+    path: str
+    spec_ids: tuple[str, ...]
+
+
+class Conflicts(Record):
+    conflicts: tuple[Conflict, ...] = ()
+
+
+class Diff(Record):
+    diff: str
+
+
+class DependencyGraph(Record):
+    dependencies: dict[str, tuple[str, ...]]
+
+
+class TargetedRequest(Record):
+    commit_sha: str
+    spec_ids: tuple[str, ...]
+
+
+class TargetedResult(Record):
+    reproduced: bool
+    spec_ids: tuple[str, ...] = ()
+
+
+class PullRequestResult(Record):
+    pr_url: str
+    commit_sha: str
+
+
+class CheckResult(Record):
+    passed: bool
+    details: tuple[str, ...] = ()
+
+
+class MergeRequest(Record):
+    pr_url: str
+    commit_sha: str
+
+
+class MergeResult(Record):
+    merged: bool
+    merged_sha: str | None = None
+
+
+class DeployRequest(Record):
+    merged_sha: str
+
+
+class DeployResult(Record):
+    deployed: bool
+
+
+class Backend(Protocol):
+    def perform(self, name: str, context: ToolContext, arguments: Record) -> Record: ...
+    def verify(self, name: str, context: ToolContext, arguments: Record) -> object: ...
+
+
+_AGENT_TESTERS = frozenset({Actor.BUILDER, Actor.REVIEWER, Actor.CONTROLLER})
+_CONTROLLER = frozenset({Actor.CONTROLLER})
+
+# name, risk, input, output, actors, extra definition fields
+_OPERATIONS = (
+    ("run_tests", Risk.T3, TestRequest, TestReport, _AGENT_TESTERS, {"timeout_class": "tests"}),
+    ("run_targeted_test", Risk.T3, TargetedRequest, TargetedResult, _CONTROLLER,
+     {"timeout_class": "tests", "requires_diagnosis": True}),
+    ("get_failed_tests", Risk.T1, Candidate, FailedTests, _CONTROLLER, {}),
+    ("get_merge_conflicts", Risk.T1, Candidate, Conflicts, _CONTROLLER, {}),
+    ("get_git_diff", Risk.T1, Candidate, Diff, _CONTROLLER, {}),
+    ("get_dependency_graph", Risk.T1, Candidate, DependencyGraph, _CONTROLLER, {}),
+    ("greptile_review", Risk.T1, Candidate, CheckResult, _CONTROLLER, {}),
+    ("run_ci_checks", Risk.T1, Candidate, CheckResult, _CONTROLLER, {}),
+    ("merge_child", Risk.T4, MergeChildRequest, MergeChildResult, _CONTROLLER, {}),
+    ("push_branch", Risk.T4, Candidate, Candidate, _CONTROLLER, {}),
+    ("create_pull_request", Risk.T4, Candidate, PullRequestResult, _CONTROLLER, {}),
+    ("merge_pull_request", Risk.T5, MergeRequest, MergeResult, _CONTROLLER,
+     {"requires_approval": True, "approval_action": "merge"}),
+    ("deploy", Risk.T5, DeployRequest, DeployResult, _CONTROLLER,
+     {"requires_approval": True, "approval_action": "merge", "requires_merged": True}),
+)
+
+_EFFECTS = {
+    Risk.T1: SideEffect.READ_ONLY, Risk.T3: SideEffect.CONTROLLED_EXECUTION,
+    Risk.T4: SideEffect.EXTERNAL_MUTATION, Risk.T5: SideEffect.CRITICAL,
+}
+
+
+def workflow_tools(backend: Backend) -> tuple[ToolDefinition, ...]:
+    def bind(name):
+        return (
+            lambda context, arguments: backend.perform(name, context, arguments),
+            lambda context, arguments: backend.verify(name, context, arguments),
+        )
+
+    tools = []
+    for name, risk, input_model, output_model, actors, extra in _OPERATIONS:
+        handler, verify = bind(name)
+        read = risk == Risk.T1
+        tools.append(ToolDefinition(
+            name=name, version="1.0.0", description=name.replace("_", " "), risk=risk, side_effect=_EFFECTS[risk],
+            allowed_actors=actors, input_model=input_model, output_model=output_model, handler=handler,
+            replay_policy=ReplayPolicy.SAFE_READ if read else ReplayPolicy.RECONCILE,
+            reconcile=None if read else verify, model_callable=False, mock=True, **extra,
+        ))
+    return tuple(tools)

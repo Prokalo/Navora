@@ -1,0 +1,25 @@
+authorization:
+  default_policy: deny
+  allow_unrestricted_shell: false
+  allow_agent_policy_changes: false
+isolation:
+  workspace_scoped: true
+  sandbox_required_for_untrusted_execution: true
+  network_default: deny
+  allowed_destinations: []
+secrets:
+  expose_to_model: false
+  redact_from_logs: true
+human_approval:
+  channel: telegram
+  expiration_seconds: 86400
+  single_use: true
+  bind_to_commit: true
+  revalidate_required_checks: true
+  # Identities allowed to answer. Empty means every reply is rejected.
+  allowed_actors: []
+  allowed_chats: []
+audit:
+  enabled: true
+  append_only: true
+  fail_closed: true

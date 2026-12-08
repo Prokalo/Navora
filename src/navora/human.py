@@ -1,0 +1,205 @@
+"""Human Gate and notifications.
+
+request -> notify -> (graph interrupts) -> authenticate reply -> validate current
+evidence -> persist -> consume once. A reply is recorded before the graph resumes.
+"""
+
+from datetime import timedelta
+from typing import Protocol
+from uuid import UUID
+
+from navora.config import NonEmptyString
+from navora.contracts.state import (
+    DECISION_ACTIONS, Action, DecisionStatus, DecisionType, HumanDecisionState, Record, Status,
+)
+from navora.identifiers import derive
+from navora.ledger.redaction import redact_text
+from navora.ledger.store import Ledger, PersistenceFailure
+from navora.policy import Policy
+
+
+class Notification(Record):
+    dedup_key: NonEmptyString
+    kind: NonEmptyString
+    run_id: UUID
+    spec_id: UUID
+    message: NonEmptyString
+    decision_id: UUID | None = None
+
+
+class HumanReply(Record):
+    """Every binding is echoed back so a reply cannot be applied to something else."""
+    decision_id: UUID
+    project_id: UUID
+    run_id: UUID
+    spec_id: UUID
+    actor: NonEmptyString
+    chat_id: NonEmptyString
+    token: str
+    action: Action
+    instructions: NonEmptyString | None = None
+    additional_retry_budget: int | None = None
+    pr_url: str | None = None
+    commit_sha: str | None = None
+
+
+class Transport(Protocol):
+    def send(self, notification: Notification) -> bool: ...
+    def authenticate(self, reply: HumanReply) -> bool: ...
+
+
+class MockTelegram:
+    """Offline stand-in. Real transport authentication is a later phase."""
+
+    def __init__(self, *, token: str = "mock-token"):
+        self.token, self.sent, self.down = token, [], False
+
+    def send(self, notification: Notification) -> bool:
+        if self.down:
+            raise ConnectionError("Mock transport is unavailable")
+        self.sent.append(notification)
+        return True
+
+    def authenticate(self, reply: HumanReply) -> bool:
+        return reply.token == self.token
+
+
+class Notifier:
+    def __init__(self, ledger: Ledger, transport: Transport):
+        self.ledger, self.transport = ledger, transport
+
+    def __call__(
+        self, *, run_id: UUID, spec_id: UUID, kind: str, dedup_key: str, message: str, decision_id: UUID | None = None,
+    ) -> None:
+        """Delivery failure is recorded, never raised: safety does not depend on notification."""
+        status = self.ledger.state(run_id).notifications.get(dedup_key)
+        if status == "delivered":
+            return
+        notification = Notification(
+            dedup_key=dedup_key, kind=kind, run_id=run_id, spec_id=spec_id, message=redact_text(message),
+            decision_id=decision_id,
+        )
+        if status is None:
+            self.ledger.record(
+                run_id, "notification.requested", dedup_key, {"dedup_key": dedup_key, "kind": kind},
+                spec_id=spec_id,
+            )
+        try:
+            delivered = self.transport.send(notification) is True
+        except Exception:
+            delivered = False
+        self.ledger.record(
+            run_id, f"notification.{'delivered' if delivered else 'failed'}", dedup_key, {"dedup_key": dedup_key},
+            spec_id=spec_id,
+        )
+
+
+class DecisionRejected(ValueError):
+    """The reply authorizes nothing."""
+
+
+class HumanGate:
+    def __init__(self, ledger: Ledger, policy: Policy, notifier: Notifier):
+        self.ledger, self.policy, self.notifier = ledger, policy, notifier
+
+    def request(
+        self, run_id: UUID, spec_id: UUID, key: str, *, decision_type: DecisionType, action: str, reason: str,
+        evidence_refs: tuple[str, ...] = (), pr_url: str | None = None, commit_sha: str | None = None,
+    ) -> HumanDecisionState:
+        """Idempotent per `key`; an expired unanswered request is replaced by a fresh one."""
+        generation = 0
+        while True:
+            decision_id = derive(run_id, "decision", key, generation)
+            state = self.ledger.state(run_id)
+            existing = state.decisions.get(str(decision_id))
+            if existing is None:
+                break
+            expired = self.ledger.clock() >= state.bindings[str(decision_id)].expires_at
+            if existing.status == DecisionStatus.RESOLVED or not expired:
+                return existing
+            generation += 1
+        now = self.ledger.clock()
+        waiting = Status.WAITING if decision_type == DecisionType.APPROVAL else Status.PAUSED
+        if state.spec(spec_id).status != waiting:
+            self.ledger.record(
+                run_id, "spec.transitioned", f"gate:{decision_id}", {"status": waiting}, spec_id=spec_id,
+            )
+        decision = HumanDecisionState(
+            decision_id=decision_id, spec_id=spec_id, decision_type=decision_type, reason=redact_text(reason),
+            available_actions=tuple(sorted(DECISION_ACTIONS[decision_type])), requested_at=now,
+            evidence_refs=evidence_refs, pr_url=pr_url, commit_sha=commit_sha,
+        )
+        self.ledger.record(
+            run_id, "human.requested", str(decision_id), {
+                "decision": decision, "action": action,
+                "expires_at": now + timedelta(seconds=self.policy.security.human_approval.expiration_seconds),
+            }, spec_id=spec_id,
+        )
+        self.notifier(
+            run_id=run_id, spec_id=spec_id, kind=f"human.{decision_type.value.lower()}",
+            dedup_key=f"decision:{decision_id}", message=reason, decision_id=decision_id,
+        )
+        return decision
+
+    def submit(self, reply: HumanReply) -> HumanDecisionState:
+        reply = HumanReply.model_validate(reply)
+        state = self.ledger.state(reply.run_id)
+        decision = state.decisions.get(str(reply.decision_id))
+        if state.run is None or decision is None:
+            raise DecisionRejected("Unknown request")
+        problem = self._problem(state, decision, reply)
+        if problem is None:
+            try:
+                resolved = HumanDecisionState.model_validate({
+                    **decision.model_dump(), "status": DecisionStatus.RESOLVED, "resolved_at": self.ledger.clock(),
+                    "selected_action": reply.action, "instructions": reply.instructions,
+                    "additional_retry_budget": reply.additional_retry_budget,
+                })
+            except ValueError:
+                problem = "The action is missing required instructions or budget"
+        if problem is not None:
+            self.ledger.record(
+                reply.run_id, "human.rejected", f"{reply.decision_id}:{self.ledger.head(reply.run_id)}",
+                {"decision_id": reply.decision_id, "actor": reply.actor, "reason": problem}, spec_id=decision.spec_id,
+            )
+            raise DecisionRejected(problem)
+        self.ledger.record(
+            reply.run_id, "human.decided", str(reply.decision_id), {"decision": resolved, "responder": reply.actor},
+            spec_id=decision.spec_id,
+        )
+        return resolved
+
+    def _problem(self, state, decision: HumanDecisionState, reply: HumanReply) -> str | None:
+        allowed = self.policy.security.human_approval
+        if not self.notifier.transport.authenticate(reply):
+            return "Transport authentication failed"
+        if reply.actor not in allowed.allowed_actors or reply.chat_id not in allowed.allowed_chats:
+            return "Actor or chat is not authorized"
+        if decision.status != DecisionStatus.PENDING:
+            return "The request has already been used"
+        if self.ledger.clock() >= state.bindings[str(decision.decision_id)].expires_at:
+            return "The request has expired"
+        if (reply.project_id, reply.run_id, reply.spec_id) != (
+            state.run.project_id, state.run.run_id, decision.spec_id,
+        ):
+            return "The reply is bound to a different scope"
+        if reply.action not in decision.available_actions:
+            return "The action is not offered by this request"
+        if decision.decision_type == DecisionType.APPROVAL:
+            current = (state.delivery.pr_url, state.delivery.commit_sha)
+            if current != (decision.pr_url, decision.commit_sha) or current != (reply.pr_url, reply.commit_sha):
+                return "The approval no longer matches the reviewed commit"
+            if reply.action == Action.APPROVE and state.delivery.checks_passed is not True:
+                return "Required checks are no longer passing"
+        return None
+
+    def consume(self, run_id: UUID, decision_id: UUID) -> HumanDecisionState:
+        """Spend a resolved decision exactly once; replaying the same consumption is harmless."""
+        state = self.ledger.state(run_id)
+        decision = state.decisions[str(decision_id)]
+        if decision.status != DecisionStatus.RESOLVED:
+            raise PersistenceFailure("Only recorded decisions can be consumed")
+        self.ledger.record(
+            run_id, "human.consumed", str(decision_id), {"decision_id": decision_id}, spec_id=decision.spec_id,
+        )
+        return decision

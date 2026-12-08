@@ -2,7 +2,7 @@
 
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Protocol, Self
+from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import UUID4, Field, model_validator
 
@@ -39,10 +39,26 @@ class Finding(Record):
     source_refs: Texts = ()
 
 
+class FailureOrigin(StrEnum):
+    CHILD = "child"
+    PARENT = "parent"
+    INFRASTRUCTURE = "infrastructure"
+    UNKNOWN = "unknown"
+
+
+class Hypothesis(Record):
+    """A proposed failure attribution. Python verifies it before anything acts on it."""
+    origin: FailureOrigin
+    root_cause: NonEmptyString
+    affected_spec_ids: tuple[UUID4, ...] = ()
+    evidence_refs: Texts = ()
+
+
 class ResearcherOutput(Record):
     findings: tuple[Finding, ...]
     sources: Texts
     open_questions: Texts = ()
+    hypotheses: tuple[Hypothesis, ...] = ()
 
     @model_validator(mode="after")
     def validate_sources(self) -> Self:
@@ -63,10 +79,20 @@ class TaskDependency(Record):
     prerequisite_id: UUID4
 
 
+class ChildProposal(Record):
+    """An L3 decomposition entry. Python assigns the specification identity."""
+    key: NonEmptyString
+    spec_name: NonEmptyString
+    specification: NonEmptyString
+    complexity_level: Literal[Complexity.L1, Complexity.L2]
+    depends_on: Texts = ()
+
+
 class PlannerOutput(Record):
     steps: tuple[TaskStep, ...]
     dependencies: tuple[TaskDependency, ...] = ()
     success_criteria: Texts
+    children: tuple[ChildProposal, ...] = ()
 
     @model_validator(mode="after")
     def validate_dependencies(self) -> Self:

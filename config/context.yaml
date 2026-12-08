@@ -1,0 +1,7 @@
+warning_threshold: 0.35
+quality_threshold: 0.40
+compaction_target: 0.25
+enforce_quality_threshold: false
+compaction_mode: deterministic
+semantic_summarization: false
+automatic_rollover: false

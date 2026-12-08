@@ -1,0 +1,8 @@
+agent: builder
+# Omitted execution values inherit factory.yaml.
+execution:
+  max_steps: 10
+  max_tool_calls: 30
+budgets:
+  max_total_tokens: null
+  max_cost_usd: null
