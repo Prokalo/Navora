@@ -5,7 +5,7 @@ import pytest
 
 from navora.config import ConfigurationError
 from navora.contracts.state import Role
-from navora.policy import load_policy
+from navora.policy import Policy, load_policy
 
 CONFIG = Path(__file__).parents[2] / "config"
 
@@ -44,6 +44,17 @@ def test_shipped_policy_loads_with_approved_defaults():
     ("security.yaml", "default_policy: deny", "default_policy: allow"),
     ("tools.yaml", "inactivity_seconds: 30", "inactivity_seconds: 300"),
     ("agents/builder.yaml", "agent: builder", "agent: reviewer"),
+    ("factory.yaml", "max_steps: 10", 'max_steps: "10"'),
+    ("factory.yaml", "inactivity_timeout_seconds: 900", 'inactivity_timeout_seconds: "900"'),
+    ("factory.yaml", "max_spec_cost_usd: null", "max_spec_cost_usd: .inf"),
+    ("factory.yaml", "max_spec_cost_usd: null", "max_spec_cost_usd: .nan"),
+    ("factory.yaml", "database: navora.db", "database: !!python/name:os.system"),
+    ("factory.yaml", "database: navora.db", "database: 2026-01-01"),
+    ("context.yaml", "quality_threshold: 0.40", "quality_threshold: 0.35"),
+    ("notifications.yaml", "emit_context_alerts: true", 'emit_context_alerts: "yes"'),
+    ("security.yaml", "allow_unrestricted_shell: false", "allow_unrestricted_shell: 0"),
+    ("tools.yaml", "timeouts:", "disabled: [Not-A-Name]\ntimeouts:"),
+    ("tools.yaml", "timeouts:", "versions: [{name: a, version: latest}]\ntimeouts:"),
 ])
 def test_invalid_or_contradictory_settings_are_rejected(config_dir, name, old, new):
     edit(config_dir, name, old, new)
@@ -69,3 +80,36 @@ def test_role_override_and_constrained_run_override(config_dir):
     assert tightened.limits(Role.PLANNER).max_steps == 3 and tightened.version != policy.version
     with pytest.raises(ConfigurationError):
         policy.restrict(max_steps=11)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("database: navora.db", "database: ghp_abcdefghijklmnopqrstuvwxyz0123"),
+    ("database: navora.db", "database: navora.db\n  ghp_abcdefghijklmnopqrstuvwxyz0123: 1"),
+])
+def test_secrets_are_refused_and_never_echoed(config_dir, old, new):
+    edit(config_dir, "factory.yaml", old, new)
+    with pytest.raises(ConfigurationError) as error:
+        load_policy(config_dir)
+    assert "ghp_" not in str(error.value)
+
+
+def test_pinned_snapshot_is_immutable_and_unchanged_by_new_configuration(config_dir):
+    # Digests recorded before SPEC-002.3: runs pinned then must still resume.
+    assert Policy().version == "cfg-9b636d31b28ed60850173a23"
+    assert load_policy(config_dir).version == "cfg-172d34d2967b9544c742c496"
+    pinned = load_policy(config_dir)
+    with pytest.raises(TypeError):
+        pinned.agents[Role.BUILDER] = pinned.agents[Role.PLANNER]
+    edit(config_dir, "tools.yaml", "timeouts:", "disabled: [fetch_git_tags]\ntimeouts:")
+    newer = load_policy(config_dir)
+    assert newer.version != pinned.version and pinned.tools.disabled == ()
+    assert Policy.model_validate(newer.model_dump(mode="json")).version == newer.version
+
+
+@pytest.mark.parametrize("limits", [
+    {"max_steps": 0}, {"max_steps": "3"}, {"max_steps": True}, {"unknown": 1},
+    {"absolute_timeout_seconds": 10},
+])
+def test_invalid_run_overrides_are_typed_failures(limits):
+    with pytest.raises(ConfigurationError):
+        Policy().restrict(**limits)

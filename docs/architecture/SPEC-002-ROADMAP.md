@@ -11,7 +11,7 @@ live in `specs/`, which is not version controlled.
 |---|---|---|---|
 | 02.1 | Design | specification documents | Complete |
 | 02.2 | State, intake, attempts, errors, diagnostic and event contracts | `contracts/`, `graph/channels.py`, `graph/handoffs.py` | **Closed** against SPEC-002.2, with the deferrals below |
-| 02.3 | Typed tools, registry, validated config | `tools/contracts.py`, `policy.py`, `config/` | Implemented early; to be audited against the approved SPEC-002.3 |
+| 02.3 | Typed tools, registry, validated config | `tools/contracts.py`, `policy.py`, `config/` | **Audited** against SPEC-002.3 revision 1.1, with the deviations below |
 | 02.4 | Executor, permissions, reference tool, mocks | `tools/engine.py`, `tools/git_tags.py` | Implemented early; not audited against a sub-specification |
 | 02.5 | Agent graph, context builder, budgets, alerts | `graph/agent.py`, `context/` | Implemented early; does not use the 02.2 contracts |
 | 02.6 | Master, spec and diagnostic routing; integration mocks | `graph/master.py`, `spec.py`, `diagnostic.py` | Implemented early; does not use the 02.2 gates |
@@ -32,10 +32,25 @@ Everything else below is defined and tested, or missing, but not in the running 
 
 ### 02.3 Typed tools and configuration
 
-| ID | Obligation |
-|---|---|
-| O-01 | Reconciliation callbacks receive only a tool's arguments, not the operation identity. Two operations with identical arguments are indistinguishable, so an earlier effect can answer for a later one (for example integration tests re-run after infrastructure recovery). Revalidation avoids this with `validation_revision`; the contract needs the identity. |
-| O-02 | Review `TestRequest.validation_revision`, added in the 02.2 closeout, against the approved tool contracts. |
+Closed: reconciliation now receives `ToolContext.operation_id` (O-01).
+`TestRequest.validation_revision` is kept, because recorded requests include it, but
+reconciliation no longer depends on it (O-02).
+
+Deviations and limits:
+
+- `ToolPolicy` is the policy fields of `ToolDefinition`, and `ConfigSnapshot` is
+  `Policy`. The handler and reconcile callbacks are still fields of the definition;
+  they are excluded from manifests, digests and schemas. Separating them belongs to 02.4.
+- `ReplayPolicy.NEVER` was added to the 02.2 enum.
+- A run records its registry digest. Any change to tool metadata or schemas (including
+  one caused by a Pydantic upgrade) blocks resuming that run; historical builds cannot
+  be restored. Runs pinned before 02.3 have no digest and are not checked.
+- A blocked run raises out of `Runtime.recover()`, so later runs are not recovered.
+- Revocations are a contract and a pure function (`survives_revocation`). Nothing
+  distributes or checks them (02.4).
+- Resource scopes filter the schemas shown to models. The engine does not enforce them
+  at execution (02.4).
+- Context thresholds now require warning < quality; they could previously be equal.
 
 ### 02.4 Executor and permissions
 

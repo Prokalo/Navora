@@ -25,7 +25,7 @@ from navora.graph.models import ModelAdapter, ModelRequest, ModelResponse
 from navora.identifiers import derive
 from navora.ledger.store import Ledger, PersistenceFailure, canonical, evidence_ref, plain
 from navora.policy import Policy, Timeout
-from navora.tools.contracts import Actor, ToolContext, TransientFailure
+from navora.tools.contracts import AGENT_SCOPES, Actor, ToolContext, TransientFailure
 from navora.tools.engine import ToolEngine
 from navora.watchdog import TIMEOUTS, Watchdog, WatchdogState
 
@@ -225,7 +225,7 @@ class AgentGraph:
             return self._finish(state, _failure(ErrorCategory.BUDGET_EXCEEDED, "budget", problem))
         request = state["request"]
         identity = request.identity
-        tools = self.engine.registry.exposed_to(Actor.of(request.role))
+        tools = self.engine.registry.schemas_for(Actor.of(request.role), AGENT_SCOPES)
         try:
             built = self.builder.build(
                 self._items(state), execution_id=identity.execution_id, capacity=self.model.capacity,
@@ -272,7 +272,7 @@ class AgentGraph:
             call = ModelRequest(
                 run_id=identity.run_id, execution_id=identity.execution_id, spec_id=identity.spec_id,
                 role=request.role, step=step,
-                context=state["built"].items, tools=self.engine.registry.exposed_to(Actor.of(request.role)),
+                context=state["built"].items, tools=self.engine.registry.schemas_for(Actor.of(request.role), AGENT_SCOPES),
             )
             response, error = self._complete(call)
             if error is not None:

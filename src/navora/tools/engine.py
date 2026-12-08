@@ -10,8 +10,6 @@ from dataclasses import replace
 from fnmatch import fnmatch
 from pathlib import Path
 
-from pydantic import ValidationError
-
 from navora.contracts.execution import OperationRecord, ReplayPolicy, ToolStatus
 from navora.contracts.state import Action, DecisionStatus, DecisionType, ErrorCategory, ExecutionError
 from navora.identifiers import derive
@@ -20,8 +18,8 @@ from navora.ledger.redaction import redact
 from navora.ledger.store import Ledger, PersistenceFailure, evidence_ref, plain
 from navora.policy import Policy
 from navora.tools.contracts import (
-    NOT_EXECUTED, Actor, Risk, ToolCall, ToolContext, ToolDefinition, ToolRegistry, ToolResult,
-    TransientFailure, UncertainEffect,
+    NOT_EXECUTED, Actor, Approval, Risk, ToolCall, ToolContext, ToolDefinition, ToolRegistry, ToolResult,
+    TransientFailure, UncertainEffect, invalid_fields,
 )
 from navora.watchdog import TIMEOUTS, OperationTimeout, Watchdog
 
@@ -56,7 +54,8 @@ class ToolEngine:
         alert: Callable[..., None] = lambda **fields: None,
     ):
         self.monotonic, self.alert = monotonic, alert
-        self.ledger, self.registry, self.policy = ledger, registry, policy
+        self.ledger, self.policy = ledger, policy
+        self.registry = registry.freeze(disabled=policy.tools.disabled, selected=policy.tools.versions)
         self.protected = tuple(Path(item).resolve() for item in (ledger.path, *protected_paths))
         self.sleep, self.crash = sleep, crash
 
@@ -82,6 +81,7 @@ class ToolEngine:
                 raise PersistenceFailure("Operation identity reused for a different request")
             if operation.status in _TERMINAL:
                 return self._result(context, operation_id, reused=True)
+            tool = self._same_version(tool, request)
 
         operation = self._operation(context, operation_id)
         if operation.status in _INTERRUPTED:
@@ -92,11 +92,11 @@ class ToolEngine:
         if denial := self._authorize(context, tool, call, operation_id):
             return self._finish(context, operation_id, "tool.denied", denial)
         try:
-            arguments = tool.input_model.model_validate(call.arguments)
-        except ValidationError as error:
-            fields = ", ".join(".".join(map(str, item["loc"])) or "arguments" for item in error.errors())
+            arguments = tool.parse_input(call.arguments)
+        except ValueError as error:
             return self._finish(context, operation_id, "tool.failed", _error(
-                ErrorCategory.INVALID_OUTPUT, "invalid_arguments", f"Arguments failed validation: {fields}",
+                ErrorCategory.INVALID_OUTPUT, "invalid_arguments",
+                f"Arguments failed validation: {invalid_fields(error)}",
             ))
         if self._operation(context, operation_id).status == ToolStatus.REQUESTED:
             self._advance(context, operation_id, "tool.authorized")
@@ -114,8 +114,15 @@ class ToolEngine:
             call_id=request.data["call_id"], name=operation.name,
             arguments=self.ledger.evidence(request.data["arguments_ref"]),
         )
-        self._reconcile(context, self.registry.get(operation.name), call, operation_id)
+        self._reconcile(
+            context, self._same_version(self.registry.get(operation.name), request), call, operation_id,
+        )
         return self._operation(context, operation_id).status
+
+    @staticmethod
+    def _same_version(tool: ToolDefinition | None, request) -> ToolDefinition | None:
+        """A recorded operation is never silently moved to another version."""
+        return tool if tool is not None and tool.version == request.data["version"] else None
 
     def _run(self, context, tool: ToolDefinition, arguments, call, operation_id) -> ToolResult:
         attempts_allowed = 1 + self.policy.factory.retries.runtime
@@ -128,7 +135,7 @@ class ToolEngine:
             self.crash("before_execution")
             watchdog, report = self._watch(context, tool, operation_id)
             try:
-                supervised = replace(context, progress=lambda milestone="progress": report(
+                supervised = replace(context, operation_id=operation_id, progress=lambda milestone="progress": report(
                     watchdog.progress(milestone), interrupt=True,
                 ))
                 output = tool.handler(supervised, arguments)
@@ -142,7 +149,7 @@ class ToolEngine:
                     continue
                 error = _error(ErrorCategory.TRANSIENT_FAILURE, "transient", "The operation failed transiently")
                 attempts = self._operation(context, operation_id).attempts
-                if attempts >= attempts_allowed:
+                if attempts >= attempts_allowed or tool.replay_policy == ReplayPolicy.NEVER:
                     return self._finish(context, operation_id, "tool.failed", error)
                 self._advance(context, operation_id, "tool.retrying", {"error": error})
                 self.sleep(min(2 ** (attempts - 1), 30))
@@ -191,8 +198,8 @@ class ToolEngine:
     def _complete(self, context, tool, call, operation_id, output) -> ToolResult:
         self._advance(context, operation_id, "tool.validating")
         try:
-            validated = tool.output_model.model_validate(output)
-        except ValidationError:
+            validated = tool.parse_output(output)
+        except ValueError:
             error = _error(ErrorCategory.UNEXPECTED_FAILURE, "invalid_tool_output", "Output failed validation")
             if tool.replay_policy == ReplayPolicy.SAFE_READ:
                 return self._finish(context, operation_id, "tool.failed", error)
@@ -213,9 +220,11 @@ class ToolEngine:
             self._advance(context, operation_id, "tool.retrying")
             return None
         outcome = None
-        if tool is not None and tool.reconcile is not None:
+        if tool is not None and tool.replay_policy != ReplayPolicy.NEVER and tool.reconcile is not None:
             try:
-                outcome = tool.reconcile(context, tool.input_model.model_validate(call.arguments))
+                outcome = tool.reconcile(
+                    replace(context, operation_id=operation_id), tool.parse_input(call.arguments),
+                )
             except Exception:
                 outcome = None
         if outcome is NOT_EXECUTED:
@@ -223,8 +232,8 @@ class ToolEngine:
             return None
         if outcome is not None:
             try:
-                content = redact(plain(tool.output_model.model_validate(outcome)))
-            except ValidationError:
+                content = redact(plain(tool.parse_output(outcome)))
+            except ValueError:
                 pass
             else:
                 self._advance(
@@ -254,7 +263,7 @@ class ToolEngine:
                 return deny("no_diagnosis", "The operation belongs to an open investigation")
         if tool.risk == Risk.T2 and context.workspace is None:
             return deny("no_workspace", "Mutation requires an assigned writable workspace")
-        if tool.risk in {Risk.T4, Risk.T5} and not context.workflow_authorized:
+        if (tool.risk in {Risk.T4, Risk.T5} or tool.approval == Approval.WORKFLOW) and not context.workflow_authorized:
             return deny("not_workflow_authorized", "External mutation requires workflow authorization")
         if tool.risk == Risk.T5 and state.spec(context.spec_id).parent_spec_id is not None:
             return deny("child_delivery", "Child specifications are never merged or deployed")
@@ -308,5 +317,6 @@ class ToolEngine:
         output = self.ledger.evidence(operation.result_ref) if operation.result_ref else None
         return ToolResult(
             operation_id=operation_id, name=operation.name, status=operation.status, output=output,
+            call_id=self.ledger.find(context.run_id, "tool.requested", str(operation_id)).data["call_id"],
             result_ref=operation.result_ref, error=operation.error, reused=reused,
         )

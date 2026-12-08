@@ -11,7 +11,7 @@ from navora.contracts.state import Role
 from navora.graph import workflow_tools as ops
 from navora.graph.models import ModelRequest, ModelResponse, Usage
 from navora.identifiers import commit_id
-from navora.ledger.store import Ledger, canonical
+from navora.ledger.store import Ledger
 from navora.tools.contracts import NOT_EXECUTED
 
 
@@ -42,17 +42,14 @@ class MockWorld:
 
     # Operations -----------------------------------------------------------
 
-    def _signature(self, name, context, arguments) -> str:
-        return canonical([name, str(context.run_id), str(context.spec_id), arguments.model_dump(mode="json")])
-
     def verify(self, name, context, arguments):
-        return self.effects.get(self._signature(name, context, arguments), NOT_EXECUTED)
+        return self.effects.get(str(context.operation_id), NOT_EXECUTED)
 
     def perform(self, name, context, arguments):
         label = self.name(context.run_id, context.spec_id)
         self.performed.append(f"{name}:{getattr(arguments, 'subject', label)}")
         result = getattr(self, f"_{name}")(context, arguments, label)
-        self.effects[self._signature(name, context, arguments)] = result
+        self.effects[str(context.operation_id)] = result
         return result
 
     def _run_tests(self, context, arguments, label):

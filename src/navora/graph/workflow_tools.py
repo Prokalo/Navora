@@ -7,15 +7,17 @@ from typing import Literal, Protocol
 
 from navora.contracts.execution import ReplayPolicy
 from navora.contracts.state import Record
-from navora.tools.contracts import Actor, Risk, SideEffect, ToolContext, ToolDefinition
+from navora.tools.contracts import (
+    Actor, Approval, Isolation, Risk, Scope, SideEffect, ToolContext, ToolDefinition,
+)
 
 
 class TestRequest(Record):
     suite: Literal["unit", "integration", "parent"]
     subject: str
     commit_sha: str
-    # Set when an unchanged commit is tested again, so that reconciliation, which only sees
-    # arguments, cannot mistake an earlier result for this run.
+    # Set when an unchanged commit is tested again. Reconciliation identifies the run by
+    # `ToolContext.operation_id`; this stays because recorded requests include it.
     validation_revision: int = 0
 
 
@@ -123,13 +125,13 @@ _OPERATIONS = (
     ("get_dependency_graph", Risk.T1, Candidate, DependencyGraph, _CONTROLLER, {}),
     ("greptile_review", Risk.T1, Candidate, CheckResult, _CONTROLLER, {}),
     ("run_ci_checks", Risk.T1, Candidate, CheckResult, _CONTROLLER, {}),
-    ("merge_child", Risk.T4, MergeChildRequest, MergeChildResult, _CONTROLLER, {}),
-    ("push_branch", Risk.T4, Candidate, Candidate, _CONTROLLER, {}),
-    ("create_pull_request", Risk.T4, Candidate, PullRequestResult, _CONTROLLER, {}),
+    ("merge_child", Risk.T4, MergeChildRequest, MergeChildResult, _CONTROLLER, {"approval": Approval.WORKFLOW}),
+    ("push_branch", Risk.T4, Candidate, Candidate, _CONTROLLER, {"approval": Approval.WORKFLOW}),
+    ("create_pull_request", Risk.T4, Candidate, PullRequestResult, _CONTROLLER, {"approval": Approval.WORKFLOW}),
     ("merge_pull_request", Risk.T5, MergeRequest, MergeResult, _CONTROLLER,
-     {"requires_approval": True, "approval_action": "merge"}),
+     {"approval": Approval.HUMAN, "approval_action": "merge"}),
     ("deploy", Risk.T5, DeployRequest, DeployResult, _CONTROLLER,
-     {"requires_approval": True, "approval_action": "merge", "requires_merged": True}),
+     {"approval": Approval.DEPLOYMENT_POLICY, "approval_action": "merge", "requires_merged": True}),
 )
 
 _EFFECTS = {
@@ -153,6 +155,8 @@ def workflow_tools(backend: Backend) -> tuple[ToolDefinition, ...]:
             name=name, version="1.0.0", description=name.replace("_", " "), risk=risk, side_effect=_EFFECTS[risk],
             allowed_actors=actors, input_model=input_model, output_model=output_model, handler=handler,
             replay_policy=ReplayPolicy.SAFE_READ if read else ReplayPolicy.RECONCILE,
-            reconcile=None if read else verify, model_callable=False, mock=True, **extra,
+            reconcile=None if read else verify, model_callable=False, mock=True, budget_ref="workflow",
+            scopes={Scope.DELIVERY_TARGET if risk in {Risk.T4, Risk.T5} else Scope.REPOSITORY},
+            isolation=Isolation.SANDBOX if risk == Risk.T3 else Isolation.NONE, **extra,
         ))
     return tuple(tools)

@@ -3,11 +3,14 @@
 import os
 import subprocess
 from pathlib import Path
+from typing import Annotated, Self
+
+from pydantic import Field, model_validator
 
 from navora.contracts.execution import ReplayPolicy
 from navora.contracts.state import Record
 from navora.tools.contracts import (
-    AGENTS, Risk, SideEffect, ToolContext, ToolDefinition, TransientFailure,
+    AGENTS, Risk, Scope, SideEffect, ToolContext, ToolDefinition, TransientFailure,
 )
 
 
@@ -16,7 +19,13 @@ class FetchGitTagsInput(Record):
 
 
 class FetchGitTagsOutput(Record):
-    tags: tuple[str, ...]
+    tags: tuple[Annotated[str, Field(min_length=1)], ...]
+
+    @model_validator(mode="after")
+    def validate_order(self) -> Self:
+        if list(self.tags) != sorted(set(self.tags)):
+            raise ValueError("Tags must be unique and in ordinal order")
+        return self
 
 
 def _fetch_git_tags(timeout: float):
@@ -44,6 +53,7 @@ def _fetch_git_tags(timeout: float):
 def fetch_git_tags(timeout: float = 120) -> ToolDefinition:
     return ToolDefinition(
         name="fetch_git_tags", version="1.0.0", description="List the tags of the assigned local repository.",
-        risk=Risk.T1, side_effect=SideEffect.READ_ONLY, allowed_actors=AGENTS, input_model=FetchGitTagsInput,
+        risk=Risk.T1, side_effect=SideEffect.READ_ONLY, allowed_actors=AGENTS, scopes={Scope.REPOSITORY},
+        input_model=FetchGitTagsInput,
         output_model=FetchGitTagsOutput, handler=_fetch_git_tags(timeout), replay_policy=ReplayPolicy.SAFE_READ,
     )

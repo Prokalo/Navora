@@ -3,7 +3,7 @@
 from navora.contracts.execution import ReplayPolicy
 from navora.contracts.state import Record
 from navora.ledger.store import Ledger
-from navora.tools.contracts import EVERYONE, Risk, SideEffect, ToolContext, ToolDefinition
+from navora.tools.contracts import EVERYONE, Risk, Scope, SideEffect, ToolContext, ToolDefinition
 
 
 class NoArguments(Record):
@@ -82,7 +82,7 @@ def retrieval_tools(ledger: Ledger) -> tuple[ToolDefinition, ...]:
     def tool(name, description, input_model, output_model, handler):
         return ToolDefinition(
             name=name, version="1.0.0", description=description, risk=Risk.T0, side_effect=SideEffect.READ_ONLY,
-            allowed_actors=EVERYONE, input_model=input_model, output_model=output_model, handler=handler,
+            allowed_actors=EVERYONE, scopes={Scope.OWN_RUN}, input_model=input_model, output_model=output_model, handler=handler,
             replay_policy=ReplayPolicy.SAFE_READ,
         )
 

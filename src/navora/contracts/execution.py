@@ -380,6 +380,7 @@ TOOL_TRANSITIONS: Mapping[ToolStatus, frozenset[ToolStatus]] = {
 class ReplayPolicy(StrEnum):
     SAFE_READ = "safe_read"
     RECONCILE = "reconcile"
+    NEVER = "never"  # no automatic replay or retry
 
 
 class OperationRecord(Record):

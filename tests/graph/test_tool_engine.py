@@ -8,7 +8,7 @@ from navora.contracts.execution import ToolStatus
 from navora.contracts.state import ErrorCategory, Record
 from navora.policy import Policy
 from navora.tools.contracts import (
-    AGENTS, NOT_EXECUTED, Actor, Risk, SideEffect, ToolCall, ToolContext, ToolDefinition, ToolRegistry,
+    AGENTS, NOT_EXECUTED, Actor, Isolation, Risk, Scope, SideEffect, ToolCall, ToolContext, ToolDefinition, ToolRegistry,
     TransientFailure, UncertainEffect,
 )
 from navora.tools.engine import ToolEngine
@@ -65,7 +65,7 @@ def mutation(effects):
         name="apply_patch", version="1.0.0", description="mock write", risk=Risk.T2,
         side_effect=SideEffect.WORKSPACE_MUTATION, allowed_actors=frozenset({Actor.BUILDER}), input_model=PathInput,
         output_model=Done, handler=handler, replay_policy="reconcile", mock=True, path_arguments=("path",),
-        reconcile=reconcile,
+        reconcile=reconcile, scopes={Scope.WORKSPACE}, isolation=Isolation.WORKSPACE,
     )
 
 
@@ -204,3 +204,40 @@ def test_overrunning_read_is_interrupted_even_when_notification_fails(ledger, co
     result = engine.execute(context(), call(), operation_key="k")
     assert result.error.kind == ErrorCategory.TRANSIENT_FAILURE
     assert "execution.absolute_timeout" in alerts
+
+
+def test_never_replay_tool_is_not_retried_or_replayed(ledger, context, effects):
+    tool = replace(mutation(effects), replay_policy="never")
+    engine = ToolEngine(ledger, ToolRegistry((tool,)), Policy(), sleep=lambda _: None)
+    effects["fail"] = [TransientFailure()]
+    failed = engine.execute(context(), call("apply_patch", path="a"), operation_key="transient")
+    assert failed.status == ToolStatus.FAILED and effects["calls"] == 1
+    effects.update(calls=0, fail=[UncertainEffect()], reconcile=NOT_EXECUTED)
+    paused = engine.execute(context(), call("apply_patch", path="a"), operation_key="uncertain")
+    assert paused.status == ToolStatus.PAUSED and effects["calls"] == 1 and paused.call_id == "call-1"
+
+
+def test_handler_and_reconciliation_receive_the_operation_identity(ledger, context, effects):
+    seen = []
+
+    def handler(tool_context, arguments):
+        seen.append(tool_context.operation_id)
+        raise UncertainEffect
+
+    def reconcile(tool_context, arguments):
+        seen.append(tool_context.operation_id)
+        return Done()
+
+    tool = replace(mutation(effects), handler=handler, reconcile=reconcile)
+    result = ToolEngine(ledger, ToolRegistry((tool,)), Policy()).execute(
+        context(), call("apply_patch", path="a"), operation_key="k")
+    assert result.status == ToolStatus.COMPLETED and seen == [result.operation_id] * 2
+
+
+def test_disabled_tool_is_denied_and_non_finite_arguments_fail(ledger, context):
+    policy = Policy.model_validate(Policy().model_dump() | {"tools": {"disabled": ["fetch_git_tags"]}})
+    engine = ToolEngine(ledger, ToolRegistry((fetch_git_tags(),)), policy)
+    assert engine.execute(context(), call(), operation_key="off").error.code == "unknown_tool"
+    engine = ToolEngine(ledger, ToolRegistry((fetch_git_tags(),)), Policy())
+    result = engine.execute(context(), call(limit=float("nan")), operation_key="nan")
+    assert result.status == ToolStatus.FAILED and result.error.code == "invalid_arguments"

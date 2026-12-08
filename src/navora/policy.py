@@ -1,21 +1,27 @@
 """Owner-editable SPEC-002 policy: strict YAML, validated, versioned and pinned per run."""
 
-from collections.abc import Hashable
+import json
+from collections.abc import Hashable, Mapping
 from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated, Literal, Self
 
 import yaml
-from pydantic import Field, ValidationError, model_validator
+from pydantic import (
+    AfterValidator, Field, ValidationError, WrapSerializer, model_validator,
+)
 
 from navora.config import ConfigModel, ConfigurationError, NonEmptyString
 from navora.contracts.state import Role
+from navora.ledger.redaction import redact
 from navora.ledger.store import canonical
+from navora.tools.contracts import ToolIdentity, ToolName
 
 Positive = Annotated[int, Field(strict=True, gt=0)]
-Seconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
-Money = Annotated[float, Field(gt=0, allow_inf_nan=False)]
-Ratio = Annotated[float, Field(gt=0, lt=1)]
+Seconds = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+Money = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+Ratio = Annotated[float, Field(strict=True, gt=0, lt=1)]
 
 
 class Retries(ConfigModel):
@@ -80,8 +86,8 @@ class ContextPolicy(ConfigModel):
 
     @model_validator(mode="after")
     def validate_order(self) -> Self:
-        if not self.compaction_target < self.warning_threshold <= self.quality_threshold:
-            raise ValueError("Context thresholds require target < warning <= quality")
+        if not self.compaction_target < self.warning_threshold < self.quality_threshold:
+            raise ValueError("Context thresholds require target < warning < quality")
         return self
 
 
@@ -115,6 +121,9 @@ class Timeouts(ConfigModel):
 
 class ToolsPolicy(ConfigModel):
     timeouts: Timeouts = Field(default_factory=Timeouts)
+    # Left out of the dump when empty, so that previously pinned digests still match.
+    disabled: tuple[ToolName, ...] = Field((), exclude_if=lambda value: not value)
+    versions: tuple[ToolIdentity, ...] = Field((), exclude_if=lambda value: not value)
 
 
 class Authorization(ConfigModel):
@@ -183,7 +192,10 @@ class Policy(ConfigModel):
     notifications: NotificationPolicy = Field(default_factory=NotificationPolicy)
     security: SecurityPolicy = Field(default_factory=SecurityPolicy)
     tools: ToolsPolicy = Field(default_factory=ToolsPolicy)
-    agents: dict[Role, AgentPolicy] = Field(default_factory=dict)
+    agents: Annotated[
+        Mapping[Role, AgentPolicy], AfterValidator(MappingProxyType),
+        WrapSerializer(lambda value, handler: handler(dict(value))),
+    ] = Field(default_factory=dict, validate_default=True)
 
     @model_validator(mode="after")
     def validate_consistency(self) -> Self:
@@ -214,18 +226,21 @@ class Policy(ConfigModel):
         return override.budgets if override else RoleBudgets()
 
     def restrict(self, **limits) -> Self:
-        """A run override may only tighten execution limits."""
+        """A run override, issued by the owner, may only tighten execution limits."""
+        refused = ConfigurationError("Run overrides may only lower known execution limits")
         defaults = self.factory.execution_defaults.model_dump()
-        for name, value in limits.items():
-            if name not in defaults or value > defaults[name]:
-                raise ConfigurationError("Run overrides may only lower known execution limits")
         data = self.model_dump()
-        data["factory"]["execution_defaults"] |= limits
-        for agent in data["agents"].values():
-            for name, value in limits.items():
-                if agent["execution"].get(name) is not None:
-                    agent["execution"][name] = min(agent["execution"][name], value)
-        return type(self).model_validate(data)
+        try:
+            if any(name not in defaults or value > defaults[name] for name, value in limits.items()):
+                raise refused
+            data["factory"]["execution_defaults"] |= limits
+            for agent in data["agents"].values():
+                for name, value in limits.items():
+                    if agent["execution"].get(name) is not None:
+                        agent["execution"][name] = min(agent["execution"][name], value)
+            return type(self).model_validate(data)
+        except (TypeError, ValidationError):
+            raise refused from None
 
 
 class _StrictLoader(yaml.SafeLoader):
@@ -252,6 +267,13 @@ def _read(path: Path) -> dict:
     return value
 
 
+def _numeric_flag(source, resolved) -> bool:
+    """A fixed `Literal[True]` accepts 1, even in strict mode."""
+    if isinstance(resolved, dict):
+        return any(_numeric_flag(value, resolved[key]) for key, value in source.items() if key in resolved)
+    return isinstance(resolved, bool) and type(source) is not bool
+
+
 def load_policy(directory: Path = Path("config")) -> Policy:
     """Load every policy file; a missing or unknown file or setting is an error."""
     directory = Path(directory)
@@ -263,10 +285,22 @@ def load_policy(directory: Path = Path("config")) -> Policy:
     data = {name: _read(directory / f"{name}.yaml") for name in names}
     data["agents"] = {role.value: _read(directory / "agents" / f"{role.value}.yaml") for role in Role}
     try:
-        return Policy.model_validate(data)
+        text = json.dumps(data, allow_nan=False)
+        if redact(json.loads(text)) != json.loads(text):
+            raise ConfigurationError("Secrets do not belong in policy files")
+        # Strict JSON mode: YAML scalars are never coerced into another type.
+        policy = Policy.model_validate_json(text, strict=True)
+        if _numeric_flag(json.loads(text), policy.model_dump(mode="json")):
+            raise ConfigurationError("Flags must be true or false")
+        return policy
     except ValidationError as error:
         problems = "; ".join(
-            f"{'.'.join(map(str, item['loc']))}: {item['msg']}"
+            # An unknown key is source text, so it is not echoed.
+            f"{'.'.join(map(str, item['loc'][:-1] if item['type'] == 'extra_forbidden' else item['loc']))}: {item['msg']}"
             for item in error.errors(include_input=False, include_context=False, include_url=False)
         )
         raise ConfigurationError(problems) from None
+    except ConfigurationError:
+        raise
+    except (TypeError, ValueError):
+        raise ConfigurationError("Policy values must be plain, finite JSON data") from None

@@ -1,10 +1,12 @@
 """SPEC-002 section 9 criteria that cross component boundaries."""
 
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
 from factory import THREE, Factory
+from navora.graph import runtime as runtime_module
 from navora.contracts.monitor import project_tasks
 from navora.contracts.persistence import CheckpointLink, SQLiteStore
 from navora.contracts.state import Action, Role, Status
@@ -12,6 +14,7 @@ from navora.graph.models import ModelResponse
 from navora.ledger.redaction import REDACTED
 from navora.ledger.store import PersistenceFailure
 from navora.tools.contracts import ToolCall
+from navora.tools.git_tags import fetch_git_tags
 
 RETURN = {"action": Action.RETURN_TO_BUILDER, "instructions": "Round with decimals", "additional_retry_budget": 1}
 
@@ -139,3 +142,18 @@ def test_every_operation_is_traceable(tmp_path):
         "attempt.started", "attempt.finished", "human.requested", "human.decided", "human.consumed",
         "notification.delivered", "delivery.updated", "run.transitioned",
     } <= kinds
+
+
+def test_a_run_keeps_its_configuration_and_registry(tmp_path, monkeypatch):
+    factory = Factory(tmp_path)
+    first = factory.start()
+    pinned = factory.state(first).config_version
+
+    factory.restart().policy = factory.runtime.policy.restrict(max_steps=5)
+    second = factory.start()
+    assert factory.state(second).config_version != pinned
+    assert factory.runtime.pinned_policy(first.run_id).version == pinned
+
+    monkeypatch.setattr(runtime_module, "fetch_git_tags", lambda timeout: replace(fetch_git_tags(), version="2.0.0"))
+    with pytest.raises(ValueError, match="registry"):
+        factory.restart().resume(first.run_id)

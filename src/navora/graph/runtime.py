@@ -92,6 +92,9 @@ class Runtime:
         policy = Policy.model_validate(state.config)
         if policy.version != state.config_version:
             raise ValueError("Pinned configuration does not match its recorded version")
+        pinned = self.ledger.find(run_id, "config.pinned", "config").data.get("registry")  # absent before 02.3
+        if pinned and pinned != self.services(policy).engine.registry.digest:
+            raise ValueError("The pinned tool registry is not available; the run cannot resume")
         return policy
 
     def intake(
@@ -112,12 +115,14 @@ class Runtime:
             intake, repository_refs=frozenset({self.repository_ref}), config_ref=self.policy.version,
         )
         run_id = intake.identity.run_id
+        # Building the registry first makes a bad tool selection fail before the run exists.
+        registry = self.services(self.policy).engine.registry.digest
         self.ledger.record(
             run_id, "run.created", "run", {"project_id": intake.identity.project_id, "intake": intake},
         )
         self.ledger.record(
             run_id, "config.pinned", "config",
-            {"version": self.policy.version, "config": self.policy.model_dump(mode="json")},
+            {"version": self.policy.version, "config": self.policy.model_dump(mode="json"), "registry": registry},
         )
         return run_id
 
