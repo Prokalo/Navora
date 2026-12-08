@@ -411,7 +411,7 @@ wheels = [
 
 [[package]]
 name = "langsmith"
-version = "0.16.5"
+version = "0.16.10"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -429,9 +429,9 @@ dependencies = [
     { name = "xxhash" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f3/99/30522d8e8b814f677d92e6aa74eeab3c9480c1ea116580f47031f29c9d31/langsmith-0.16.5.tar.gz", hash = "sha256:9e982afacd06e88f489b0bfde9cd2ed68b418f9d0b6410d37fd8bfa4139dd3fe", size = 5159354, upload-time = "2026-12-02T13:54:01.403Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/eb/b2/68ed260c4dd3304edac8b9075e30f93a458d7d8005c915bb61c33b38687b/langsmith-0.16.10.tar.gz", hash = "sha256:7058a4a338d97f8a52b1f55e4c8478b1568e6aff5158caaf0497df73f8b64173", size = 5203386, upload-time = "2026-12-08T10:15:56.767Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ef/27/a4195c98b2ee2ffebc8d4a6c19bda5b3ed62f565f69557b3005a57cb8924/langsmith-0.16.5-py3-none-any.whl", hash = "sha256:31cd078ee7d579b5efd7f60bbbc9ff60f7baad031b397181b0e763ce552baa7a", size = 1068724, upload-time = "2026-12-02T13:53:59.305Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/0e/6be67a37b9ab730f87fd46850c72d622092d4139d0e7903c911229c9869d/langsmith-0.16.10-py3-none-any.whl", hash = "sha256:16c659a6cb2a22d070f5b9c39c2c2b034f478e9effbbafaae47025d842a4ab6b", size = 1104967, upload-time = "2026-12-08T10:15:54.172Z" },
 ]
 
 [[package]]
