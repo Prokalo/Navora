@@ -101,6 +101,21 @@ class ToolEngine:
             self._advance(context, operation_id, "tool.authorized")
         return self._run(context, tool, arguments, call, operation_id)
 
+    def settle(self, run_id, operation_id) -> ToolStatus:
+        """Reconcile one interrupted operation from its recorded request, without executing it."""
+        request = self.ledger.find(run_id, "tool.requested", str(operation_id))
+        operation = self.ledger.state(run_id).operations[str(operation_id)]
+        context = ToolContext(
+            run_id=run_id, spec_id=operation.spec_id, actor=Actor(request.data["actor"]),
+            repository=Path("."),
+        )
+        call = ToolCall(
+            call_id=request.data["call_id"], name=operation.name,
+            arguments=self.ledger.evidence(request.data["arguments_ref"]),
+        )
+        self._reconcile(context, self.registry.get(operation.name), call, operation_id)
+        return self._operation(context, operation_id).status
+
     def _run(self, context, tool: ToolDefinition, arguments, call, operation_id) -> ToolResult:
         attempts_allowed = 1 + self.policy.factory.retries.runtime
         while True:

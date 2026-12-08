@@ -1,19 +1,21 @@
 """Composition root: wire the services to a run and drive its master graph."""
 
+import sqlite3
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from navora.contracts.execution import SpecIntake
-from navora.contracts.state import Record, Status
+from navora.contracts.state import Record, Status, TERMINAL
 from navora.graph.agent import AgentGraph
 from navora.graph.master import MasterGraph
 from navora.graph.models import ModelAdapter
+from navora.graph.recovery import ReconciliationReport, reconcile, run_lock
 from navora.graph.retry import RetryEngine
 from navora.graph.services import Services
 from navora.graph.workflow_tools import Backend, workflow_tools
@@ -42,15 +44,24 @@ class RunOutcome(Record):
 class Runtime:
     def __init__(
         self, *, database: Path, repository: Path, workspaces: Path, policy: Policy, model: ModelAdapter,
-        backend: Backend, transport: Transport, checkpointer=None, protected_paths: tuple[Path, ...] = (),
+        backend: Backend, transport: Transport, protected_paths: tuple[Path, ...] = (),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC), monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep, crash: Callable[[str], None] = lambda point: None,
     ):
         self.ledger = Ledger(database, clock=clock)
         self.repository, self.workspaces = Path(repository), Path(workspaces)
         self.policy, self.model, self.backend, self.transport = policy, model, backend, transport
-        self.checkpointer = checkpointer or InMemorySaver()
+        self.checkpointer = self._saver(self.ledger.path)
         self.protected_paths, self.monotonic, self.sleep, self.crash = protected_paths, monotonic, sleep, crash
+
+    @staticmethod
+    def _saver(database: Path) -> SqliteSaver:
+        """Graph checkpoints live beside the ledger; they are continuation state, not truth."""
+        connection = sqlite3.connect(database, check_same_thread=False, timeout=10)
+        connection.execute("PRAGMA synchronous=FULL")
+        saver = SqliteSaver(connection)
+        saver.setup()
+        return saver
 
     def services(self, policy: Policy) -> Services:
         notifier = Notifier(self.ledger, self.transport)
@@ -90,8 +101,10 @@ class Runtime:
         return run_id
 
     def start(self, intake: SpecIntake, *, project_id: UUID, run_id: UUID | None = None) -> RunOutcome:
-        run_id = self.create(intake, project_id=project_id, run_id=run_id)
-        return self._drive(run_id, {"run_id": str(run_id)})
+        run_id = run_id or uuid4()
+        with run_lock(self.ledger.path, run_id):
+            self.create(intake, project_id=project_id, run_id=run_id)
+            return self._drive(run_id, {"run_id": str(run_id)})
 
     @staticmethod
     def _config(run_id: UUID) -> dict:
@@ -111,10 +124,31 @@ class Runtime:
             pending = PendingDecision.model_validate(snapshot.interrupts[0].value)
         return RunOutcome(run_id=run_id, status=self.ledger.state(run_id).run.status, pending=pending)
 
+    def reconcile(self, run_id: UUID) -> ReconciliationReport:
+        return reconcile(
+            self.ledger, self.checkpointer, run_id,
+            lambda: self.services(self.pinned_policy(run_id)).engine,
+        )
+
     def resume(self, run_id: UUID) -> RunOutcome:
-        """Continue from the last checkpoint. Recorded operations are reused, not repeated."""
-        graph = self.graph(run_id).graph
-        snapshot = graph.get_state(self._config(run_id))
+        """Reconcile, then continue from the last checkpoint. Recorded operations are not repeated."""
+        with run_lock(self.ledger.path, run_id):
+            return self._resume(run_id)
+
+    def _resume(self, run_id: UUID) -> RunOutcome:
+        report = self.reconcile(run_id)
+        state = self.ledger.state(run_id)
+        if report.unresolved:
+            services = self.services(self.pinned_policy(run_id))
+            services.run_status(run_id, Status.PAUSED, f"unresolved:{report.unresolved[0]}", "Uncertain side effect")
+            services.notifier(
+                run_id=run_id, spec_id=state.run.root_spec_id, kind="run.halted",
+                dedup_key=f"unresolved:{report.unresolved[0]}", message="An external effect could not be verified",
+            )
+            return RunOutcome(run_id=run_id, status=self.ledger.state(run_id).run.status)
+        snapshot = self.graph(run_id).graph.get_state(self._config(run_id))
+        if state.run.status in TERMINAL:
+            return self.outcome(run_id)
         if not snapshot.values:
             return self._drive(run_id, {"run_id": str(run_id)})
         if snapshot.interrupts:
@@ -125,5 +159,14 @@ class Runtime:
 
     def reply(self, reply: HumanReply) -> RunOutcome:
         """Validate and persist the decision first, then wake the graph."""
-        self.services(self.pinned_policy(reply.run_id)).gate.submit(reply)
-        return self.resume(reply.run_id)
+        with run_lock(self.ledger.path, reply.run_id):
+            self.reconcile(reply.run_id)
+            self.services(self.pinned_policy(reply.run_id)).gate.submit(reply)
+            return self._resume(reply.run_id)
+
+    def recover(self) -> tuple[RunOutcome, ...]:
+        """Startup: reconcile every unfinished run before any normal dispatch."""
+        return tuple(
+            self.resume(run_id) for run_id in self.ledger.run_ids()
+            if self.ledger.state(run_id).run is None or self.ledger.state(run_id).run.status not in TERMINAL
+        )
