@@ -72,6 +72,7 @@ class ToolEngine:
                     "name": call.name, "version": tool.version if tool else None, "actor": context.actor,
                     "call_id": call.call_id, "arguments_ref": arguments_ref,
                     "replay_policy": tool.replay_policy if tool else ReplayPolicy.SAFE_READ,
+                    "approval_id": context.approval_id,
                 }, spec_id=context.spec_id, operation_id=operation_id, causation_id=context.execution_id,
                 evidence=(call.arguments,),
             )
@@ -88,7 +89,7 @@ class ToolEngine:
                 return resolved
 
         # Authorization is rechecked at every execution, including after a resume.
-        if denial := self._authorize(context, tool, call):
+        if denial := self._authorize(context, tool, call, operation_id):
             return self._finish(context, operation_id, "tool.denied", denial)
         try:
             arguments = tool.input_model.model_validate(call.arguments)
@@ -234,7 +235,7 @@ class ToolEngine:
             ErrorCategory.UNCERTAIN_SIDE_EFFECT, "unresolved_effect", "The effect could not be verified",
         ))
 
-    def _authorize(self, context: ToolContext, tool: ToolDefinition | None, call: ToolCall) -> ExecutionError | None:
+    def _authorize(self, context, tool: ToolDefinition | None, call: ToolCall, operation_id) -> ExecutionError | None:
         def deny(code: str, message: str) -> ExecutionError:
             return _error(ErrorCategory.AUTHORIZATION_DENIED, code, message)
 
@@ -247,12 +248,22 @@ class ToolEngine:
         state = self.ledger.state(context.run_id)
         if str(context.spec_id) not in state.specs and str(context.spec_id) != str(state.run.root_spec_id):
             return deny("unknown_scope", "The specification is not part of this run")
+        if tool.requires_diagnosis:
+            record = state.diagnoses.get(str(context.diagnosis_id))
+            if record is None or record.report is not None:
+                return deny("no_diagnosis", "The operation belongs to an open investigation")
         if tool.risk == Risk.T2 and context.workspace is None:
             return deny("no_workspace", "Mutation requires an assigned writable workspace")
         if tool.risk in {Risk.T4, Risk.T5} and not context.workflow_authorized:
             return deny("not_workflow_authorized", "External mutation requires workflow authorization")
         if tool.risk == Risk.T5 and state.spec(context.spec_id).parent_spec_id is not None:
             return deny("child_delivery", "Child specifications are never merged or deployed")
+        if tool.requires_approval and any(
+            item.approval_id == context.approval_id and item.name == tool.name
+            and item.operation_id != operation_id and item.status != ToolStatus.DENIED
+            for item in state.operations.values()
+        ):
+            return deny("approval_spent", "The authorization has already been used")
         if tool.requires_approval and not self._approved(state, context, tool):
             return deny("approval_required", "No valid human authorization covers this operation")
         root = context.workspace or context.repository

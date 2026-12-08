@@ -1,3 +1,7 @@
 specs/
 .env
 __pycache__/
+*.db
+*.db-wal
+*.db-shm
+*.db.*.lock

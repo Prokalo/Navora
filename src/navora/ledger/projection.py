@@ -14,6 +14,7 @@ from navora.contracts.execution import (
     AttemptRecord, DiagnosisRecord, DiagnosticReport, GrantRecord, IntegrationCheckpoint, OperationRecord,
     Readiness, Reservation, SpecIntake, TOOL_TRANSITIONS, ToolStatus, authorize_transition,
 )
+from navora.contracts.persistence import Checkpoint, CheckpointLink
 from navora.contracts.state import (
     AgentExecutionState, ChildSpec, Count, DecisionStatus, HumanDecisionState, Record, RunState,
     SpecState, Status, TaskState, TERMINAL, Timestamp,
@@ -89,6 +90,14 @@ class RunProjection(BaseModel):
             (item for item in self.attempts.values() if str(item.spec_id) == str(spec_id)),
             key=lambda item: item.number,
         ))
+
+    def checkpoint(self, link: CheckpointLink) -> Checkpoint:
+        """This state as the Foundation contract used by monitoring and persistence."""
+        return Checkpoint(
+            link=link, run=self.run, specs=tuple(self.specs.values()), tasks=tuple(self.tasks.values()),
+            executions=tuple(self.executions.values()), results=tuple(self.results.values()),
+            decisions=tuple(self.decisions.values()),
+        )
 
     def ready(self, spec_id) -> bool:
         readiness = self.readiness.get(str(spec_id))
@@ -196,7 +205,7 @@ def _attempt_started(state, event, data):
         raise ValueError("The previous attempt is still open")
     attempt = AttemptRecord(
         attempt_id=data["attempt_id"], spec_id=spec.spec_id, number=len(history) + 1,
-        trigger=data["trigger"], authorization=data.get("authorization", "initial"), status=Status.RUNNING,
+        trigger=data["trigger"], permit=data.get("permit", "initial"), status=Status.RUNNING,
         started_at=event.timestamp,
     )
     if str(attempt.attempt_id) in state.attempts:
@@ -283,7 +292,7 @@ def _tool_requested(state, event, data):
         raise ValueError("Operation already requested")
     state.operations[key] = OperationRecord(
         operation_id=event.operation_id, kind="tool", name=data["name"], status=ToolStatus.REQUESTED,
-        replay_policy=data["replay_policy"], spec_id=event.spec_id,
+        replay_policy=data["replay_policy"], spec_id=event.spec_id, approval_id=data.get("approval_id"),
     )
 
 

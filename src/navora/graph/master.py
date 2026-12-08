@@ -434,10 +434,10 @@ class MasterGraph:
             return self._halted("deployment failure requires a human", Status.PAUSED)
         self.s.record(run_id, "delivery.updated", f"deployed:{candidate}", {"deployed": True}, spec_id=root)
         self.s.move(run_id, root, f"done:{candidate}", stage=Stage.DONE, status=Status.COMPLETED)
-        self.s.run_status(run_id, Status.COMPLETED, "completed")
         self.s.notifier(
             run_id=run_id, spec_id=root, kind="run.completed", dedup_key="completed", message="Execution completed",
         )
+        self.s.run_status(run_id, Status.COMPLETED, "completed")
         return {"next": END}
 
     def _rework(self, run_id: UUID, state: MasterState) -> dict:

@@ -1,0 +1,141 @@
+"""SPEC-002 section 9 criteria that cross component boundaries."""
+
+import sqlite3
+
+import pytest
+
+from factory import THREE, Factory
+from navora.contracts.monitor import project_tasks
+from navora.contracts.persistence import CheckpointLink, SQLiteStore
+from navora.contracts.state import Action, Role, Status
+from navora.graph.models import ModelResponse
+from navora.ledger.redaction import REDACTED
+from navora.ledger.store import PersistenceFailure
+from navora.tools.contracts import ToolCall
+
+RETURN = {"action": Action.RETURN_TO_BUILDER, "instructions": "Round with decimals", "additional_retry_budget": 1}
+
+
+def builder_context(factory):
+    seen = []
+    original = factory.runtime.model.complete
+
+    def spy(request):
+        if request.role == Role.BUILDER:
+            seen.append([item.content for item in request.context])
+        return original(request)
+
+    factory.runtime.model.complete = spy
+    return seen
+
+
+def test_human_instructions_reach_the_builder(tmp_path):
+    factory = Factory(tmp_path, scripts={"review:root": [False] * 3})
+    seen = builder_context(factory)
+    paused = factory.start()
+    factory.restart()
+    seen = builder_context(factory)
+    factory.finish(factory.reply(paused, **RETURN))
+    assert any("Round with decimals" in content for content in seen[-1])
+
+
+def test_ordinary_state_is_never_mistaken_for_a_secret(tmp_path):
+    factory = Factory(tmp_path, score=90, children=THREE, scripts={
+        "integration:ui": [False], "diagnose": [{"failures": [["api"]]}], "review:db": [False] * 3})
+    done = factory.finish(factory.reply(factory.start(), **RETURN))
+    assert done.status == Status.COMPLETED
+    assert REDACTED not in "\n".join(sqlite3.connect(factory.runtime.ledger.path).iterdump())
+    assert {item.permit.split(":")[0] for item in factory.state(done).attempts.values()} >= {
+        "initial", "rework", "integration"}
+
+
+@pytest.mark.parametrize("name", [
+    "merge_pull_request", "deploy", "push_branch", "run_tests", "run_targeted_test", "shell",
+])
+def test_a_model_cannot_drive_workflow_operations(tmp_path, name):
+    call = ModelResponse(tool_calls=(ToolCall(call_id="c", name=name, arguments={}),))
+    factory = Factory(tmp_path, scripts={"builder:root": [call]})
+    waiting = factory.start()
+    denied = [item for item in factory.state(waiting).operations.values()
+              if item.name == name and item.error and item.error.kind == "authorization_denied"]
+    assert len(denied) == 1
+    assert factory.count("merge_pull_request") == factory.count("deploy") == 0
+
+
+def test_an_approval_cannot_be_spent_twice(tmp_path):
+    factory = Factory(tmp_path, scripts={"merge": [False]})
+    waiting = factory.start()
+    again = factory.reply(waiting)  # the approved merge fails and the work is redone
+    assert again.pending.type == "APPROVAL"
+    services = factory.runtime.services(factory.runtime.pinned_policy(again.run_id))
+    state = factory.state(again)
+    spent = state.decisions[str(waiting.pending.decision_id)]
+    result = services.operation(
+        again.run_id, spent.spec_id, "merge_pull_request", "second-use",
+        {"pr_url": spent.pr_url, "commit_sha": spent.commit_sha}, approval_id=spent.decision_id,
+        commit_sha=spent.commit_sha,
+    )
+    assert result.error.code == "approval_spent" and factory.count("merge_pull_request") == 1
+
+
+def test_diagnostic_tests_need_an_open_investigation(tmp_path):
+    factory = Factory(tmp_path)
+    waiting = factory.start()
+    services = factory.runtime.services(factory.runtime.pinned_policy(waiting.run_id))
+    result = services.operation(
+        waiting.run_id, factory.spec(waiting, "root").spec_id, "run_targeted_test", "x",
+        {"commit_sha": "abc", "spec_ids": []},
+    )
+    assert result.error.code == "no_diagnosis"
+
+
+def test_failed_audit_write_blocks_the_dependent_action(tmp_path):
+    factory = Factory(tmp_path)
+    original = factory.runtime.ledger.record
+
+    def failing(run_id, event_type, key, data=None, **fields):
+        if event_type == "tool.started":
+            raise PersistenceFailure("disk full")
+        return original(run_id, event_type, key, data, **fields)
+
+    factory.runtime.ledger.record = failing
+    with pytest.raises(PersistenceFailure):
+        factory.start()
+    assert factory.world.performed == []
+
+
+def test_an_expired_approval_is_replaced_on_resume(tmp_path, clock):
+    factory = Factory(tmp_path, clock=clock)
+    waiting = factory.start()
+    clock.advance(90_000)
+    renewed = factory.runtime.resume(waiting.run_id)
+    assert renewed.pending.decision_id != waiting.pending.decision_id
+    assert factory.finish(renewed).status == Status.COMPLETED
+
+
+def test_graph_state_is_a_valid_foundation_checkpoint(tmp_path, clock):
+    factory = Factory(tmp_path, score=90, children=THREE)
+    waiting = factory.start()
+    state = factory.state(waiting)
+    link = CheckpointLink(thread_id=str(waiting.run_id), checkpoint_id="current")
+    store = SQLiteStore(tmp_path / "foundation.sqlite", lambda _: True)
+    stored = store.save_checkpoint(state.checkpoint(link)).checkpoint
+    rows = project_tasks(stored.run, stored.specs, stored.tasks, stored.executions, state.run.updated_at)
+    assert {row.spec_name for row in rows} == {"root", "db", "api", "ui"}
+    assert store.get_pending_decisions(waiting.run_id)[0].decision_id == waiting.pending.decision_id
+
+
+def test_every_operation_is_traceable(tmp_path):
+    factory = Factory(tmp_path)
+    done = factory.finish(factory.start())
+    events = factory.runtime.ledger.events(done.run_id)
+    assert [event.sequence for event in events] == list(range(1, len(events) + 1))
+    pinned = factory.state(done).config_version
+    assert all(event.config_version == pinned for event in events[2:])
+    kinds = {event.type for event in events}
+    assert {
+        "run.created", "config.pinned", "agent.started", "context.built", "model.requested", "model.responded",
+        "agent.completed", "tool.requested", "tool.authorized", "tool.started", "tool.completed",
+        "attempt.started", "attempt.finished", "human.requested", "human.decided", "human.consumed",
+        "notification.delivered", "delivery.updated", "run.transitioned",
+    } <= kinds

@@ -112,7 +112,8 @@ _CONTROLLER = frozenset({Actor.CONTROLLER})
 # name, risk, input, output, actors, extra definition fields
 _OPERATIONS = (
     ("run_tests", Risk.T3, TestRequest, TestReport, _AGENT_TESTERS, {"timeout_class": "tests"}),
-    ("run_targeted_test", Risk.T3, TargetedRequest, TargetedResult, _CONTROLLER, {"timeout_class": "tests"}),
+    ("run_targeted_test", Risk.T3, TargetedRequest, TargetedResult, _CONTROLLER,
+     {"timeout_class": "tests", "requires_diagnosis": True}),
     ("get_failed_tests", Risk.T1, Candidate, FailedTests, _CONTROLLER, {}),
     ("get_merge_conflicts", Risk.T1, Candidate, Conflicts, _CONTROLLER, {}),
     ("get_git_diff", Risk.T1, Candidate, Diff, _CONTROLLER, {}),

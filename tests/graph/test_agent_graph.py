@@ -135,3 +135,9 @@ def test_replay_reuses_recorded_responses_and_never_reasks(setup, ledger, run_id
     assert setup(model).status == Status.COMPLETED
     assert [request.step for request in model.requests] == [1, 2]
     assert setup(model).status == Status.COMPLETED and len(model.requests) == 2
+
+
+def test_corrections_count_as_steps(setup):
+    model = Script(final({"nope": 1}))
+    result = setup(model, Policy().restrict(max_steps=2))
+    assert result.error.code == "budget" and len(model.requests) == 2

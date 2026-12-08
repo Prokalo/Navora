@@ -92,7 +92,7 @@ class NotificationPolicy(ConfigModel):
     absolute_warning_ratio: Ratio = 0.75
     context_thresholds: tuple[Ratio, Ratio] = (0.35, 0.40)
     deduplicate: Literal[True] = True
-    emit_progress_events: bool = True
+    emit_progress_events: Literal[True] = True  # time accounting is rebuilt from these
     emit_context_alerts: bool = True
 
 

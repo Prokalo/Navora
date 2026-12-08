@@ -116,7 +116,7 @@ class AttemptRecord(Record):
     spec_id: UUID4
     number: Budget
     trigger: Trigger
-    authorization: NonEmptyString = "initial"  # the reservation that permitted this attempt
+    permit: NonEmptyString = "initial"  # the reservation that authorized this attempt
     status: Status
     started_at: Timestamp
     finished_at: Timestamp | None = None
@@ -278,6 +278,7 @@ class OperationRecord(Record):
     status: ToolStatus
     replay_policy: ReplayPolicy
     spec_id: UUID4 | None = None
+    approval_id: UUID4 | None = None
     attempts: Count = 0
     revision: Count = 0  # counts lifecycle transitions, giving each one a unique event key
     result_ref: NonEmptyString | None = None

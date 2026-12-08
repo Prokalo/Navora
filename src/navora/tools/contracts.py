@@ -113,6 +113,7 @@ class ToolDefinition:
     path_arguments: tuple[str, ...] = ()
     approval_action: str | None = None  # which human decision authorizes a gated operation
     requires_merged: bool = False  # deployment policy: only after the approved merge
+    requires_diagnosis: bool = False  # only within an open investigation
     # Returns the verified outcome, NOT_EXECUTED when proven not to have happened, or None if unknown.
     reconcile: Callable[[ToolContext, Record], "Record | object | None"] | None = None
 

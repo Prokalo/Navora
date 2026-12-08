@@ -3,7 +3,6 @@ import pytest
 from factory import THREE, Factory, child
 from navora.contracts.state import Action, Role, Status
 from navora.graph.models import ModelResponse
-from navora.tools.contracts import TransientFailure
 
 RETURN = {"action": Action.RETURN_TO_BUILDER, "instructions": "Handle the edge case", "additional_retry_budget": 1}
 

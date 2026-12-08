@@ -106,7 +106,7 @@ class SpecGraph:
             trigger = Trigger.HUMAN_RETURN if granted else Trigger.REWORK if reservation else Trigger.INITIAL
             self.s.record(
                 run_id, "attempt.started", str(attempt_id),
-                {"attempt_id": attempt_id, "trigger": trigger, "authorization": authorization}, spec_id=spec_id,
+                {"attempt_id": attempt_id, "trigger": trigger, "permit": authorization}, spec_id=spec_id,
             )
         else:
             self.s.move(run_id, spec_id, f"resume:{attempt_id}:{len(state['clarifications'])}", status=Status.RUNNING)
@@ -192,14 +192,11 @@ class SpecGraph:
             context.append(f"Previous attempt failed at: {earlier[-1].failure_stage or 'delivery'}")
             review = self._output(state, Role.REVIEWER)
             feedback = review.critique if review else ()
-            context += [
-                f"Human feedback: {item.instructions}" for item in run.decisions.values()
-                if item.spec_id == attempt.spec_id and item.selected_action == Action.REJECT and item.instructions
-            ]
-        if reservation := run.reservations.get(attempt.authorization):
-            for charge in reservation.charges:
-                if charge.spec_id == attempt.spec_id and charge.grant_id:
-                    context.append(f"Human instructions: {run.grants[str(charge.grant_id)].reason}")
+        context += [
+            f"Human instructions: {item.instructions}" for item in run.decisions.values()
+            if item.spec_id == attempt.spec_id and item.instructions
+            and item.selected_action in {Action.RETURN_TO_BUILDER, Action.REJECT}
+        ]
         output, stop = self._invoke(state, Role.BUILDER, BuilderInput(
             step_specification=objective, relevant_context=tuple(context), review_feedback=feedback,
         ), Stage.BUILD)
