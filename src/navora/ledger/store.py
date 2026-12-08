@@ -200,7 +200,7 @@ class Ledger:
             if event.previous_hash != previous_hash or self._hash(body) != event.hash:
                 raise IntegrityFailure("Event log integrity check failed")
             previous_hash = event.hash
-            for ref in _references(event.data):
+            for ref in references(event.data):
                 self.evidence(ref)
             state = apply(state, event)
         return state
@@ -212,12 +212,12 @@ class Ledger:
         return state
 
 
-def _references(value) -> Iterator[str]:
+def references(value) -> Iterator[str]:
     if isinstance(value, str) and value.startswith("sha256:"):
         yield value
     elif isinstance(value, dict):
         for item in value.values():
-            yield from _references(item)
+            yield from references(item)
     elif isinstance(value, list):
         for item in value:
-            yield from _references(item)
+            yield from references(item)
