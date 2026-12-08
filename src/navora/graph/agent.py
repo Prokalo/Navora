@@ -270,7 +270,8 @@ class AgentGraph:
                 spec_id=identity.spec_id, operation_id=operation_id,
             )
             call = ModelRequest(
-                execution_id=identity.execution_id, spec_id=identity.spec_id, role=request.role, step=step,
+                run_id=identity.run_id, execution_id=identity.execution_id, spec_id=identity.spec_id,
+                role=request.role, step=step,
                 context=state["built"].items, tools=self.engine.registry.exposed_to(Actor.of(request.role)),
             )
             response, error = self._complete(call)
@@ -379,6 +380,8 @@ class AgentGraph:
         return {"messages": [*state["messages"], item], "corrections": state["corrections"] + 1}
 
     def _final(self, state: AgentState) -> dict:
+        if question := state["response"].needs_input:
+            return self._finish(state, _failure(ErrorCategory.MISSING_INFORMATION, "needs_input", question))
         final = state["response"].final
         schema = ROLE_SCHEMAS[state["request"].role][1]
         if final is None:

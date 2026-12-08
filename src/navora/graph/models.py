@@ -17,6 +17,7 @@ class Usage(Record):
 
 
 class ModelRequest(Record):
+    run_id: UUID
     execution_id: UUID
     spec_id: UUID
     role: Role
@@ -29,6 +30,7 @@ class ModelResponse(Record):
     """Either tool calls or a final answer. There is deliberately no reasoning field."""
     tool_calls: tuple[ToolCall, ...] = ()
     final: dict[str, JsonValue] | None = None
+    needs_input: str | None = None  # a question only a human can answer
     usage: Usage = Usage()
 
 

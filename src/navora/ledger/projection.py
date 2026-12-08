@@ -33,6 +33,7 @@ class LedgerEvent(Record):
     causation_id: UUID4 | None = None
     config_version: str | None = None
     data: dict[str, JsonValue] = Field(default_factory=dict)
+    evidence_refs: tuple[str, ...] = ()  # computed by the ledger for evidence committed with this event
     previous_hash: str
     hash: str
 
@@ -195,7 +196,8 @@ def _attempt_started(state, event, data):
         raise ValueError("The previous attempt is still open")
     attempt = AttemptRecord(
         attempt_id=data["attempt_id"], spec_id=spec.spec_id, number=len(history) + 1,
-        trigger=data["trigger"], status=Status.RUNNING, started_at=event.timestamp,
+        trigger=data["trigger"], authorization=data.get("authorization", "initial"), status=Status.RUNNING,
+        started_at=event.timestamp,
     )
     if str(attempt.attempt_id) in state.attempts:
         raise ValueError("Attempt identity already used")
@@ -231,6 +233,9 @@ def _readiness_granted(state, event, data):
 def _readiness_invalidated(state, event, data):
     current = state.readiness[str(event.spec_id)]
     state.readiness[str(event.spec_id)] = evolve(current, revision=current.revision + 1, attempt_id=None)
+    spec = state.spec(event.spec_id)
+    if spec.status == Status.COMPLETED:  # history stays; the logical specification needs work again
+        state.specs[str(spec.spec_id)] = evolve(spec, status=Status.RETRYING)
 
 
 @on("agent.started")

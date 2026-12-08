@@ -2,7 +2,7 @@
 
 from navora.contracts.execution import ReplayPolicy
 from navora.contracts.state import Record
-from navora.ledger.store import Ledger, references
+from navora.ledger.store import Ledger
 from navora.tools.contracts import EVERYONE, Risk, SideEffect, ToolContext, ToolDefinition
 
 
@@ -45,7 +45,7 @@ def retrieval_tools(ledger: Ledger) -> tuple[ToolDefinition, ...]:
         found: dict[str, None] = {}
         for event in ledger.events(context.run_id):
             if event.spec_id == context.spec_id:
-                found.update(dict.fromkeys(references(event.data)))
+                found.update(dict.fromkeys(event.evidence_refs))
         return tuple(found)
 
     def read(context, arguments):

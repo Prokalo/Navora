@@ -118,6 +118,7 @@ class Ledger:
                 "key": key, "spec_id": plain(spec_id), "operation_id": plain(operation_id),
                 "causation_id": plain(causation_id), "config_version": state.config_version, "data": data,
                 "previous_hash": previous.hash if previous else "",
+                "evidence_refs": [evidence_ref(value) for value in evidence],
             }
             event = LedgerEvent.model_validate({**body, "hash": self._hash(body)})
             next_state = apply(state, event)
@@ -200,7 +201,7 @@ class Ledger:
             if event.previous_hash != previous_hash or self._hash(body) != event.hash:
                 raise IntegrityFailure("Event log integrity check failed")
             previous_hash = event.hash
-            for ref in references(event.data):
+            for ref in event.evidence_refs:
                 self.evidence(ref)
             state = apply(state, event)
         return state
@@ -211,13 +212,3 @@ class Ledger:
             self._store_projection(db, run_id, state)
         return state
 
-
-def references(value) -> Iterator[str]:
-    if isinstance(value, str) and value.startswith("sha256:"):
-        yield value
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from references(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from references(item)

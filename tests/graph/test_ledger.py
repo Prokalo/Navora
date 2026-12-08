@@ -79,7 +79,11 @@ def test_evidence_commits_with_its_event_and_missing_evidence_is_detected(ledger
     ref = evidence_ref(value)
     ledger.record(run_id, "error.detected", "e", {"ref": ref}, evidence=(value,))
     assert ledger.evidence(ref) == value
+    # Text that merely looks like a reference (for example from a model) is not trusted as one.
     ledger.record(run_id, "error.detected", "e2", {"ref": evidence_ref("never stored")})
+    ledger.replay(run_id)
+    with sqlite3.connect(ledger.path) as db:
+        db.execute("DELETE FROM evidence")
     with pytest.raises(IntegrityFailure):
         ledger.replay(run_id)
 

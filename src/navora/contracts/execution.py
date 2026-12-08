@@ -116,6 +116,7 @@ class AttemptRecord(Record):
     spec_id: UUID4
     number: Budget
     trigger: Trigger
+    authorization: NonEmptyString = "initial"  # the reservation that permitted this attempt
     status: Status
     started_at: Timestamp
     finished_at: Timestamp | None = None
