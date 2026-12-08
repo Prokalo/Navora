@@ -9,10 +9,10 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, JsonValue, ValidationError
 
 from navora.identifiers import derive
-from navora.ledger.projection import LedgerEvent, RunProjection, apply
+from navora.ledger.projection import RULES_VERSION, LedgerEvent, RunProjection, apply
 from navora.ledger.redaction import redact
 
 Clock = Callable[[], datetime]
@@ -114,7 +114,8 @@ class Ledger:
                 raise IntegrityFailure("Projection is out of step with the event log; reconcile first")
             body = {
                 "event_id": str(event_id), "run_id": str(run_id), "sequence": state.cursor + 1,
-                "type": event_type, "schema_version": 1, "timestamp": self.clock().astimezone(UTC).isoformat(),
+                "type": event_type, "schema_version": RULES_VERSION,
+                "timestamp": self.clock().astimezone(UTC).isoformat(),
                 "key": key, "spec_id": plain(spec_id), "operation_id": plain(operation_id),
                 "causation_id": plain(causation_id), "config_version": state.config_version, "data": data,
                 "previous_hash": previous.hash if previous else "",
@@ -144,7 +145,11 @@ class Ledger:
     @staticmethod
     def _projection(db: sqlite3.Connection, run_id: UUID) -> RunProjection:
         row = db.execute("SELECT state FROM projections WHERE run_id=?", (str(run_id),)).fetchone()
-        return RunProjection.model_validate_json(row[0]) if row else RunProjection()
+        try:
+            return RunProjection.model_validate_json(row[0]) if row else RunProjection()
+        except ValidationError:
+            # Written by another schema, or damaged. The log is the truth; `rebuild` is explicit.
+            raise IntegrityFailure("Stored projection does not match this schema; rebuild it from the log") from None
 
     @staticmethod
     def _store_projection(db: sqlite3.Connection, run_id: UUID, state: RunProjection) -> None:
@@ -157,6 +162,12 @@ class Ledger:
     def state(self, run_id: UUID) -> RunProjection:
         with self._connect() as db:
             return self._projection(db, run_id)
+
+    def projected_cursor(self, run_id: UUID) -> int:
+        """How far the stored state claims to have read, even if it can no longer be decoded."""
+        with self._connect() as db:
+            row = db.execute("SELECT cursor FROM projections WHERE run_id=?", (str(run_id),)).fetchone()
+        return row[0] if row else 0
 
     def head(self, run_id: UUID) -> int:
         with self._connect() as db:

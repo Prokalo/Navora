@@ -41,9 +41,10 @@ def test_l3_integrates_in_dependency_order_with_one_parent_delivery(tmp_path):
         assert factory.spec(done, name).ready_for_integration
 
 
-@pytest.mark.parametrize("score", [49.5, 74.5])
-def test_unclassifiable_assessment_blocks_the_run(tmp_path, score):
-    factory = Factory(tmp_path, score=score)
+def test_unclassifiable_assessment_blocks_the_run(tmp_path):
+    contradiction = {"complexity_level": "L3", "complexity_score": 20, "risk_assessment": "mock",
+                     "execution_strategy": "mock"}
+    factory = Factory(tmp_path, scripts={"orchestrator:root": [contradiction]})
     outcome = factory.start()
     assert outcome.status == Status.BLOCKED and not factory.state(outcome).specs
     assert [role for role, _ in factory.world.invocations] == [Role.ORCHESTRATOR]

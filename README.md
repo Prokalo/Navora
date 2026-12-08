@@ -21,12 +21,22 @@ Neither demo needs a provider, credentials or a network.
 
 | Where | What |
 |---|---|
+| `src/navora/contracts/` | Typed records and pure gates: intake, lifecycle, planning, evidence, budgets, diagnosis, events |
 | `src/navora/graph/` | Master, spec, agent and diagnostic LangGraph graphs; retries; recovery |
 | `src/navora/ledger/` | Append-only SQLite event log; application state is derived from it |
 | `src/navora/tools/` | Default-deny tool engine; the only real tool is local `fetch_git_tags` |
 | `src/navora/context/` | Scoped context with deterministic, retrievable compaction |
 | `src/navora/human.py` | Human gate and mock Telegram |
 | `config/` | Owner-editable limits and security policy, pinned per run |
+
+Complexity scores map to half-open ranges: L1 below 50, L2 below 75, L3 from 75.
+
+The SPEC-002.2 gates, handoff validators and graph channel schemas are tested but
+not yet called by the running graphs. See
+[the roadmap](docs/architecture/SPEC-002-ROADMAP.md) for what is outstanding, the
+[02.2 closeout](docs/architecture/SPEC-002.2-CLOSEOUT.md) for compatibility changes,
+and [ledger recovery](docs/architecture/SPEC-002-LEDGER-RECOVERY.md) before opening a
+database written by an earlier version.
 
 `config/security.yaml` ships with no allowed human responders, so no approval can
 succeed until the owner adds actor and chat IDs.
@@ -35,7 +45,6 @@ succeed until the owner adds actor and chat IDs.
 
 These have no approved policy yet, so the run pauses or blocks instead of guessing:
 
-- complexity scores between 49 and 50, or 74 and 75;
 - "revise the specification and replan" re-entry;
 - propagating the cancellation of one L3 child;
 - recovery from exhausted technical or model failures;

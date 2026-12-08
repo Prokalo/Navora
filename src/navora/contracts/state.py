@@ -1,12 +1,15 @@
 """Durable state and lightweight planning records."""
 
+from collections.abc import Hashable, Iterable, Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
+from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Literal, Self
 
 from pydantic import UUID4, AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from navora.config import NonEmptyString
+from navora.ledger.redaction import redact_text
 
 Timestamp = Annotated[AwareDatetime, AfterValidator(lambda value: value.astimezone(UTC))]
 Count = Annotated[int, Field(strict=True, ge=0)]
@@ -103,9 +106,13 @@ class ErrorCategory(StrEnum):
 
 class ExecutionError(Record):
     code: NonEmptyString
-    message: NonEmptyString
+    # Known secret shapes are removed. This is a backstop, not proof that text is safe.
+    message: Annotated[NonEmptyString, AfterValidator(redact_text)]
     # "runtime" is the Foundation spelling; see execution.categorize for how it routes.
     kind: Literal["runtime"] | ErrorCategory
+    operation_id: UUID4 | None = None
+    stage: Stage | None = None
+    evidence_refs: tuple[NonEmptyString, ...] = ()
 
 
 class RunState(Record):
@@ -152,6 +159,7 @@ class SpecState(Record):
 
     @property
     def ready_for_integration(self) -> bool:
+        """Foundation display hint only. It never authorizes integration; SpecReadinessState does."""
         return (
             self.parent_spec_id is not None and self.branch_name is not None
             and self.status == Status.COMPLETED and self.current_stage == Stage.TEST
@@ -274,12 +282,48 @@ class HumanDecisionState(Record):
         return self
 
 
+class Requirement(Record):
+    key: NonEmptyString
+    text: NonEmptyString
+
+
+class AcceptanceCriterion(Record):
+    key: NonEmptyString
+    text: NonEmptyString
+    requirement_keys: Annotated[tuple[NonEmptyString, ...], Field(min_length=1)]
+
+
+def stable_order[Key: Hashable](keys: Iterable[Key], dependencies: Mapping[Key, Iterable[Key]]) -> tuple[Key, ...]:
+    """Topological order by readiness level; ties keep input order."""
+    keys = tuple(keys)
+    position = {key: index for index, key in enumerate(keys)}
+    if len(position) != len(keys):
+        raise ValueError("Dependency graph has duplicate entries")
+    graph = {key: tuple(dependencies.get(key, ())) for key in keys}
+    for key, required in graph.items():
+        if key in required or len(set(required)) != len(required) or not set(required) <= position.keys():
+            raise ValueError("Dependencies must be distinct references to other known entries")
+    sorter = TopologicalSorter(graph)
+    try:
+        sorter.prepare()
+    except CycleError:
+        raise ValueError("Dependencies are cyclic") from None
+    ordered = []
+    while sorter.is_active():
+        for key in sorted(sorter.get_ready(), key=position.__getitem__):
+            ordered.append(key)
+            sorter.done(key)
+    return tuple(ordered)
+
+
 class TaskStep(Record):
     task_id: UUID4
     task_name: NonEmptyString
     objective: NonEmptyString
     dependency_ids: tuple[UUID4, ...] = ()
     success_criteria: tuple[NonEmptyString, ...]
+    requirement_keys: tuple[NonEmptyString, ...] = ()
+    criterion_keys: tuple[NonEmptyString, ...] = ()
 
     @model_validator(mode="after")
     def validate_dependencies(self) -> Self:
@@ -295,6 +339,9 @@ class ChildSpec(Record):
     specification: NonEmptyString
     complexity_level: Literal[Complexity.L1, Complexity.L2]
     dependency_ids: tuple[UUID4, ...] = ()
+    acceptance_criteria: tuple[NonEmptyString, ...] = ()
+    requirement_keys: tuple[NonEmptyString, ...] = ()
+    criterion_keys: tuple[NonEmptyString, ...] = ()
 
     @model_validator(mode="after")
     def validate_dependencies(self) -> Self:

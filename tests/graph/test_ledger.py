@@ -5,15 +5,24 @@ import pytest
 
 from helpers import initialize_root
 from navora.contracts.state import Status
+from navora.graph.retry import RetryEngine
 from navora.identifiers import derive
 from navora.ledger.projection import RunProjection
 from navora.ledger.store import IntegrityFailure, Ledger, LedgerConflict, PersistenceFailure, evidence_ref
+from navora.policy import Policy
 
 
-def start_attempt(ledger, run_id, spec_id, name="a1", trigger="initial"):
+def start_attempt(ledger, run_id, spec_id, name="a1", trigger="initial", permit="initial"):
     attempt_id = str(derive(name))
-    ledger.record(run_id, "attempt.started", name, {"attempt_id": attempt_id, "trigger": trigger}, spec_id=spec_id)
+    ledger.record(
+        run_id, "attempt.started", name, {"attempt_id": attempt_id, "trigger": trigger, "permit": permit},
+        spec_id=spec_id,
+    )
     return attempt_id
+
+
+def succeeded(attempt_id):
+    return {"attempt_id": attempt_id, "status": Status.COMPLETED, "commit_sha": "abc", "evidence_refs": ["tests"]}
 
 
 def test_replaying_a_fact_is_a_no_op_and_changing_it_conflicts(ledger, run_id, intake):
@@ -38,13 +47,16 @@ def test_rejected_events_are_never_stored(ledger, run_id, intake):
 def test_terminal_attempts_are_immutable_and_readiness_is_separate(ledger, run_id, intake):
     spec_id = initialize_root(ledger, run_id, intake)
     first = start_attempt(ledger, run_id, spec_id)
-    ledger.record(run_id, "attempt.finished", first, {"attempt_id": first, "status": Status.COMPLETED}, spec_id=spec_id)
+    ledger.record(run_id, "attempt.finished", first, succeeded(first), spec_id=spec_id)
     ledger.record(run_id, "readiness.granted", first, {"attempt_id": first}, spec_id=spec_id)
     assert ledger.state(run_id).ready(spec_id)
     with pytest.raises(ValueError):
         ledger.record(run_id, "attempt.finished", "again", {"attempt_id": first, "status": Status.FAILED})
     ledger.record(run_id, "readiness.invalidated", "r1", {"reason": "integration"}, spec_id=spec_id)
-    second = start_attempt(ledger, run_id, spec_id, "a2", "rework")
+    with pytest.raises(ValueError):  # rework without a reservation
+        start_attempt(ledger, run_id, spec_id, "a2", "rework", "round-1")
+    RetryEngine(ledger, Policy()).reserve(run_id, "round-1", (spec_id,))
+    second = start_attempt(ledger, run_id, spec_id, "a2", "rework", "round-1")
     state = ledger.state(run_id)
     assert not state.ready(spec_id)
     assert [item.number for item in state.attempts_for(spec_id)] == [1, 2]

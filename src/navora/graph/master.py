@@ -10,10 +10,11 @@ from uuid import UUID
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from navora.contracts.agent import FailureOrigin, OrchestratorInput, PlannerInput, ResearcherInput
+from navora.contracts.agent import FailureOrigin, PlannerInput, ResearcherInput
 from navora.contracts.execution import (
     ChildCommit, ClassificationError, IntegrationCheckpoint, classify, decompose, dependency_order,
 )
+from navora.contracts.intake import orchestrator_input
 from navora.contracts.state import (
     Action, ChildSpec, Complexity, DecisionStatus, DecisionType, ErrorCategory, Role, SpecState, Stage, Status,
 )
@@ -72,10 +73,8 @@ class MasterGraph:
         intake = self.s.state(run_id).intake
         clarifications = tuple(state.get("clarifications", {}).get(str(intake.spec_id), ()))
         result = self.s.agent(
-            run_id, intake.spec_id, Role.ORCHESTRATOR, OrchestratorInput(
-                specification=intake.objective, project_context=intake.project_context,
-                constraints=intake.requirements,
-            ), "assessment", clarifications=clarifications,
+            run_id, intake.spec_id, Role.ORCHESTRATOR, orchestrator_input(intake), "assessment",
+            clarifications=clarifications,
         )
         if result.error:
             return self._halted(f"assessment failed: {result.error.kind}", Status.BLOCKED)
@@ -120,14 +119,15 @@ class MasterGraph:
         run = self.s.state(run_id)
         root, intake = run.run.root_spec_id, run.intake
         clarifications = tuple(state.get("clarifications", {}).get(str(root), ()))
+        constraints = (*intake.requirement_texts, *intake.constraint_texts)
         research = self.s.agent(run_id, root, Role.RESEARCHER, ResearcherInput(
-            research_queries=(intake.objective,), constraints=intake.requirements,
+            research_queries=(intake.objective,), constraints=constraints,
         ), "parent:research", clarifications=clarifications)
         if research.error:
             return self._parent_failure(root, research, "research")
         plan = self.s.agent(run_id, root, Role.PLANNER, PlannerInput(
             objective=intake.objective, research_findings=research.output.findings,
-            constraints=(*intake.requirements, "Decompose into L1/L2 child specifications"),
+            constraints=(*constraints, "Decompose into L1/L2 child specifications"),
         ), "parent:plan", clarifications=clarifications)
         if plan.error:
             return self._parent_failure(root, plan, "planning")
@@ -177,7 +177,8 @@ class MasterGraph:
                 continue
             outcome = self._run_spec(run_id, child.spec_id, state)
             if outcome.kind != "validated":
-                if outcome.kind != "needs_input":
+                finished = self.s.state(run_id).spec(child.spec_id).status == Status.COMPLETED
+                if outcome.kind != "needs_input" and not finished:
                     self.s.move(run_id, child.spec_id, f"stopped:{outcome.attempt_id}", status=Status.PAUSED)
                 stopped = stopped or (child.spec_id, outcome)
         if stopped:
@@ -446,6 +447,11 @@ class MasterGraph:
         if self.s.state(run_id).spec(root).complexity == Complexity.L3:
             return {"next": "diagnose"}
         attempt = self.s.state(run_id).attempts_for(root)[-1]
+        # The rejected candidate is no longer ready, whether or not a retry can be paid for.
+        self.s.record(
+            run_id, "readiness.invalidated", rework_key(attempt.attempt_id), {"reason": "A delivery gate failed"},
+            spec_id=root,
+        )
         return self._reserve(run_id, state, {
             "kind": "retry", "spec_id": str(root), "round_key": rework_key(attempt.attempt_id),
             "scopes": [str(root)], "resume": "execute", "reason": "A delivery gate failed",
@@ -474,17 +480,20 @@ class MasterGraph:
         if decision.selected_action == Action.REVISE_AND_REPLAN:
             return self._halted("revised-specification re-entry has no approved policy", Status.PAUSED)
         self.s.retries.grant(run_id, decision.decision_id)
-        self.s.move(run_id, spec_id, f"granted:{decision.decision_id}", status=Status.RETRYING)
         if gate["kind"] == "attribution":
             # Nobody is attributed, so the human's instructions drive a parent rework.
             gate = {**gate, "kind": "retry", "resume": "parent_rework"}
         update = self._reserve(run_id, state, gate)
-        if update["next"] != "human" and spec_id == self._root(run_id):
-            self.s.move(run_id, spec_id, f"resumed:{decision.decision_id}", status=Status.RUNNING)
+        if update["next"] != "human":
+            if self.s.state(run_id).spec(spec_id).status == Status.PAUSED:
+                self.s.move(run_id, spec_id, f"granted:{decision.decision_id}", status=Status.RETRYING)
+            if spec_id == self._root(run_id):
+                self.s.move(run_id, spec_id, f"resumed:{decision.decision_id}", status=Status.RUNNING)
         return update
 
     def _cancel(self, run_id: UUID, spec_id: UUID, key: str) -> dict:
-        self.s.move(run_id, spec_id, f"cancel:{key}", status=Status.CANCELLED)
+        if self.s.state(run_id).spec(spec_id).status != Status.COMPLETED:  # finished history stays
+            self.s.move(run_id, spec_id, f"cancel:{key}", status=Status.CANCELLED)
         if spec_id == self._root(run_id):
             self.s.run_status(run_id, Status.CANCELLED, f"cancel:{key}", "Cancelled by a human decision")
             return {"next": END}

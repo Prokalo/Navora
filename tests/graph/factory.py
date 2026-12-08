@@ -2,8 +2,7 @@
 
 from uuid import uuid4
 
-from navora.contracts.execution import SpecIntake
-from navora.contracts.state import Action
+from navora.contracts.state import AcceptanceCriterion, Action, Requirement
 from navora.graph.mocks import MockModel, MockWorld
 from navora.graph.runtime import Runtime
 from navora.human import HumanReply, MockTelegram
@@ -45,10 +44,11 @@ class Factory:
         return self.runtime
 
     def start(self):
-        intake = SpecIntake(
-            spec_id=uuid4(), spec_name="root", objective="Add billing", acceptance_criteria=("It works",),
-        )
-        return self.runtime.start(intake, project_id=uuid4())
+        return self.runtime.start(self.runtime.intake(
+            project_id=uuid4(), spec_name="root", objective="Add billing",
+            requirements=(Requirement(key="R1", text="Bill customers"),),
+            acceptance_criteria=(AcceptanceCriterion(key="A1", text="It works", requirement_keys=("R1",)),),
+        ))
 
     def reply(self, outcome, action=Action.APPROVE, **fields):
         state = self.state(outcome)

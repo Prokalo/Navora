@@ -10,7 +10,7 @@ from uuid import UUID
 from langgraph.graph import END, START, StateGraph
 
 from navora.contracts.agent import FailureOrigin, Hypothesis, ResearcherInput, ReviewerInput
-from navora.contracts.execution import ACTION_FOR_ORIGIN, DiagnosticReport
+from navora.contracts.execution import ACTION_FOR_ORIGIN, DiagnosticResult
 from navora.contracts.state import Role, Stage
 from navora.graph.services import Services
 from navora.graph.workflow_tools import Conflicts, FailedTests
@@ -46,7 +46,7 @@ class DiagnosticState(TypedDict, total=False):
     evidence: tuple[str, ...]
     hypothesis: Hypothesis | None
     targeted: dict | None
-    report: DiagnosticReport
+    report: DiagnosticResult
 
 
 class DiagnosticGraph:
@@ -64,7 +64,7 @@ class DiagnosticGraph:
         graph.add_conditional_edges("validate", lambda state: done(state, "round"), [END, "round"])
         self.graph = graph.compile(checkpointer=False)
 
-    def run(self, run_id: UUID, parent_id: UUID, *, failure_stage: str, commit_sha: str, key: str) -> DiagnosticReport:
+    def run(self, run_id: UUID, parent_id: UUID, *, failure_stage: str, commit_sha: str, key: str) -> DiagnosticResult:
         """One investigation per failed candidate; its rounds survive restarts."""
         state = self.graph.invoke({
             "run_id": str(run_id), "parent_id": str(parent_id), "failure_stage": failure_stage,
@@ -168,7 +168,7 @@ class DiagnosticGraph:
                 ), f"{state['diagnosis_id']}:{state['round']}:reviewer", stage=Stage.INTEGRATE,
                 diagnosis_id=UUID(state["diagnosis_id"]),
             )
-            if review.output and review.output.approved:
+            if review.output and review.output.passed:
                 affected = tuple(str(item) for item in hypothesis.affected_spec_ids)
                 return {"report": self._conclude(
                     state, hypothesis.origin, affected, hypothesis.root_cause,
@@ -180,9 +180,12 @@ class DiagnosticGraph:
             )}
         return {}
 
-    def _conclude(self, state, origin, affected, cause, evidence) -> DiagnosticReport:
-        report = DiagnosticReport(
-            diagnosis_id=state["diagnosis_id"], parent_spec_id=state["parent_id"],
+    def _conclude(self, state, origin, affected, cause, evidence) -> DiagnosticResult:
+        run = self.s.state(state["run_id"]).run
+        affected = tuple(dict.fromkeys(affected))  # a proposal may repeat a child
+        report = DiagnosticResult(
+            diagnosis_id=state["diagnosis_id"], project_id=run.project_id, run_id=run.run_id,
+            round_count=state["round"], unaffected_complete=True, parent_spec_id=state["parent_id"],
             failure_stage=state["failure_stage"], origin=origin, root_cause=cause, affected_spec_ids=affected,
             unaffected_spec_ids=tuple(item for item in self._children(state) if item not in affected),
             evidence_refs=evidence, recommended_action=ACTION_FOR_ORIGIN[origin],

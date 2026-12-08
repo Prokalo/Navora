@@ -120,7 +120,10 @@ class HumanGate:
             generation += 1
         now = self.ledger.clock()
         waiting = Status.WAITING if decision_type == DecisionType.APPROVAL else Status.PAUSED
-        if state.spec(spec_id).status != waiting:
+        spec = state.spec(spec_id)
+        # A finished child awaiting rework authorization keeps its status; the run is what pauses.
+        finished_child = spec.parent_spec_id is not None and spec.status == Status.COMPLETED
+        if spec.status != waiting and not finished_child:
             self.ledger.record(
                 run_id, "spec.transitioned", f"gate:{decision_id}", {"status": waiting}, spec_id=spec_id,
             )

@@ -30,6 +30,9 @@ SCENARIOS = {
     "l2_rework": {"score": 60, "scripts": {"review:root": [False], "tests:root": [False]}},
     "l3_diagnosis": {"score": 90, "children": THREE[:2], "scripts": {
         "integration:api": [False], "diagnose": [{"failures": [["api"]]}]}},
+    # `db` is reworked; `api` fails revalidation and is reworked; `ui` is revalidated.
+    "l3_revalidation": {"score": 90, "children": THREE, "scripts": {
+        "integration:ui": [False], "diagnose": [{"failures": [["db"]]}], "tests:api": [True, False]}},
 }
 
 

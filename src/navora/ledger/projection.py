@@ -1,6 +1,10 @@
 """Application state as a pure reduction of ledger events into Foundation records.
 
 Nothing else writes this state: an event that its reducer rejects is never stored.
+
+`LedgerEvent.schema_version` names the rules an event was accepted under. Version 1
+events replay with the rules of the code that wrote them; new events are version 2.
+See docs/architecture/SPEC-002-LEDGER-RECOVERY.md.
 """
 
 from collections.abc import Callable
@@ -11,9 +15,11 @@ from pydantic import UUID4, BaseModel, ConfigDict, Field, JsonValue
 from navora.config import NonEmptyString
 from navora.contracts.agent import AgentResult
 from navora.contracts.execution import (
-    AttemptRecord, DiagnosisRecord, DiagnosticReport, GrantRecord, IntegrationCheckpoint, OperationRecord,
-    Readiness, Reservation, SpecIntake, TOOL_TRANSITIONS, ToolStatus, authorize_transition,
+    BudgetKind, ChildCommit, DiagnosisRecord, DiagnosticResult, HumanRetryGrant, IntegrationCheckpoint, OperationRecord,
+    RetryReservation, SpecAttemptState, SpecReadinessState, TOOL_TRANSITIONS, ToolStatus, Trigger,
+    authorize_transition,
 )
+from navora.contracts.intake import LegacyIntake, SpecIntake
 from navora.contracts.persistence import Checkpoint, CheckpointLink
 from navora.contracts.state import (
     AgentExecutionState, ChildSpec, Count, DecisionStatus, HumanDecisionState, Record, RunState,
@@ -21,12 +27,18 @@ from navora.contracts.state import (
 )
 
 
+RULES_VERSION = 2
+
+# Status changes that version 1 accepted and the approved table does not.
+_VERSION_1_TRANSITIONS = {(Status.WAITING, Status.FAILED), (Status.RETRYING, Status.BLOCKED)}
+
+
 class LedgerEvent(Record):
     event_id: UUID4
     run_id: UUID4
     sequence: Annotated[int, Field(strict=True, gt=0)]
     type: NonEmptyString
-    schema_version: Annotated[int, Field(strict=True, ge=1, le=1)] = 1
+    schema_version: Annotated[int, Field(strict=True, ge=1, le=RULES_VERSION)] = 1
     timestamp: Timestamp
     key: NonEmptyString
     spec_id: UUID4 | None = None
@@ -60,8 +72,9 @@ class RunProjection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cursor: Count = 0
+    rules_version: Annotated[int, Field(strict=True, ge=1, le=RULES_VERSION)] = 1  # newest applied
     run: RunState | None = None
-    intake: SpecIntake | None = None
+    intake: SpecIntake | LegacyIntake | None = None
     config_version: str | None = None
     config: dict[str, JsonValue] | None = None
     specs: dict[str, SpecState] = Field(default_factory=dict)
@@ -69,10 +82,10 @@ class RunProjection(BaseModel):
     tasks: dict[str, TaskState] = Field(default_factory=dict)
     executions: dict[str, AgentExecutionState] = Field(default_factory=dict)
     results: dict[str, AgentResult] = Field(default_factory=dict)
-    attempts: dict[str, AttemptRecord] = Field(default_factory=dict)
-    readiness: dict[str, Readiness] = Field(default_factory=dict)
-    grants: dict[str, GrantRecord] = Field(default_factory=dict)
-    reservations: dict[str, Reservation] = Field(default_factory=dict)
+    attempts: dict[str, SpecAttemptState] = Field(default_factory=dict)
+    readiness: dict[str, SpecReadinessState] = Field(default_factory=dict)
+    grants: dict[str, HumanRetryGrant] = Field(default_factory=dict)
+    reservations: dict[str, RetryReservation] = Field(default_factory=dict)
     exhausted: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     operations: dict[str, OperationRecord] = Field(default_factory=dict)
     integrations: tuple[IntegrationCheckpoint, ...] = ()
@@ -85,7 +98,7 @@ class RunProjection(BaseModel):
     def spec(self, spec_id) -> SpecState:
         return self.specs[str(spec_id)]
 
-    def attempts_for(self, spec_id) -> tuple[AttemptRecord, ...]:
+    def attempts_for(self, spec_id) -> tuple[SpecAttemptState, ...]:
         return tuple(sorted(
             (item for item in self.attempts.values() if str(item.spec_id) == str(spec_id)),
             key=lambda item: item.number,
@@ -121,6 +134,16 @@ def evolve(record, **changes):
     return type(record).model_validate({**record.model_dump(), **changes})
 
 
+def _strict(event: LedgerEvent) -> bool:
+    return event.schema_version >= 2
+
+
+def _authorize(event: LedgerEvent, before: Status, after: Status) -> None:
+    if not _strict(event) and (before, after) in _VERSION_1_TRANSITIONS:
+        return
+    authorize_transition(before, after)
+
+
 def apply(state: RunProjection, event: LedgerEvent) -> RunProjection:
     if event.type not in REDUCERS:
         raise ValueError(f"Unregistered event type: {event.type}")
@@ -133,6 +156,11 @@ def apply(state: RunProjection, event: LedgerEvent) -> RunProjection:
         value = getattr(state, name)
         if isinstance(value, dict):
             setattr(next_state, name, dict(value))
+    if event.schema_version < next_state.rules_version:
+        raise ValueError("An older event cannot follow a newer one")
+    if event.schema_version > next_state.rules_version:
+        _expire_outdated(next_state, event)  # a run carried over from older rules
+        next_state.rules_version = event.schema_version
     REDUCERS[event.type](next_state, event, event.data)
     next_state.cursor = event.sequence
     if next_state.run is not None:
@@ -144,7 +172,13 @@ def apply(state: RunProjection, event: LedgerEvent) -> RunProjection:
 def _run_created(state, event, data):
     if state.run is not None:
         raise ValueError("Run already exists")
-    state.intake = SpecIntake.model_validate(data["intake"])
+    if "identity" in data["intake"]:
+        state.intake = SpecIntake.model_validate(data["intake"])
+        identity = state.intake.identity
+        if (str(identity.run_id), str(identity.project_id)) != (str(event.run_id), data["project_id"]):
+            raise ValueError("Intake identity belongs to another run or project")
+    else:
+        state.intake = LegacyIntake.model_validate(data["intake"])
     state.run = RunState(
         project_id=data["project_id"], run_id=event.run_id, root_spec_id=state.intake.spec_id,
         status=Status.RUNNING, created_at=event.timestamp, updated_at=event.timestamp,
@@ -153,7 +187,7 @@ def _run_created(state, event, data):
 
 @on("run.transitioned")
 def _run_transitioned(state, event, data):
-    authorize_transition(state.run.status, Status(data["status"]))
+    _authorize(event, state.run.status, Status(data["status"]))
     state.run = evolve(state.run, status=data["status"])
 
 
@@ -180,7 +214,7 @@ def _spec_initialized(state, event, data):
             raise ValueError("Child specification does not match its parent")
         state.child_specs[str(spec.spec_id)] = child
         state.specs[str(parent.spec_id)] = evolve(parent, child_spec_ids=(*parent.child_spec_ids, spec.spec_id))
-    state.readiness[str(spec.spec_id)] = Readiness(spec_id=spec.spec_id)
+    state.readiness[str(spec.spec_id)] = SpecReadinessState(spec_id=spec.spec_id)
 
 
 @on("spec.transitioned")
@@ -188,7 +222,7 @@ def _spec_transitioned(state, event, data):
     spec = state.spec(event.spec_id)
     changes = {}
     if data.get("status") is not None:
-        authorize_transition(spec.status, Status(data["status"]))
+        _authorize(event, spec.status, Status(data["status"]))
         changes["status"] = data["status"]
     if data.get("stage") is not None:
         changes["current_stage"] = data["stage"]
@@ -199,19 +233,28 @@ def _spec_transitioned(state, event, data):
 def _attempt_started(state, event, data):
     spec = state.spec(event.spec_id)
     history = state.attempts_for(spec.spec_id)
-    if spec.status == Status.CANCELLED:
-        raise ValueError("Cancelled specifications cannot be attempted")
     if history and history[-1].status not in TERMINAL:
         raise ValueError("The previous attempt is still open")
-    attempt = AttemptRecord(
+    attempt = SpecAttemptState(
         attempt_id=data["attempt_id"], spec_id=spec.spec_id, number=len(history) + 1,
+        previous_attempt_id=history[-1].attempt_id if history else None,
         trigger=data["trigger"], permit=data.get("permit", "initial"), status=Status.RUNNING,
         started_at=event.timestamp,
     )
     if str(attempt.attempt_id) in state.attempts:
         raise ValueError("Attempt identity already used")
+    if _strict(event):
+        if attempt.trigger != Trigger.INITIAL:
+            reservation = state.reservations.get(attempt.permit)
+            if reservation is None or not reservation.covers(spec.spec_id):
+                raise ValueError("Rework requires a reservation that covers this specification")
+        # A completed specification reaches RETRYING through its reservation before it can run again.
+        authorize_transition(spec.status, Status.RUNNING)
+    elif spec.status == Status.CANCELLED:
+        raise ValueError("Cancelled specifications cannot be attempted")
+    if state.ready(spec.spec_id):
+        _withdraw(state, spec.spec_id, event, "Superseded by a new attempt")
     state.attempts[str(attempt.attempt_id)] = attempt
-    # A new attempt is the only route by which a completed specification runs again.
     state.specs[str(spec.spec_id)] = evolve(spec, status=Status.RUNNING)
 
 
@@ -231,20 +274,114 @@ def _attempt_finished(state, event, data):
 
 @on("readiness.granted")
 def _readiness_granted(state, event, data):
+    spec = state.spec(event.spec_id)
     attempt = state.attempts[data["attempt_id"]]
     if attempt.spec_id != event.spec_id or attempt.status != Status.COMPLETED:
         raise ValueError("Readiness requires a completed attempt of this specification")
-    current = state.readiness[str(event.spec_id)]
-    state.readiness[str(event.spec_id)] = evolve(current, revision=current.revision + 1, attempt_id=attempt.attempt_id)
+    child = state.child_specs.get(str(spec.spec_id))
+    required = child.dependency_ids if child else ()
+    current = state.readiness[str(spec.spec_id)]
+    evidence = attempt.evidence_refs
+    if _strict(event):
+        if attempt != state.attempts_for(spec.spec_id)[-1]:
+            raise ValueError("A superseded attempt cannot become ready")
+        if spec.branch_name is None:
+            raise ValueError("Readiness requires an assigned branch")
+        if not all(state.ready(item) for item in required):
+            raise ValueError("Readiness requires every dependency to be ready")
+        if current.attempt_id == attempt.attempt_id and not current.ready:
+            if not current.needs_revalidation:
+                raise ValueError("An attempt withdrawn for a defect never becomes ready again")
+            if not data.get("evidence_ref"):
+                raise ValueError("Revalidation requires new test evidence")
+        if data.get("evidence_ref"):
+            evidence = (*evidence, data["evidence_ref"])
+    if not _strict(event) and (attempt.commit_sha is None or not evidence):
+        return  # an old ledger cannot prove this readiness, so none is invented
+    state.readiness[str(spec.spec_id)] = SpecReadinessState(
+        spec_id=spec.spec_id, revision=current.revision + 1, ready=True, attempt_id=attempt.attempt_id,
+        commit_sha=attempt.commit_sha, evidence_refs=evidence, validated_at=event.timestamp,
+        dependency_versions=tuple(_version(state, item) for item in required if state.ready(item)),
+    )
+
+
+def _version(state, spec_id) -> ChildCommit:
+    record = state.readiness[str(spec_id)]
+    return ChildCommit(spec_id=spec_id, attempt_id=record.attempt_id, commit_sha=record.commit_sha)
 
 
 @on("readiness.invalidated")
 def _readiness_invalidated(state, event, data):
-    current = state.readiness[str(event.spec_id)]
-    state.readiness[str(event.spec_id)] = evolve(current, revision=current.revision + 1, attempt_id=None)
+    """History stays. Status changes only when a reservation authorizes the rework."""
+    _withdraw(state, event.spec_id, event, data["reason"])
     spec = state.spec(event.spec_id)
-    if spec.status == Status.COMPLETED:  # history stays; the logical specification needs work again
+    if not _strict(event) and spec.status == Status.COMPLETED:
         state.specs[str(spec.spec_id)] = evolve(spec, status=Status.RETRYING)
+
+
+def _withdraw(state, spec_id, event, reason: str) -> None:
+    """Withdraw readiness for a defect or a replacement, and everything built on it."""
+    current = state.readiness[str(spec_id)]
+    changes = {"revision": current.revision + 1}
+    if current.ready:
+        changes |= {
+            "ready": False, "invalidated_at": max(event.timestamp, current.validated_at),
+            "invalidation_reason": reason,
+        }
+    elif current.needs_revalidation:  # a defect of its own outweighs a stale dependency
+        changes |= {"stale_dependency_ids": (), "invalidation_reason": reason}
+    state.readiness[str(spec_id)] = evolve(current, **changes)
+    if _strict(event):
+        _withdraw_dependents(state, spec_id, event)
+
+
+def _withdraw_dependents(state, source, event) -> None:
+    """Every direct and transitive dependent must be revalidated against the new version."""
+    changed = {source}
+    while found := {
+        child.spec_id for child in state.child_specs.values()
+        if child.spec_id not in changed and changed & set(child.dependency_ids)
+    }:
+        changed |= found
+    for child in state.child_specs.values():
+        if child.spec_id != source and child.spec_id in changed:
+            _mark_stale(state, child.spec_id, tuple(i for i in child.dependency_ids if i in changed), event)
+
+
+def _mark_stale(state, spec_id, dependency_ids, event) -> None:
+    current = state.readiness[str(spec_id)]
+    stale = tuple(dict.fromkeys((*current.stale_dependency_ids, *dependency_ids)))
+    if current.ready:
+        changes = {
+            "ready": False, "invalidated_at": max(event.timestamp, current.validated_at),
+            "invalidation_reason": "A dependency is being reworked or has changed",
+        }
+    elif current.needs_revalidation and stale != current.stale_dependency_ids:
+        changes = {}
+    else:
+        return  # never validated, or already withdrawn for its own defect
+    state.readiness[str(spec_id)] = evolve(
+        current, revision=current.revision + 1, stale_dependency_ids=stale, **changes,
+    )
+
+
+def _expire_outdated(state, event) -> None:
+    """Older rules left dependents ready after a dependency changed. Withdraw those."""
+    while True:
+        outdated = {}
+        for child in state.child_specs.values():
+            record = state.readiness[str(child.spec_id)]
+            seen = {item.spec_id: item for item in record.dependency_versions}
+            stale = tuple(
+                item for item in child.dependency_ids
+                if not state.ready(item) or seen.get(item) != _version(state, item)
+            )
+            if record.ready and stale:
+                outdated[child.spec_id] = stale
+        if not outdated:
+            return
+        for spec_id, stale in outdated.items():
+            _mark_stale(state, spec_id, stale, event)
 
 
 @on("agent.started")
@@ -359,18 +496,30 @@ def _model_responded(state, event, data):
 @on("retry.reserved")
 def _retry_reserved(state, event, data):
     """One event charges every scope, so a reservation is all or nothing."""
-    reservation = Reservation.model_validate(data["reservation"])
+    reservation = RetryReservation.model_validate(data["reservation"])
     if reservation.round_key in state.reservations:
         raise ValueError("Rework round already reserved")
     for charge in reservation.charges:
-        spec = state.spec(charge.spec_id)
+        if charge.kind != BudgetKind.SPECIFICATION:
+            raise ValueError("A rework reservation charges specification scopes")
+        spec = state.spec(charge.scope_id)
+        changes = {}
         if charge.grant_id is None:
-            state.specs[str(spec.spec_id)] = evolve(spec, retries_used=spec.retries_used + 1)
+            counter = spec.retries_used
+            changes["retries_used"] = counter + charge.amount
         else:
             grant = state.grants[str(charge.grant_id)]
-            if grant.spec_id != spec.spec_id:
-                raise ValueError("Grant belongs to another specification")
-            state.grants[str(charge.grant_id)] = evolve(grant, used=grant.used + 1)
+            if grant.spec_id != spec.spec_id or grant.revoked_at is not None:
+                raise ValueError("Grant does not authorize this specification")
+            counter = grant.used
+            state.grants[str(charge.grant_id)] = evolve(grant, used=counter + charge.amount)
+        if charge.expected_consumed not in {None, counter}:
+            raise ValueError("Reservation was computed against a stale counter")
+        if _strict(event) and spec.status == Status.COMPLETED:
+            if state.ready(spec.spec_id):
+                raise ValueError("Readiness is invalidated before a completed specification is reworked")
+            changes["status"] = Status.RETRYING
+        state.specs[str(spec.spec_id)] = evolve(spec, **changes)
     state.reservations[reservation.round_key] = reservation
 
 
@@ -381,11 +530,12 @@ def _retry_exhausted(state, event, data):
 
 @on("retry.granted")
 def _retry_granted(state, event, data):
-    grant = GrantRecord.model_validate(data["grant"])
-    decision = state.decisions.get(str(grant.grant_id))
+    grant = HumanRetryGrant.model_validate(data["grant"])
+    decision = state.decisions.get(str(grant.decision_id or grant.grant_id))
     if (
         decision is None or decision.status != DecisionStatus.RESOLVED or decision.spec_id != grant.spec_id
         or decision.additional_retry_budget != grant.granted
+        or (_strict(event) and state.bindings[str(decision.decision_id)].responder != grant.approver)
     ):
         raise ValueError("A retry grant requires the matching human decision")
     state.grants[str(grant.grant_id)] = grant
@@ -409,20 +559,32 @@ def _diagnosis_round(state, event, data):
 
 @on("diagnosis.concluded")
 def _diagnosis_concluded(state, event, data):
-    report = DiagnosticReport.model_validate(data["report"])
+    report = DiagnosticResult.model_validate(data["report"])
     record = state.diagnoses[str(report.diagnosis_id)]
     if record.report is not None:
         raise ValueError("Investigation already concluded")
+    if _strict(event):
+        parent = state.spec(record.parent_spec_id)
+        if report.parent_spec_id != parent.spec_id or not (
+            set(report.affected_spec_ids) | set(report.unaffected_spec_ids)
+        ) <= set(parent.child_spec_ids):
+            raise ValueError("Attribution names an unrelated specification")
+        if report.round_count not in {None, record.rounds}:
+            raise ValueError("Round count does not match the investigation")
     state.diagnoses[str(report.diagnosis_id)] = evolve(record, report=report)
 
 
 @on("integration.checkpointed")
 def _integration_checkpointed(state, event, data):
     checkpoint = IntegrationCheckpoint.model_validate(data["checkpoint"])
-    for child in checkpoint.children:
-        readiness = state.readiness[str(child.spec_id)]
-        if readiness.attempt_id != child.attempt_id:
-            raise ValueError("Integration requires each child's current ready attempt")
+    if _strict(event):
+        parent = state.spec(checkpoint.parent_spec_id)
+        for child in checkpoint.children:
+            readiness = state.readiness[str(child.spec_id)]
+            if child.spec_id not in parent.child_spec_ids or not readiness.ready or (
+                readiness.attempt_id, readiness.commit_sha,
+            ) != (child.attempt_id, child.commit_sha):
+                raise ValueError("Integration requires each child's current ready attempt and commit")
     state.integrations = (*state.integrations, checkpoint)
 
 

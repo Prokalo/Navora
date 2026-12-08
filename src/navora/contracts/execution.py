@@ -1,32 +1,26 @@
-"""Core graph contracts: intake, attempts, retries, integration, diagnosis and failure routing."""
+"""Core graph records: attempts, readiness, retries, integration, diagnosis and failure routing.
+
+Intake lives in `contracts.intake`. Persisted field names predate SPEC-002.2 and are
+kept so that existing ledgers still replay: `number` is the attempt number, `permit`
+the authorization reference ("initial" meaning none), `used` a grant's consumption.
+"""
 
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
-from graphlib import CycleError, TopologicalSorter
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import UUID4, Field, model_validator
+from pydantic import UUID4, AliasChoices, Field, model_validator
 
 from navora.config import NonEmptyString
 from navora.contracts.agent import ChildProposal, FailureOrigin, OrchestratorOutput
 from navora.contracts.state import (
-    Budget, ChildSpec, Complexity, Count, ErrorCategory, ExecutionError, Record, Status, Timestamp,
-    TERMINAL, validate_children,
+    Budget, ChildSpec, Complexity, Count, ErrorCategory, ExecutionError, Record, Stage, Status, Timestamp,
+    TERMINAL, stable_order, validate_children,
 )
 from navora.identifiers import derive
 
 type Texts = tuple[NonEmptyString, ...]
-
-
-class SpecIntake(Record):
-    """An unclassified specification. It deliberately carries no complexity."""
-    spec_id: UUID4
-    spec_name: NonEmptyString
-    objective: NonEmptyString
-    requirements: Texts = ()
-    acceptance_criteria: Annotated[Texts, Field(min_length=1)]
-    project_context: Texts = ()
 
 
 class ClassificationError(ValueError):
@@ -34,16 +28,11 @@ class ClassificationError(ValueError):
 
 
 def classify(assessment: OrchestratorOutput) -> Complexity:
-    """Map a score to a level. Gaps between the approved ranges have no rounding rule."""
+    """Half-open ranges: [0, 50) is L1, [50, 75) is L2 and [75, 100] is L3."""
     score = assessment.complexity_score
-    if 0 <= score <= 49:
-        level = Complexity.L1
-    elif 50 <= score <= 74:
-        level = Complexity.L2
-    elif 75 <= score <= 100:
-        level = Complexity.L3
-    else:
+    if not 0 <= score <= 100:  # also rejects NaN
         raise ClassificationError("Score falls outside the approved complexity ranges")
+    level = Complexity.L1 if score < 50 else Complexity.L2 if score < 75 else Complexity.L3
     if level != assessment.complexity_level:
         raise ClassificationError("Assessed level contradicts its score")
     return level
@@ -63,6 +52,8 @@ def decompose(parent_spec_id: UUID, proposals: tuple[ChildProposal, ...]) -> tup
             spec_id=identities[item.key], parent_spec_id=parent_spec_id, spec_name=item.spec_name,
             specification=item.specification, complexity_level=item.complexity_level,
             dependency_ids=tuple(identities[key] for key in item.depends_on),
+            acceptance_criteria=item.acceptance_criteria, requirement_keys=item.requirement_keys,
+            criterion_keys=item.criterion_keys,
         )
         for item in proposals
     )
@@ -75,27 +66,19 @@ def dependency_order(children: Iterable[ChildSpec]) -> tuple[ChildSpec, ...]:
     """Deterministic topological order; ties keep declaration order."""
     children = tuple(children)
     by_id = {child.spec_id: child for child in children}
-    position = {child.spec_id: index for index, child in enumerate(children)}
-    sorter = TopologicalSorter({child.spec_id: child.dependency_ids for child in children})
-    try:
-        sorter.prepare()
-    except CycleError:
-        raise ValueError("Child dependencies are cyclic") from None
-    ordered = []
-    while sorter.is_active():
-        for spec_id in sorted(sorter.get_ready(), key=position.__getitem__):
-            ordered.append(by_id[spec_id])
-            sorter.done(spec_id)
-    return tuple(ordered)
+    order = stable_order(
+        (child.spec_id for child in children), {child.spec_id: child.dependency_ids for child in children},
+    )
+    return tuple(by_id[spec_id] for spec_id in order)
 
 
 TRANSITIONS: Mapping[Status, frozenset[Status]] = {
     Status.PENDING: frozenset({Status.RUNNING, Status.WAITING, Status.BLOCKED, Status.CANCELLED}),
     Status.RUNNING: frozenset(set(Status) - {Status.PENDING, Status.RUNNING}),
-    Status.WAITING: frozenset({Status.RUNNING, Status.PAUSED, Status.BLOCKED, Status.FAILED, Status.CANCELLED}),
-    Status.RETRYING: frozenset({Status.RUNNING, Status.PAUSED, Status.BLOCKED, Status.FAILED, Status.CANCELLED}),
+    Status.WAITING: frozenset({Status.RUNNING, Status.PAUSED, Status.BLOCKED, Status.CANCELLED}),
+    Status.RETRYING: frozenset({Status.RUNNING, Status.PAUSED, Status.FAILED, Status.CANCELLED}),
     Status.PAUSED: frozenset({Status.RUNNING, Status.RETRYING, Status.BLOCKED, Status.FAILED, Status.CANCELLED}),
-    Status.BLOCKED: frozenset({Status.RUNNING, Status.PAUSED, Status.FAILED, Status.CANCELLED}),
+    Status.BLOCKED: frozenset({Status.WAITING, Status.RUNNING, Status.PAUSED, Status.FAILED, Status.CANCELLED}),
     **{status: frozenset() for status in TERMINAL},
 }
 
@@ -107,67 +90,65 @@ def authorize_transition(before: Status, after: Status) -> None:
 
 class Trigger(StrEnum):
     INITIAL = "initial"
-    REWORK = "rework"
-    HUMAN_RETURN = "human_return"
+    AUTOMATIC_REWORK = "rework"
+    HUMAN_AUTHORIZED_REWORK = "human_return"
 
 
-class AttemptRecord(Record):
+class SpecAttemptState(Record):
+    """One attempt. Terminal attempts are never rewritten; rework appends a new one."""
     attempt_id: UUID4
     spec_id: UUID4
     number: Budget
+    previous_attempt_id: UUID4 | None = None
     trigger: Trigger
     permit: NonEmptyString = "initial"  # the reservation that authorized this attempt
     status: Status
-    started_at: Timestamp
+    started_at: Timestamp | None = None
     finished_at: Timestamp | None = None
     commit_sha: NonEmptyString | None = None
     artifact_refs: Texts = ()
     evidence_refs: Texts = ()
     failure_stage: NonEmptyString | None = None
 
-
-class Readiness(Record):
-    """Current integration readiness, revocable without touching attempt history."""
-    spec_id: UUID4
-    revision: Count = 0
-    attempt_id: UUID4 | None = None
-
-    @property
-    def ready(self) -> bool:
-        return self.attempt_id is not None
-
-
-class GrantRecord(Record):
-    """Human-authorized retries, accounted separately from the automatic counter."""
-    grant_id: UUID4
-    spec_id: UUID4
-    approver: NonEmptyString
-    reason: NonEmptyString
-    granted_at: Timestamp
-    granted: Budget
-    used: Count = 0
-
     @model_validator(mode="after")
-    def validate_usage(self) -> Self:
-        if self.used > self.granted:
-            raise ValueError("Grant consumption exceeds the authorized budget")
+    def validate_attempt(self) -> Self:
+        if (self.number == 1) != (self.previous_attempt_id is None):
+            raise ValueError("Only the first attempt has no predecessor")
+        if self.previous_attempt_id == self.attempt_id:
+            raise ValueError("An attempt cannot precede itself")
+        if (self.trigger == Trigger.INITIAL) != (self.permit == "initial"):
+            raise ValueError("Rework requires an authorization; an initial attempt has none")
+        if self.trigger == Trigger.INITIAL and self.number != 1:
+            raise ValueError("Only the first attempt can be initial")
+        if self.status == Status.RETRYING:
+            raise ValueError("A retry is a new attempt, not an attempt state")
+        if self.status == Status.PENDING and self.started_at is not None:
+            raise ValueError("A pending attempt has not started")
+        if self.status in {Status.RUNNING, Status.COMPLETED} and self.started_at is None:
+            raise ValueError("A running or completed attempt requires a start time")
+        if self.status in TERMINAL:
+            if self.started_at is not None and self.finished_at is None:
+                raise ValueError("A started terminal attempt requires a finish time")
+        elif self.finished_at is not None:
+            raise ValueError("Only terminal attempts have a finish time")
+        if self.finished_at is not None and (self.started_at is None or self.finished_at < self.started_at):
+            raise ValueError("Attempt finish cannot precede its start")
+        if self.status == Status.COMPLETED and not self.evidence_refs:
+            raise ValueError("A completed attempt requires successful evidence")
         return self
 
 
-class Charge(Record):
-    spec_id: UUID4
-    grant_id: UUID4 | None = None  # None charges the automatic counter
-
-
-class Reservation(Record):
-    round_key: NonEmptyString
-    charges: Annotated[tuple[Charge, ...], Field(min_length=1)]
-
-    @model_validator(mode="after")
-    def validate_scopes(self) -> Self:
-        if len({charge.spec_id for charge in self.charges}) != len(self.charges):
-            raise ValueError("A rework round charges each scope once")
-        return self
+def validate_lineage(attempts: tuple[SpecAttemptState, ...]) -> None:
+    """Contiguous, append-only history of one specification with at most one open attempt."""
+    previous = None
+    for number, attempt in enumerate(attempts, 1):
+        if attempt.number != number or attempt.previous_attempt_id != (previous and previous.attempt_id):
+            raise ValueError("Attempt lineage is not contiguous")
+        if previous and (attempt.spec_id != previous.spec_id or previous.status not in TERMINAL):
+            raise ValueError("Attempts follow a finished attempt of the same specification")
+        previous = attempt
+    if len({item.attempt_id for item in attempts}) != len(attempts):
+        raise ValueError("Attempt identities must be unique")
 
 
 class ChildCommit(Record):
@@ -176,12 +157,134 @@ class ChildCommit(Record):
     commit_sha: NonEmptyString
 
 
+class SpecReadinessState(Record):
+    """Current integration readiness, revocable without touching attempt history.
+
+    Before the first validated attempt there is nothing to point at. Invalidation
+    keeps the attempt, commit and evidence that were once valid. When only a
+    dependency changed, `stale_dependency_ids` names it and the same commit may be
+    revalidated; a withdrawal for a defect needs a new attempt.
+    """
+    spec_id: UUID4
+    revision: Count = 0
+    ready: Annotated[bool, Field(strict=True)] = False
+    attempt_id: UUID4 | None = None
+    commit_sha: NonEmptyString | None = None
+    evidence_refs: Texts = ()
+    dependency_versions: tuple[ChildCommit, ...] = ()
+    validated_at: Timestamp | None = None
+    invalidated_at: Timestamp | None = None
+    invalidation_reason: NonEmptyString | None = None
+    stale_dependency_ids: tuple[UUID4, ...] = ()
+
+    @property
+    def needs_revalidation(self) -> bool:
+        return bool(self.stale_dependency_ids)
+
+    @model_validator(mode="after")
+    def validate_readiness(self) -> Self:
+        if self.stale_dependency_ids and (
+            self.ready or self.invalidated_at is None or self.spec_id in self.stale_dependency_ids
+        ):
+            raise ValueError("Only withdrawn readiness can wait on a changed dependency")
+        validated = (self.attempt_id, self.commit_sha, self.validated_at, self.evidence_refs or None)
+        if any(item is not None for item in validated) and not all(item is not None for item in validated):
+            raise ValueError("Validation requires an attempt, commit, evidence and time together")
+        if self.ready and (self.attempt_id is None or self.invalidated_at or self.invalidation_reason):
+            raise ValueError("Readiness requires current validated evidence")
+        if not self.ready and self.attempt_id is not None and self.invalidated_at is None:
+            raise ValueError("Withdrawn readiness records when it was invalidated")
+        if (self.invalidated_at is None) != (self.invalidation_reason is None):
+            raise ValueError("Invalidation requires both a time and a reason")
+        if self.invalidated_at and (self.validated_at is None or self.invalidated_at < self.validated_at):
+            raise ValueError("Only earlier validation can be invalidated")
+        return self
+
+
+class BudgetKind(StrEnum):
+    RUNTIME = "runtime"
+    MODEL_CORRECTION = "model_correction"
+    SPECIFICATION = "specification"
+    DIAGNOSTIC = "diagnostic"
+
+
+class HumanRetryGrant(Record):
+    """Human-authorized retries, accounted separately from the automatic counter."""
+    grant_id: UUID4
+    decision_id: UUID4 | None = None  # grants recorded before this field share the decision's ID
+    spec_id: UUID4
+    approver: NonEmptyString
+    reason: NonEmptyString
+    granted_at: Timestamp
+    granted: Budget
+    used: Count = 0
+    revoked_at: Timestamp | None = None
+    revocation_reason: NonEmptyString | None = None
+
+    @model_validator(mode="after")
+    def validate_usage(self) -> Self:
+        if self.used > self.granted:
+            raise ValueError("Grant consumption exceeds the authorized budget")
+        if (self.revoked_at is None) != (self.revocation_reason is None):
+            raise ValueError("Revocation requires both a time and a reason")
+        if self.revoked_at and self.revoked_at < self.granted_at:
+            raise ValueError("A grant cannot be revoked before it exists")
+        return self
+
+
+class Charge(Record):
+    """One scope of a reservation. `grant_id=None` charges the automatic counter."""
+    kind: BudgetKind = BudgetKind.SPECIFICATION
+    scope_id: UUID4 = Field(validation_alias=AliasChoices("scope_id", "spec_id"))
+    amount: Budget = 1
+    expected_consumed: Count | None = None  # the counter this charge was computed against
+    grant_id: UUID4 | None = None
+
+    @model_validator(mode="after")
+    def validate_grant(self) -> Self:
+        if self.grant_id is not None and self.kind != BudgetKind.SPECIFICATION:
+            raise ValueError("Grants extend specification rework only")
+        return self
+
+
+class RetryReservation(Record):
+    """All scopes of one rework round. The optional facts are absent only in old ledgers."""
+    reservation_id: UUID4 | None = None
+    round_key: NonEmptyString
+    charges: Annotated[tuple[Charge, ...], Field(min_length=1)]
+    trigger_ref: NonEmptyString | None = None
+    authorization_ref: NonEmptyString | None = None
+    created_at: Timestamp | None = None
+
+    @model_validator(mode="after")
+    def validate_scopes(self) -> Self:
+        if len({(charge.kind, charge.scope_id) for charge in self.charges}) != len(self.charges):
+            raise ValueError("A rework round charges each scope once")
+        return self
+
+    @property
+    def complete(self) -> bool:
+        return None not in (self.reservation_id, self.trigger_ref, self.authorization_ref, self.created_at)
+
+    def covers(self, scope_id: UUID, kind: BudgetKind = BudgetKind.SPECIFICATION) -> bool:
+        return any(charge.scope_id == scope_id and charge.kind == kind for charge in self.charges)
+
+
 class IntegrationCheckpoint(Record):
     parent_spec_id: UUID4
+    attempt_id: UUID4 | None = None  # the parent's integration attempt
     base_commit: NonEmptyString
     children: Annotated[tuple[ChildCommit, ...], Field(min_length=1)]
     integrated_commit: NonEmptyString
     evidence_refs: Annotated[Texts, Field(min_length=1)]
+    predecessor_ref: NonEmptyString | None = None
+
+    @model_validator(mode="after")
+    def validate_members(self) -> Self:
+        members = [child.spec_id for child in self.children]
+        if len(set(members)) != len(members) or self.parent_spec_id in members:
+            raise ValueError("Each child is integrated once into another specification")
+        return self
 
 
 class RecommendedAction(StrEnum):
@@ -199,9 +302,13 @@ ACTION_FOR_ORIGIN = {
 }
 
 
-class DiagnosticReport(Record):
+class DiagnosticResult(Record):
+    schema_version: Literal[1] = 1
     diagnosis_id: UUID4
+    project_id: UUID4 | None = None
+    run_id: UUID4 | None = None
     parent_spec_id: UUID4
+    parent_attempt_id: UUID4 | None = None
     failure_stage: NonEmptyString
     origin: FailureOrigin
     root_cause: NonEmptyString
@@ -209,10 +316,15 @@ class DiagnosticReport(Record):
     unaffected_spec_ids: tuple[UUID4, ...] = ()
     evidence_refs: Texts = ()
     recommended_action: RecommendedAction
-    verified: bool
+    verified: Annotated[bool, Field(strict=True)]
+    round_count: Annotated[int, Field(strict=True, ge=0, le=3)] | None = None
+    unaffected_complete: Annotated[bool, Field(strict=True)] = False  # claims every other child is clear
 
     @model_validator(mode="after")
     def validate_attribution(self) -> Self:
+        for members in (self.affected_spec_ids, self.unaffected_spec_ids):
+            if len(set(members)) != len(members) or self.parent_spec_id in members:
+                raise ValueError("Attribution lists distinct children of the parent")
         if self.recommended_action != ACTION_FOR_ORIGIN[self.origin]:
             raise ValueError("Recommended action contradicts the failure origin")
         if (self.origin == FailureOrigin.CHILD) != bool(self.affected_spec_ids):
@@ -231,7 +343,7 @@ class DiagnosisRecord(Record):
     parent_spec_id: UUID4
     failure_stage: NonEmptyString
     rounds: Annotated[int, Field(strict=True, ge=0, le=3)] = 0
-    report: DiagnosticReport | None = None
+    report: DiagnosticResult | None = None
 
 
 class ToolStatus(StrEnum):
@@ -268,6 +380,7 @@ TOOL_TRANSITIONS: Mapping[ToolStatus, frozenset[ToolStatus]] = {
 class ReplayPolicy(StrEnum):
     SAFE_READ = "safe_read"
     RECONCILE = "reconcile"
+    NEVER = "never"  # no automatic replay or retry
 
 
 class OperationRecord(Record):
@@ -289,6 +402,7 @@ class Route(StrEnum):
     RUNTIME_RETRY = "runtime_retry"
     MODEL_CORRECTION = "model_correction"
     SPEC_REWORK = "spec_rework"
+    DIAGNOSE = "diagnose"
     DENY = "deny"
     PAUSE = "pause"
     RECONCILE = "reconcile"
@@ -317,3 +431,11 @@ def categorize(error: ExecutionError) -> ErrorCategory:
     if error.kind == "runtime":
         return ErrorCategory.UNEXPECTED_FAILURE
     return ErrorCategory(error.kind)
+
+
+def route(error: ExecutionError, *, integration: bool = False) -> Route:
+    """A failed integration or parent gate is attributed before anyone pays for rework."""
+    category = categorize(error)
+    if category == ErrorCategory.VALIDATION_FAILURE and (integration or error.stage == Stage.INTEGRATE):
+        return Route.DIAGNOSE
+    return ROUTES[category]
