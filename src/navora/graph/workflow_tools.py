@@ -14,6 +14,9 @@ class TestRequest(Record):
     suite: Literal["unit", "integration", "parent"]
     subject: str
     commit_sha: str
+    # Set when an unchanged commit is tested again, so that reconciliation, which only sees
+    # arguments, cannot mistake an earlier result for this run.
+    validation_revision: int = 0
 
 
 class TestReport(Record):

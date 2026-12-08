@@ -5,13 +5,14 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
-from navora.contracts.execution import SpecIntake
-from navora.contracts.state import Record, Status, TERMINAL
+from navora.contracts.identity import ProjectIdentity, RunIdentity, SpecIdentity
+from navora.contracts.intake import ContextRef, SpecIntake, authorize_intake
+from navora.contracts.state import AcceptanceCriterion, Record, Requirement, Status, TERMINAL
 from navora.graph.agent import AgentGraph
 from navora.graph.master import MasterGraph
 from navora.graph.models import ModelAdapter
@@ -47,7 +48,9 @@ class Runtime:
         backend: Backend, transport: Transport, protected_paths: tuple[Path, ...] = (),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC), monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep, crash: Callable[[str], None] = lambda point: None,
+        repository_ref: str = "repository:assigned",
     ):
+        self.repository_ref = repository_ref
         self.ledger = Ledger(database, clock=clock)
         self.repository, self.workspaces = Path(repository), Path(workspaces)
         self.policy, self.model, self.backend, self.transport = policy, model, backend, transport
@@ -91,19 +94,37 @@ class Runtime:
             raise ValueError("Pinned configuration does not match its recorded version")
         return policy
 
-    def create(self, intake: SpecIntake, *, project_id: UUID, run_id: UUID | None = None) -> UUID:
-        run_id = run_id or uuid4()
-        self.ledger.record(run_id, "run.created", "run", {"project_id": project_id, "intake": intake})
+    def intake(
+        self, *, project_id: UUID, spec_name: str, objective: str, requirements: tuple[Requirement, ...],
+        acceptance_criteria: tuple[AcceptanceCriterion, ...], constraints: tuple[str, ...] = (),
+        project_context: tuple[ContextRef, ...] = (),
+    ) -> SpecIntake:
+        """Issue identity, repository and policy references before anything is classified."""
+        run = RunIdentity.start(ProjectIdentity(project_id=project_id))
+        return SpecIntake(
+            identity=SpecIdentity.root(run), spec_name=spec_name, objective=objective, requirements=requirements,
+            acceptance_criteria=acceptance_criteria, constraints=constraints, project_context=project_context,
+            repository_ref=self.repository_ref, config_ref=self.policy.version, created_at=self.ledger.clock(),
+        )
+
+    def create(self, intake: SpecIntake) -> UUID:
+        intake = authorize_intake(
+            intake, repository_refs=frozenset({self.repository_ref}), config_ref=self.policy.version,
+        )
+        run_id = intake.identity.run_id
+        self.ledger.record(
+            run_id, "run.created", "run", {"project_id": intake.identity.project_id, "intake": intake},
+        )
         self.ledger.record(
             run_id, "config.pinned", "config",
             {"version": self.policy.version, "config": self.policy.model_dump(mode="json")},
         )
         return run_id
 
-    def start(self, intake: SpecIntake, *, project_id: UUID, run_id: UUID | None = None) -> RunOutcome:
-        run_id = run_id or uuid4()
+    def start(self, intake: SpecIntake) -> RunOutcome:
+        run_id = intake.identity.run_id
         with run_lock(self.ledger.path, run_id):
-            self.create(intake, project_id=project_id, run_id=run_id)
+            self.create(intake)
             return self._drive(run_id, {"run_id": str(run_id)})
 
     @staticmethod

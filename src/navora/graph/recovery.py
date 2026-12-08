@@ -46,6 +46,24 @@ def run_lock(database: Path, run_id: UUID) -> Iterator[None]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def rebuild_projections(ledger: Ledger) -> tuple[UUID, ...]:
+    """Operator step after a state schema change; see docs/architecture/SPEC-002-LEDGER-RECOVERY.md.
+
+    Every run's history is verified before anything is written, so one damaged log
+    leaves all stored state untouched. Events and evidence are never modified.
+    """
+    run_ids = ledger.run_ids()
+    for run_id in run_ids:
+        ledger.replay(run_id)
+        if ledger.projected_cursor(run_id) > ledger.head(run_id):
+            # Rebuilding would erase the only sign that events are missing.
+            raise ReconciliationBlocked("Stored state is ahead of the log; restore the database from a backup")
+    for run_id in run_ids:
+        with run_lock(ledger.path, run_id):
+            ledger.rebuild(run_id)
+    return run_ids
+
+
 def reconcile(ledger: Ledger, saver, run_id: UUID, engine_for) -> ReconciliationReport:
     """Verify history, repair stale projections and settle uncertain effects before dispatch."""
     replayed = ledger.replay(run_id)  # verifies the hash chain and every committed evidence item

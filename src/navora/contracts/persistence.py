@@ -154,6 +154,11 @@ class _Scope:
             if spec is None or (
                 decision.status == DecisionStatus.PENDING
                 and spec.status not in {Status.PAUSED, Status.WAITING, Status.BLOCKED}
+                # A finished child whose rework is exhausted stays completed until a reservation.
+                and not (
+                    decision.decision_type == DecisionType.INTERVENTION and spec.parent_spec_id is not None
+                    and spec.status == Status.COMPLETED and self.run.status == Status.PAUSED
+                )
             ):
                 raise ValueError("Pending decision requires a paused, waiting or blocked specification")
 
@@ -194,6 +199,9 @@ class _Scope:
                 raise ValueError("Checkpoint cannot rewrite invocation results")
 
     def validate_event(self, event: Event) -> None:
+        if event.schema_version != 1:
+            # This snapshot cannot check attempt, operation or diagnosis scope, so it fails closed.
+            raise ValueError("Extended events require the event-sourced store")
         if event.run_id != self.run.run_id or (event.spec_id is not None and event.spec_id not in self.specs):
             raise ValueError("Event references an unknown run or specification")
         payload = event.payload

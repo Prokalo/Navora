@@ -4,9 +4,10 @@ import pytest
 
 from navora.contracts.agent import ChildProposal, OrchestratorOutput
 from navora.contracts.execution import (
-    ClassificationError, DiagnosticReport, ROUTES, Route, SpecIntake, authorize_transition, categorize, classify,
+    ClassificationError, DiagnosticResult, ROUTES, Route, authorize_transition, categorize, classify,
     decompose, dependency_order,
 )
+from navora.contracts.intake import SpecIntake
 from navora.contracts.state import Complexity, ErrorCategory, ExecutionError, Status
 from navora.identifiers import derive
 
@@ -17,10 +18,10 @@ def assessment(score, level):
     )
 
 
-def test_intake_has_no_complexity():
+def test_intake_has_no_complexity(intake):
     assert "complexity" not in SpecIntake.model_fields
     with pytest.raises(ValueError):
-        SpecIntake(spec_id=uuid4(), spec_name="n", objective="o", acceptance_criteria=("a",), complexity="L1")
+        SpecIntake.model_validate({**intake.model_dump(), "complexity": "L1"})
 
 
 @pytest.mark.parametrize(("score", "level"), [
@@ -32,9 +33,9 @@ def test_scores_map_deterministically(score, level):
 
 
 @pytest.mark.parametrize(("score", "level"), [
-    (49.5, Complexity.L1), (74.5, Complexity.L2), (20.0, Complexity.L3), (80.0, Complexity.L1),
+    (20.0, Complexity.L3), (80.0, Complexity.L1), (49.9, Complexity.L2), (75.0, Complexity.L2),
 ])
-def test_gaps_and_contradictions_are_blocked(score, level):
+def test_contradictions_are_blocked(score, level):
     with pytest.raises(ClassificationError):
         classify(assessment(score, level))
 
@@ -79,7 +80,7 @@ def test_every_error_category_has_a_route_and_runtime_fails_closed():
 
 def test_unverified_attribution_cannot_route_rework():
     with pytest.raises(ValueError):
-        DiagnosticReport(
+        DiagnosticResult(
             diagnosis_id=derive("d"), parent_spec_id=derive("p"), failure_stage="parent_tests", origin="child",
             root_cause="guess", affected_spec_ids=(derive("c"),), recommended_action="targeted_rework",
             verified=False,

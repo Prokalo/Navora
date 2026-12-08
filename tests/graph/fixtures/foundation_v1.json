@@ -1,0 +1,369 @@
+{
+ "checkpoint": {
+  "decisions": [
+   {
+    "additional_retry_budget": null,
+    "available_actions": [
+     "CLARIFY"
+    ],
+    "commit_sha": null,
+    "decision_id": "a590501d-bec3-46af-b64d-6ab9c195f734",
+    "decision_type": "INPUT",
+    "evidence_refs": [
+     "fixture:billing"
+    ],
+    "instructions": null,
+    "pr_url": null,
+    "reason": "Which source is authoritative?",
+    "requested_at": "2026-12-08T17:14:07.940970Z",
+    "resolved_at": null,
+    "selected_action": null,
+    "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+    "status": "PENDING"
+   }
+  ],
+  "executions": [
+   {
+    "agent_id": "5248f111-3678-4fef-bbdf-4940a10cbd10",
+    "agent_role": "orchestrator",
+    "error": null,
+    "execution_id": "6691ceef-ffb9-46af-92c1-eb5fba8e6a47",
+    "finished_at": "2026-12-08T17:14:07.940460Z",
+    "metrics": null,
+    "result_ref": null,
+    "started_at": "2026-12-08T17:14:07.939808Z",
+    "status": "COMPLETED",
+    "task_id": "fb992152-ff20-4aa3-95ac-95e2ecc9f994"
+   },
+   {
+    "agent_id": "4ec7f916-252e-4de2-9c50-d0c7835aa4f3",
+    "agent_role": "researcher",
+    "error": null,
+    "execution_id": "a734ce0d-c2bc-4a85-bd85-129dac474d4a",
+    "finished_at": "2026-12-08T17:14:07.940738Z",
+    "metrics": null,
+    "result_ref": null,
+    "started_at": "2026-12-08T17:14:07.940674Z",
+    "status": "COMPLETED",
+    "task_id": "ac84fcc7-5469-4c63-802f-e58290fe2b6e"
+   },
+   {
+    "agent_id": "9dcabe9c-4535-4413-a0fd-a452bb6162d5",
+    "agent_role": "planner",
+    "error": null,
+    "execution_id": "93aefe18-8ef2-487f-8df2-8204598a9249",
+    "finished_at": "2026-12-08T17:14:07.940842Z",
+    "metrics": null,
+    "result_ref": null,
+    "started_at": "2026-12-08T17:14:07.940795Z",
+    "status": "COMPLETED",
+    "task_id": "629122d5-9b8e-41bc-9bb9-b5ce5e778922"
+   },
+   {
+    "agent_id": "958bd729-3281-4c0f-96a6-9fbff10ca48f",
+    "agent_role": "builder",
+    "error": null,
+    "execution_id": "37cc5155-5ee5-4154-a0a2-56370c7b6ecc",
+    "finished_at": "2026-12-08T17:14:07.940903Z",
+    "metrics": null,
+    "result_ref": null,
+    "started_at": "2026-12-08T17:14:07.940876Z",
+    "status": "COMPLETED",
+    "task_id": "f5075389-4b7b-4215-8f14-f08fc92c78fb"
+   },
+   {
+    "agent_id": "24cac3cd-938f-494e-832a-1a8171f22e79",
+    "agent_role": "reviewer",
+    "error": null,
+    "execution_id": "f703376e-00fc-407f-8cb2-c8c2a88c91c1",
+    "finished_at": "2026-12-08T17:14:07.940963Z",
+    "metrics": null,
+    "result_ref": null,
+    "started_at": "2026-12-08T17:14:07.940937Z",
+    "status": "COMPLETED",
+    "task_id": "5dcca565-f955-4302-a838-38288404173b"
+   }
+  ],
+  "link": {
+   "checkpoint_id": "fake-after-review",
+   "namespace": "",
+   "thread_id": "8ad8c50e-b26b-48e2-9095-38a7db8cedd8"
+  },
+  "results": [
+   {
+    "error": null,
+    "identity": {
+     "agent_id": "5248f111-3678-4fef-bbdf-4940a10cbd10",
+     "execution_id": "6691ceef-ffb9-46af-92c1-eb5fba8e6a47",
+     "parent_spec_id": null,
+     "project_id": "3d8e79da-a548-4dd6-908c-1b90dc16a177",
+     "run_id": "8ad8c50e-b26b-48e2-9095-38a7db8cedd8",
+     "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+     "task_id": "fb992152-ff20-4aa3-95ac-95e2ecc9f994"
+    },
+    "metrics": null,
+    "output": {
+     "complexity_level": "L2",
+     "complexity_score": 60.0,
+     "execution_strategy": "RPI",
+     "risk_assessment": "Input format needs confirmation"
+    },
+    "role": "orchestrator",
+    "status": "COMPLETED"
+   },
+   {
+    "error": null,
+    "identity": {
+     "agent_id": "4ec7f916-252e-4de2-9c50-d0c7835aa4f3",
+     "execution_id": "a734ce0d-c2bc-4a85-bd85-129dac474d4a",
+     "parent_spec_id": null,
+     "project_id": "3d8e79da-a548-4dd6-908c-1b90dc16a177",
+     "run_id": "8ad8c50e-b26b-48e2-9095-38a7db8cedd8",
+     "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+     "task_id": "ac84fcc7-5469-4c63-802f-e58290fe2b6e"
+    },
+    "metrics": null,
+    "output": {
+     "findings": [
+      {
+       "description": "Two sources are available",
+       "source_refs": [
+        "fixture:billing"
+       ]
+      }
+     ],
+     "hypotheses": [],
+     "open_questions": [
+      "Which source is authoritative?"
+     ],
+     "sources": [
+      "fixture:billing"
+     ]
+    },
+    "role": "researcher",
+    "status": "COMPLETED"
+   },
+   {
+    "error": null,
+    "identity": {
+     "agent_id": "9dcabe9c-4535-4413-a0fd-a452bb6162d5",
+     "execution_id": "93aefe18-8ef2-487f-8df2-8204598a9249",
+     "parent_spec_id": null,
+     "project_id": "3d8e79da-a548-4dd6-908c-1b90dc16a177",
+     "run_id": "8ad8c50e-b26b-48e2-9095-38a7db8cedd8",
+     "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+     "task_id": "629122d5-9b8e-41bc-9bb9-b5ce5e778922"
+    },
+    "metrics": null,
+    "output": {
+     "children": [],
+     "dependencies": [],
+     "steps": [
+      {
+       "dependency_ids": [],
+       "objective": "Add a billing summary using the approved input",
+       "success_criteria": [
+        "Use the approved source"
+       ],
+       "task_id": "f5075389-4b7b-4215-8f14-f08fc92c78fb",
+       "task_name": "Build billing summary"
+      }
+     ],
+     "success_criteria": [
+      "Use the approved source"
+     ]
+    },
+    "role": "planner",
+    "status": "COMPLETED"
+   },
+   {
+    "error": null,
+    "identity": {
+     "agent_id": "958bd729-3281-4c0f-96a6-9fbff10ca48f",
+     "execution_id": "37cc5155-5ee5-4154-a0a2-56370c7b6ecc",
+     "parent_spec_id": null,
+     "project_id": "3d8e79da-a548-4dd6-908c-1b90dc16a177",
+     "run_id": "8ad8c50e-b26b-48e2-9095-38a7db8cedd8",
+     "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+     "task_id": "f5075389-4b7b-4215-8f14-f08fc92c78fb"
+    },
+    "metrics": null,
+    "output": {
+     "artifacts": [
+      "fixture:billing-summary"
+     ],
+     "implementation_notes": [
+      "Drafted summary"
+     ],
+     "self_check_passed": true
+    },
+    "role": "builder",
+    "status": "COMPLETED"
+   },
+   {
+    "error": null,
+    "identity": {
+     "agent_id": "24cac3cd-938f-494e-832a-1a8171f22e79",
+     "execution_id": "f703376e-00fc-407f-8cb2-c8c2a88c91c1",
+     "parent_spec_id": null,
+     "project_id": "3d8e79da-a548-4dd6-908c-1b90dc16a177",
+     "run_id": "8ad8c50e-b26b-48e2-9095-38a7db8cedd8",
+     "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+     "task_id": "5dcca565-f955-4302-a838-38288404173b"
+    },
+    "metrics": null,
+    "output": {
+     "approved": false,
+     "critique": []
+    },
+    "role": "reviewer",
+    "status": "COMPLETED"
+   }
+  ],
+  "run": {
+   "created_at": "2026-12-08T17:14:07.939519Z",
+   "project_id": "3d8e79da-a548-4dd6-908c-1b90dc16a177",
+   "root_spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+   "run_id": "8ad8c50e-b26b-48e2-9095-38a7db8cedd8",
+   "status": "PAUSED",
+   "updated_at": "2026-12-08T17:14:07.940970Z"
+  },
+  "specs": [
+   {
+    "artifact_refs": [],
+    "branch_name": "demo/billing",
+    "child_spec_ids": [],
+    "complexity": "L2",
+    "current_stage": "REVIEW",
+    "parent_spec_id": null,
+    "retries_used": 0,
+    "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+    "spec_name": "Billing summary",
+    "status": "PAUSED"
+   }
+  ],
+  "tasks": [
+   {
+    "dependency_ids": [],
+    "execution_ids": [
+     "6691ceef-ffb9-46af-92c1-eb5fba8e6a47"
+    ],
+    "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+    "stage": "ORCHESTRATE",
+    "status": "COMPLETED",
+    "task_id": "fb992152-ff20-4aa3-95ac-95e2ecc9f994",
+    "task_name": "Assess scope"
+   },
+   {
+    "dependency_ids": [
+     "fb992152-ff20-4aa3-95ac-95e2ecc9f994"
+    ],
+    "execution_ids": [
+     "a734ce0d-c2bc-4a85-bd85-129dac474d4a"
+    ],
+    "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+    "stage": "RESEARCH",
+    "status": "COMPLETED",
+    "task_id": "ac84fcc7-5469-4c63-802f-e58290fe2b6e",
+    "task_name": "Research billing inputs"
+   },
+   {
+    "dependency_ids": [
+     "ac84fcc7-5469-4c63-802f-e58290fe2b6e"
+    ],
+    "execution_ids": [
+     "93aefe18-8ef2-487f-8df2-8204598a9249"
+    ],
+    "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+    "stage": "PLAN",
+    "status": "COMPLETED",
+    "task_id": "629122d5-9b8e-41bc-9bb9-b5ce5e778922",
+    "task_name": "Plan billing summary"
+   },
+   {
+    "dependency_ids": [
+     "629122d5-9b8e-41bc-9bb9-b5ce5e778922"
+    ],
+    "execution_ids": [
+     "37cc5155-5ee5-4154-a0a2-56370c7b6ecc"
+    ],
+    "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+    "stage": "BUILD",
+    "status": "COMPLETED",
+    "task_id": "f5075389-4b7b-4215-8f14-f08fc92c78fb",
+    "task_name": "Build billing summary"
+   },
+   {
+    "dependency_ids": [
+     "f5075389-4b7b-4215-8f14-f08fc92c78fb"
+    ],
+    "execution_ids": [
+     "f703376e-00fc-407f-8cb2-c8c2a88c91c1"
+    ],
+    "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+    "stage": "REVIEW",
+    "status": "COMPLETED",
+    "task_id": "5dcca565-f955-4302-a838-38288404173b",
+    "task_name": "Review billing summary"
+   }
+  ]
+ },
+ "events": [
+  {
+   "event_id": "05af51f7-dacd-4168-b478-6a330e6a7cab",
+   "event_type": "human.input_required",
+   "execution_id": null,
+   "payload": {
+    "context_summary": "The draft needs an authoritative billing source.",
+    "decision_id": "a590501d-bec3-46af-b64d-6ab9c195f734",
+    "question": "Which source is authoritative?"
+   },
+   "run_id": "8ad8c50e-b26b-48e2-9095-38a7db8cedd8",
+   "sequence_number": 1,
+   "spec_id": "15120241-e5aa-41db-abc3-a14ca48b9fd3",
+   "timestamp": "2026-12-08T17:14:07.940970Z"
+  },
+  {
+   "event_id": "95129655-e802-42da-956b-f2f93107e8b7",
+   "event_type": "run.started",
+   "execution_id": null,
+   "payload": {
+    "reason": null,
+    "result_ref": null,
+    "status": "RUNNING"
+   },
+   "run_id": "6720f630-7f14-4d78-b26c-1bcf34969c73",
+   "sequence_number": null,
+   "spec_id": null,
+   "timestamp": "2026-12-08T17:14:07.947785Z"
+  },
+  {
+   "event_id": "38b93004-201b-4a4e-a0d8-ac6f1f337bd6",
+   "event_type": "agent.failed",
+   "execution_id": "b7ed8ffa-bb8b-4d23-83e9-fd8ad50d5b87",
+   "payload": {
+    "error_code": "boom",
+    "error_message": "legacy failure",
+    "metrics": null
+   },
+   "run_id": "9b8c2b11-3364-4cab-8e38-8be060082782",
+   "sequence_number": null,
+   "spec_id": "f8991fd2-cb14-47e8-81f6-e335128e1f25",
+   "timestamp": "2026-12-08T17:14:07.947818Z"
+  },
+  {
+   "event_id": "197b2416-a73e-4ed7-96a6-8ae794e95d09",
+   "event_type": "retry.triggered",
+   "execution_id": null,
+   "payload": {
+    "reason": "tests failed",
+    "retries_used": 1,
+    "retry_limit": 2
+   },
+   "run_id": "7d034a5f-ed64-4331-88bc-3fe24f4e4b95",
+   "sequence_number": null,
+   "spec_id": "8aad933b-af89-48a7-9e2a-090163fb8b76",
+   "timestamp": "2026-12-08T17:14:07.947844Z"
+  }
+ ]
+}

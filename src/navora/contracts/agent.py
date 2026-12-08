@@ -9,7 +9,8 @@ from pydantic import UUID4, Field, model_validator
 from navora.config import AgentConfig, NonEmptyString
 from navora.contracts.identity import ExecutionIdentity
 from navora.contracts.state import (
-    Complexity, ExecutionError, Metrics, Record, Role, Status, TaskStep,
+    AcceptanceCriterion, Complexity, ExecutionError, Metrics, Record, Requirement, Role, Status, TaskStep,
+    stable_order,
 )
 
 type Texts = tuple[NonEmptyString, ...]
@@ -19,11 +20,13 @@ class OrchestratorInput(Record):
     specification: NonEmptyString
     project_context: Texts = ()
     constraints: Texts = ()
+    requirements: tuple[Requirement, ...] = ()
+    acceptance_criteria: tuple[AcceptanceCriterion, ...] = ()
 
 
 class OrchestratorOutput(Record):
     complexity_level: Complexity
-    complexity_score: Annotated[float, Field(strict=True, ge=0, le=100)]
+    complexity_score: Annotated[float, Field(strict=True, ge=0, le=100, allow_inf_nan=False)]
     risk_assessment: NonEmptyString
     execution_strategy: NonEmptyString
 
@@ -86,6 +89,9 @@ class ChildProposal(Record):
     specification: NonEmptyString
     complexity_level: Literal[Complexity.L1, Complexity.L2]
     depends_on: Texts = ()
+    acceptance_criteria: Texts = ()
+    requirement_keys: Texts = ()
+    criterion_keys: Texts = ()
 
 
 class PlannerOutput(Record):
@@ -106,7 +112,23 @@ class PlannerOutput(Record):
             or edge.task_id == edge.prerequisite_id for edge in self.dependencies
         ):
             raise ValueError("Invalid task dependency")
+        stable_order((step.task_id for step in self.steps), self.prerequisites())
         return self
+
+    def prerequisites(self) -> dict[UUID4, tuple[UUID4, ...]]:
+        """The one dependency graph behind `dependency_ids` and `dependencies`.
+
+        An entirely empty representation counts as omitted, which survives JSON
+        round trips. When both are supplied they must describe the same edges.
+        """
+        inline = [(step.task_id, item) for step in self.steps for item in step.dependency_ids]
+        listed = [(edge.task_id, edge.prerequisite_id) for edge in self.dependencies]
+        if any(len(set(edges)) != len(edges) for edges in (inline, listed)):
+            raise ValueError("Duplicate task dependency")
+        if inline and listed and set(inline) != set(listed):
+            raise ValueError("Step dependencies contradict the dependency list")
+        edges = inline or listed
+        return {step.task_id: tuple(required for task, required in edges if task == step.task_id) for step in self.steps}
 
 
 class Severity(StrEnum):
@@ -142,6 +164,11 @@ class ReviewerInput(Record):
 class ReviewerOutput(Record):
     approved: Annotated[bool, Field(strict=True)]
     critique: tuple[Critique, ...] = ()
+
+    @property
+    def passed(self) -> bool:
+        """A claimed approval cannot override its own blocker."""
+        return self.approved and not any(item.severity == Severity.BLOCKER for item in self.critique)
 
 
 type RoleInput = OrchestratorInput | ResearcherInput | PlannerInput | BuilderInput | ReviewerInput

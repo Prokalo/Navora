@@ -111,3 +111,25 @@ class InvocationEventIdentity(ExecutionIdentity):
             execution_id=execution.execution_id,
             event_id=uuid4(),
         )
+
+
+class AttemptIdentity(SpecIdentity):
+    """One implementation attempt of a logical specification."""
+    attempt_id: UUID4
+
+    @staticmethod
+    def start(spec: SpecIdentity) -> AttemptIdentity:
+        return AttemptIdentity(**spec.model_dump(), attempt_id=uuid4())
+
+
+class OperationIdentity(Identity):
+    """A logical action and one execution of it. Retrying keeps `operation_id`."""
+    operation_id: UUID4
+    operation_attempt_id: UUID4
+
+    @staticmethod
+    def begin() -> OperationIdentity:
+        return OperationIdentity(operation_id=uuid4(), operation_attempt_id=uuid4())
+
+    def retry(self) -> OperationIdentity:
+        return OperationIdentity(operation_id=self.operation_id, operation_attempt_id=uuid4())

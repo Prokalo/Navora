@@ -1,9 +1,10 @@
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
 
 import pytest
 
-from navora.contracts.execution import SpecIntake
+from navora.contracts.identity import ProjectIdentity, RunIdentity, SpecIdentity
+from navora.contracts.intake import SpecIntake
+from navora.contracts.state import AcceptanceCriterion, Requirement
 from navora.ledger.store import Ledger
 
 
@@ -31,12 +32,15 @@ def ledger(tmp_path, clock):
 @pytest.fixture
 def intake():
     return SpecIntake(
-        spec_id=uuid4(), spec_name="Billing", objective="Add billing summary", acceptance_criteria=("It works",),
+        identity=SpecIdentity.root(RunIdentity.start(ProjectIdentity.create())), spec_name="Billing",
+        objective="Add billing summary", requirements=(Requirement(key="R1", text="Summarize billing"),),
+        acceptance_criteria=(AcceptanceCriterion(key="A1", text="It works", requirement_keys=("R1",)),),
+        repository_ref="repository:assigned", config_ref="cfg-fixture", created_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
 
 
 @pytest.fixture
 def run_id(ledger, intake):
-    run_id = uuid4()
-    ledger.record(run_id, "run.created", "run", {"project_id": uuid4(), "intake": intake})
+    run_id = intake.identity.run_id
+    ledger.record(run_id, "run.created", "run", {"project_id": intake.identity.project_id, "intake": intake})
     return run_id

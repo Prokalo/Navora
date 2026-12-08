@@ -12,7 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from navora.contracts.agent import (
     BuilderInput, PlannerInput, ResearcherInput, ReviewerInput,
 )
-from navora.contracts.execution import AttemptRecord, Trigger
+from navora.contracts.execution import SpecAttemptState, Trigger
 from navora.contracts.state import Action, Complexity, ErrorCategory, Record, Role, Stage, Status
 from navora.graph.services import Services
 from navora.identifiers import commit_id, derive
@@ -38,6 +38,10 @@ class SpecGraphState(TypedDict, total=False):
 
 def rework_key(attempt_id) -> str:
     return f"rework:{attempt_id}"
+
+
+def revalidation_key(attempt_id) -> str:
+    return f"revalidate:{attempt_id}"
 
 
 class SpecGraph:
@@ -82,28 +86,48 @@ class SpecGraph:
     def _begin(self, state: SpecGraphState) -> dict:
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
         authorization = state["authorization"]
-        while True:  # walk past attempts that already failed and were already reworked
+        while True:  # walk to the newest attempt, then past anything already reworked
             run = self.s.state(run_id)
             attempt_id = derive(run_id, "attempt", spec_id, authorization)
             attempt = run.attempts.get(str(attempt_id))
-            if attempt is None or attempt.status != Status.FAILED:
+            if attempt is None:
                 break
-            if rework_key(attempt_id) in run.reservations:
+            latest = run.attempts_for(spec_id)[-1]
+            if attempt.attempt_id != latest.attempt_id:
+                authorization = latest.permit
+            elif attempt.status == Status.FAILED:
+                if rework_key(attempt_id) not in run.reservations:
+                    return {"outcome": self._failed(run_id, attempt)}
                 authorization = rework_key(attempt_id)
-                continue
-            return {"outcome": self._failed(run_id, attempt)}
-        if attempt is not None and attempt.status == Status.COMPLETED:
-            return {"outcome": SpecOutcome(kind="validated", attempt_id=attempt_id)}
+            elif attempt.status == Status.COMPLETED:
+                readiness = run.readiness[str(spec_id)]
+                if readiness.attempt_id != attempt_id:  # interrupted between finishing and recording it
+                    self.s.record(
+                        run_id, "readiness.granted", str(attempt_id), {"attempt_id": attempt_id}, spec_id=spec_id,
+                    )
+                if readiness.attempt_id != attempt_id or readiness.ready:
+                    return {"outcome": SpecOutcome(kind="validated", attempt_id=attempt_id)}
+                reworked = next((
+                    key for key in (revalidation_key(attempt_id), rework_key(attempt_id))
+                    if key in run.reservations and run.reservations[key].covers(spec_id)
+                ), None)
+                if reworked:
+                    authorization = reworked
+                elif outcome := self._revalidate(run_id, spec_id, attempt):
+                    return {"outcome": outcome}
+            else:
+                break
         if attempt is None:
             reservation = run.reservations.get(authorization)
-            if authorization != "initial" and (
-                reservation is None or spec_id not in {charge.spec_id for charge in reservation.charges}
-            ):
+            if authorization != "initial" and (reservation is None or not reservation.covers(spec_id)):
                 return {"outcome": SpecOutcome(kind="halted", reason="Rework was not authorized for this scope")}
             granted = reservation and any(
-                charge.spec_id == spec_id and charge.grant_id for charge in reservation.charges
+                charge.scope_id == spec_id and charge.grant_id for charge in reservation.charges
             )
-            trigger = Trigger.HUMAN_RETURN if granted else Trigger.REWORK if reservation else Trigger.INITIAL
+            trigger = (
+                Trigger.HUMAN_AUTHORIZED_REWORK if granted
+                else Trigger.AUTOMATIC_REWORK if reservation else Trigger.INITIAL
+            )
             self.s.record(
                 run_id, "attempt.started", str(attempt_id),
                 {"attempt_id": attempt_id, "trigger": trigger, "permit": authorization}, spec_id=spec_id,
@@ -111,6 +135,40 @@ class SpecGraph:
         else:
             self.s.move(run_id, spec_id, f"resume:{attempt_id}:{len(state['clarifications'])}", status=Status.RUNNING)
         return {"attempt_id": str(attempt_id), "authorization": authorization}
+
+    def _revalidate(self, run_id: UUID, spec_id: UUID, attempt: SpecAttemptState) -> SpecOutcome | None:
+        """Re-test an unchanged commit whose dependency changed. `None` means rework was reserved.
+
+        No model runs and no retry is spent unless the tests fail, which is then an
+        ordinary failure of this specification's own gate.
+        """
+        run = self.s.state(run_id)
+        readiness = run.readiness[str(spec_id)]
+        attempt_id = attempt.attempt_id
+        reason = "Revalidation against changed dependencies failed"
+        exhausted = SpecOutcome(
+            kind="exhausted", attempt_id=attempt_id, round_key=revalidation_key(attempt_id), reason=reason,
+        )
+        failure = f"revalidation:{attempt_id}"
+        if readiness.needs_revalidation:
+            key = f"{attempt_id}:{readiness.revision}"
+            report = self.s.operation(run_id, spec_id, "run_tests", revalidation_key(key), {
+                "suite": "unit", "subject": run.spec(spec_id).spec_name, "commit_sha": attempt.commit_sha,
+                "validation_revision": readiness.revision,
+            })
+            if report.error:
+                return SpecOutcome(kind="halted", attempt_id=attempt_id, reason=report.error.message)
+            if report.output["passed"]:
+                self.s.record(run_id, "readiness.granted", revalidation_key(key), {
+                    "attempt_id": attempt_id, "evidence_ref": report.result_ref,
+                }, spec_id=spec_id)
+                return SpecOutcome(kind="validated", attempt_id=attempt_id)
+            self.s.record(run_id, "readiness.invalidated", failure, {"reason": reason}, spec_id=spec_id)
+        elif self.s.ledger.find(run_id, "readiness.invalidated", failure) is None:
+            return exhausted  # withdrawn elsewhere: only that route may reserve its rework
+        if self.s.retries.reserve(run_id, revalidation_key(attempt_id), (spec_id,)) is None:
+            return exhausted
+        return None
 
     def _invoke(self, state, role: Role, payload, stage: Stage) -> tuple[object, dict | None]:
         """Run a role; a technical or model failure never becomes specification rework."""
@@ -140,7 +198,7 @@ class SpecGraph:
         self.s.record(run_id, "error.detected", attempt_id, {"reason": reason}, spec_id=spec_id)
         return {"outcome": SpecOutcome(kind="halted", attempt_id=attempt_id, reason=reason)}
 
-    def _failed(self, run_id: UUID, attempt: AttemptRecord) -> SpecOutcome:
+    def _failed(self, run_id: UUID, attempt: SpecAttemptState) -> SpecOutcome:
         if attempt.failure_stage == "technical":
             event = self.s.ledger.find(run_id, "error.detected", str(attempt.attempt_id))
             return SpecOutcome(kind="halted", attempt_id=attempt.attempt_id, reason=event.data["reason"])
@@ -152,9 +210,11 @@ class SpecGraph:
     def _specification(self, state) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
         run = self.s.state(state["run_id"])
         child = run.child_specs.get(state["spec_id"])
+        intake = run.intake
+        constraints = (*intake.requirement_texts, *intake.constraint_texts)
         if child:
-            return child.specification, run.intake.acceptance_criteria, run.intake.requirements
-        return run.intake.objective, run.intake.acceptance_criteria, run.intake.requirements
+            return child.specification, child.acceptance_criteria or intake.criterion_texts, constraints
+        return intake.objective, intake.criterion_texts, constraints
 
     def _output(self, state, role: Role):
         """The latest validated output of a role for this specification: clean data, no conversation."""
@@ -209,7 +269,7 @@ class SpecGraph:
         ), Stage.REVIEW)
         if stop:
             return stop
-        if not output.approved:
+        if not output.passed:
             return self._gate_failed(state, "review")
         return {}
 

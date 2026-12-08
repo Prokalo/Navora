@@ -7,9 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from navora.contracts.execution import SpecIntake
 from navora.contracts.monitor import project_tasks
-from navora.contracts.state import Action
+from navora.contracts.state import AcceptanceCriterion, Action, Requirement
 from navora.graph.mocks import MockModel, MockWorld
 from navora.graph.runtime import Runtime
 from navora.human import HumanReply, MockTelegram
@@ -40,10 +39,13 @@ def run_demo(path: Path, *, config: Path = Path("config")) -> tuple[str, ...]:
         policy=_demo_policy(config), model=MockModel(world), backend=world, transport=transport,
     )
     world.bind(runtime.ledger)
-    outcome = runtime.start(SpecIntake(
-        spec_id=uuid4(), spec_name="billing", objective="Add a billing summary",
-        acceptance_criteria=("Totals match the approved source",),
-    ), project_id=uuid4())
+    outcome = runtime.start(runtime.intake(
+        project_id=uuid4(), spec_name="billing", objective="Add a billing summary",
+        requirements=(Requirement(key="R1", text="Summarize billing from the approved source"),),
+        acceptance_criteria=(AcceptanceCriterion(
+            key="A1", text="Totals match the approved source", requirement_keys=("R1",),
+        ),),
+    ))
     lines = [f"Paused for a human: {outcome.pending.reason}"]
 
     state = runtime.ledger.state(outcome.run_id)

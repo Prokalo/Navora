@@ -64,11 +64,11 @@ def retrieval_tools(ledger: Ledger) -> tuple[ToolDefinition, ...]:
         if child:
             return SpecificationView(
                 name=child.spec_name, specification=child.specification,
-                acceptance_criteria=state.intake.acceptance_criteria,
+                acceptance_criteria=child.acceptance_criteria or state.intake.criterion_texts,
             )
         return SpecificationView(
             name=state.intake.spec_name, specification=state.intake.objective,
-            acceptance_criteria=state.intake.acceptance_criteria,
+            acceptance_criteria=state.intake.criterion_texts,
         )
 
     def execution_state(context, arguments):
