@@ -51,8 +51,9 @@ def readiness(factory, run, name):
 
 def test_old_state_is_refused_before_it_is_rebuilt(old):
     before = stored(old)
-    with pytest.raises(IntegrityFailure, match="rebuild"):
-        old.runtime.recover()
+    outcomes = old.runtime.recover()
+    assert {item.run_id for item in outcomes} == set(RUNS.values())  # each is reported; none stops the others
+    assert all(item.status == Status.BLOCKED and "rebuild" in item.error.message for item in outcomes)
     for run_id in RUNS.values():
         with pytest.raises(IntegrityFailure):
             old.runtime.resume(run_id)
@@ -84,25 +85,31 @@ def test_rebuilding_rewrites_only_derived_state_and_is_repeatable(old):
     assert stored(old) == after
 
 
-def test_one_damaged_history_leaves_every_projection_untouched(old):
+def projections(factory):
+    return {row[0]: row for row in stored(factory)["projections"]}
+
+
+def test_a_damaged_history_is_left_alone_and_the_others_are_rebuilt(old):
     with sqlite3.connect(old.runtime.ledger.path) as db:
         db.execute("DROP TRIGGER event_log_no_update")
         db.execute("UPDATE event_log SET event=replace(event, 'Add billing', 'Add payroll') WHERE run_id=?",
-                   (str(max(RUNS.values(), key=str)),))
-    before = stored(old)
-    with pytest.raises(IntegrityFailure, match="integrity"):
+                   (str(min(RUNS.values(), key=str)),))  # the first run processed
+    before, damaged = projections(old), str(min(RUNS.values(), key=str))
+    with pytest.raises(ReconciliationBlocked, match="Rebuilt 3 runs.*integrity"):
         rebuild_projections(old.runtime.ledger)
-    assert stored(old) == before
+    after = projections(old)
+    assert after[damaged] == before[damaged]
+    assert all(after[run_id] != before[run_id] for run_id in before if run_id != damaged)
 
 
 def test_a_truncated_log_is_not_papered_over(old):
     with sqlite3.connect(old.runtime.ledger.path) as db:
         db.execute("DROP TRIGGER event_log_no_delete")
         db.execute("DELETE FROM event_log WHERE run_id=? AND sequence > 5", (str(RUNS["awaiting_approval"]),))
-    before = stored(old)
+    before = projections(old)[str(RUNS["awaiting_approval"])]
     with pytest.raises(ReconciliationBlocked, match="ahead"):
         rebuild_projections(old.runtime.ledger)
-    assert stored(old) == before
+    assert projections(old)[str(RUNS["awaiting_approval"])] == before
 
 
 def recovered(old):

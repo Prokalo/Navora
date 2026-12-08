@@ -1,7 +1,9 @@
 """SPEC-002 section 9 criteria that cross component boundaries."""
 
+import json
 import sqlite3
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +15,7 @@ from navora.contracts.state import Action, Role, Status
 from navora.graph.models import ModelResponse
 from navora.ledger.redaction import REDACTED
 from navora.ledger.store import PersistenceFailure
+from navora.policy import Policy
 from navora.tools.contracts import ToolCall
 from navora.tools.git_tags import fetch_git_tags
 
@@ -144,7 +147,7 @@ def test_every_operation_is_traceable(tmp_path):
     } <= kinds
 
 
-def test_a_run_keeps_its_configuration_and_registry(tmp_path, monkeypatch):
+def test_a_run_keeps_its_configuration_and_tool_versions(tmp_path, monkeypatch):
     factory = Factory(tmp_path)
     first = factory.start()
     pinned = factory.state(first).config_version
@@ -154,6 +157,45 @@ def test_a_run_keeps_its_configuration_and_registry(tmp_path, monkeypatch):
     assert factory.state(second).config_version != pinned
     assert factory.runtime.pinned_policy(first.run_id).version == pinned
 
-    monkeypatch.setattr(runtime_module, "fetch_git_tags", lambda timeout: replace(fetch_git_tags(), version="2.0.0"))
-    with pytest.raises(ValueError, match="registry"):
-        factory.restart().resume(first.run_id)
+    # T14: a newer version and a newer tool are published; the old one is preserved.
+    original = fetch_git_tags()
+    newer = replace(original, version="2.0.0", description="changed")
+    monkeypatch.setattr(runtime_module, "fetch_git_tags", lambda timeout: original)
+    published = runtime_module.retrieval_tools
+    extra = replace(original, name="another_tool")
+    monkeypatch.setattr(runtime_module, "retrieval_tools", lambda ledger: (*published(ledger), newer, extra))
+    data = factory.runtime.policy.model_dump()
+    data["tools"]["versions"] = [{"name": "fetch_git_tags", "version": "2.0.0"}]
+    factory.restart().policy = Policy.model_validate(data)
+    bound = factory.runtime.run_services(first.run_id).engine.registry
+    assert bound.get("fetch_git_tags") is original and bound.get("another_tool") is None
+    assert factory.runtime.services(factory.runtime.policy).engine.registry.get("fetch_git_tags") is newer
+    assert factory.finish(factory.runtime.resume(first.run_id)).status == Status.COMPLETED
+
+
+def test_published_tool_versions_never_change(tmp_path):
+    """T14. Never edit or delete a line: publish a new version and add its line."""
+    published = json.loads((Path(__file__).parent / "fixtures" / "published_tools.json").read_text())
+    runtime = Factory(tmp_path).runtime
+    registry = runtime.services(runtime.policy).engine.registry
+    assert {f"{name}@{version}": tool.digest for (name, version), tool in registry.definitions.items()} == published
+
+
+@pytest.mark.parametrize("modified", ["in place", "removed"])
+def test_a_blocked_run_does_not_stop_the_others(tmp_path, monkeypatch, modified):
+    factory = Factory(tmp_path)
+    blocked = factory.start()
+    # The second run starts without the tool that is about to be broken.
+    data = factory.runtime.policy.model_dump()
+    data["tools"]["disabled"] = ["fetch_git_tags"]
+    factory.restart().policy = Policy.model_validate(data)
+    healthy = factory.start()
+
+    changed = replace(fetch_git_tags(), **(
+        {"description": "edited"} if modified == "in place" else {"version": "2.0.0"}
+    ))
+    monkeypatch.setattr(runtime_module, "fetch_git_tags", lambda timeout: changed)
+    outcomes = {item.run_id: item for item in factory.restart().recover()}
+    assert outcomes[blocked.run_id].status == Status.BLOCKED
+    assert "fetch_git_tags 1.0.0" in outcomes[blocked.run_id].error.message
+    assert outcomes[healthy.run_id].error is None and outcomes[healthy.run_id].pending

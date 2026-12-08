@@ -10,10 +10,11 @@ Opening an old run raises one of:
 - `IntegrityFailure: Stored projection does not match this schema; rebuild it from the log`
 - `ReconciliationBlocked: Projection is ahead of or conflicts with the event log`
 
-`Runtime.recover()` stops at the first such run. Nothing is executed or written.
+`Runtime.recover()` reports each such run as `BLOCKED` and carries on with the rest.
+Nothing is executed or written for a reported run.
 
 The second message also appears for real damage. The procedure below tells the two
-apart: it verifies every log first and refuses to write if one fails.
+apart: it verifies each log and does not write the state of one that fails.
 
 ## Procedure
 
@@ -32,11 +33,13 @@ apart: it verifies every log first and refuses to write if one fails.
 
 4. Start the host process and call `Runtime.recover()` as usual.
 
-Step 3 checks the hash chain and every committed evidence item of every run before
-it writes anything. Only the `projections` table changes. Events, evidence and
+Step 3 checks the hash chain and every committed evidence item of a run before it
+writes that run's state. Only the `projections` table changes. Events, evidence and
 LangGraph checkpoints are not modified. Running it again changes nothing.
 
 ## If step 3 fails
+
+The other runs are still rebuilt; the error lists each run that was not.
 
 | Error | Meaning | Action |
 |---|---|---|

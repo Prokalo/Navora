@@ -51,11 +51,11 @@ class ToolEngine:
         self, ledger: Ledger, registry: ToolRegistry, policy: Policy, *,
         protected_paths: tuple[Path, ...] = (), sleep: Callable[[float], None] = time.sleep,
         crash: Callable[[str], None] = lambda point: None, monotonic: Callable[[], float] = time.monotonic,
-        alert: Callable[..., None] = lambda **fields: None,
+        alert: Callable[..., None] = lambda **fields: None, pins: dict | None = None,
     ):
         self.monotonic, self.alert = monotonic, alert
         self.ledger, self.policy = ledger, policy
-        self.registry = registry.freeze(disabled=policy.tools.disabled, selected=policy.tools.versions)
+        self.registry = registry.freeze(disabled=policy.tools.disabled, selected=policy.tools.versions, pins=pins)
         self.protected = tuple(Path(item).resolve() for item in (ledger.path, *protected_paths))
         self.sleep, self.crash = sleep, crash
 

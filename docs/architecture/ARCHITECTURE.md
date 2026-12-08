@@ -129,6 +129,17 @@ RPI is adaptive: L0 is outside the factory and needs no factory artifacts; L1 do
 7. Escalate deployment failures immediately.
 8. Agents do not modify production autonomously; the normal approved merge → automatic deployment path remains distinct from autonomous production repair.
 9. On retry exhaustion, notify the human, pause the affected execution, and await an explicit D05 decision: return to Builder, revise the specification and replan, or cancel execution.
+10. **T14, published tool versions are immutable.** Never change a published version's description, input or output schema, or policy in place; publish a new version. Keep every historical definition, with an implementation compatible with it, registered so that existing runs resume on their pinned versions.
+11. **T15, recovery failures are isolated per run.** A run that cannot be recovered is reported and left untouched; it never prevents other runs from recovering.
+
+### 5.1 Applying T14 and T15
+
+- A run records the version and digest of every tool it was given. On resume it gets exactly those: newer versions and newer tools are not added.
+- `tests/graph/fixtures/published_tools.json` lists every published version. Add a line for a new version; never edit or delete one.
+- When a tool gets a second version, select the one new runs use under `versions` in `config/tools.yaml`.
+- The digest covers the declaration only. Whether a handler, a schema validator or a graph caller still behaves compatibly with an old version is a review obligation.
+- A dependency upgrade that changes a generated schema counts as a modification.
+- A new security rule that rejects a historical definition blocks it; security takes precedence over resuming.
 
 ## 6. Architecture decisions and remaining open items
 
