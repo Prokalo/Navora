@@ -17,6 +17,9 @@ uv run pytest
 
 Neither demo needs a provider, credentials or a network.
 
+GitHub Actions runs `make all` on every pull request and push to `main`. The
+target checks formatting, lint and types, then runs pytest with branch coverage.
+
 ## Core graph
 
 | Where | What |
