@@ -1,0 +1,144 @@
+"""BAML boundary: render prompts and parse decisions locally. Live inference is refused.
+
+BAML owns prompt text and the transport shapes. Pydantic stays canonical: every
+parsed value is converted into `ModelResponse` and its final candidate is checked
+against the role's real output contract. Nothing here sends a request.
+"""
+
+import hashlib
+import json
+from collections.abc import Callable
+from importlib.metadata import version
+from pathlib import Path
+
+from pydantic import JsonValue, ValidationError
+
+from navora.baml_client.sync_client import b as _generated
+from navora.baml_client.types import ContextTurn
+from navora.context.builder import Kind
+from navora.contracts.agent import ROLE_SCHEMAS
+from navora.contracts.state import Role
+from navora.graph.models import (
+    InvalidDecision,
+    ModelRequest,
+    ModelResponse,
+    problems,
+)
+from navora.tools.contracts import ToolCall
+
+BAML_SOURCE = Path(__file__).parents[3] / "baml_src"
+# BAML 0.226.3 reads these to ship traces to a hosted service. A per-call `env` override with
+# `None` hides them from the runtime without touching `os.environ`.
+OFFLINE_ENV: dict[str, str | None] = {"BOUNDARY_API_KEY": None, "BOUNDARY_SECRET": None}
+b = _generated.with_options(env=OFFLINE_ENV)
+FUNCTIONS = {
+    role: f"{role.name.capitalize()}Step" for role in Role if role in ROLE_SCHEMAS
+}
+
+
+class LiveInferenceDisabled(RuntimeError):
+    """SPEC-002.5 is offline; SPEC-003 activates inference behind its own gates."""
+
+
+def source_digest() -> str:
+    files = sorted(BAML_SOURCE.glob("*.baml"))
+    return hashlib.sha256(
+        b"".join(f.name.encode() + f.read_bytes() for f in files)
+    ).hexdigest()
+
+
+def identity(role: Role) -> dict[str, str]:
+    """Stable function identity, source digest and runtime version for the audit trail."""
+    return {
+        "function": FUNCTIONS[role],
+        "source_digest": source_digest(),
+        "runtime_version": version("baml-py"),
+    }
+
+
+def render(request: ModelRequest) -> list[dict[str, str]]:
+    """The exact chat messages BAML would send. Trusted text is system, everything else data."""
+    instructions = ""
+    trusted, data = [], []
+    for item in request.context:
+        turn = ContextTurn(source=item.ref, kind=item.kind, content=item.content)
+        if item.kind == Kind.INSTRUCTIONS and item.trusted:
+            instructions = item.content
+        elif item.trusted:
+            trusted.append(turn)
+        else:
+            data.append(turn)
+    tools = json.dumps(request.tools, sort_keys=True, separators=(",", ":"))
+    prompt = getattr(b.request, FUNCTIONS[request.role])(
+        instructions, tools, trusted, data
+    )
+    return prompt.body.json()["messages"]
+
+
+def decode(role: Role, raw: str) -> ModelResponse:
+    """Parse a raw model reply into one decision: tool calls, a final candidate, or a question."""
+    try:
+        decision = getattr(b.parse, FUNCTIONS[role])(raw)
+    except Exception as error:
+        raise InvalidDecision("Model reply did not parse") from error
+    chosen = [
+        bool(decision.tool_calls),
+        decision.final is not None,
+        decision.needs_input is not None,
+    ]
+    if sum(chosen) != 1:
+        raise InvalidDecision("A decision is exactly one of tools, final or a question")
+    calls = []
+    for call in decision.tool_calls:
+        try:
+            arguments = json.loads(call.arguments_json or "{}")
+        except json.JSONDecodeError as error:
+            raise InvalidDecision("Tool arguments are not JSON") from error
+        if not isinstance(arguments, dict):
+            raise InvalidDecision("Tool arguments must be an object")
+        calls.append(
+            ToolCall(call_id=call.call_id, name=call.name, arguments=arguments)
+        )
+    final: dict[str, JsonValue] | None = None
+    if decision.final is not None:
+        final = decision.final.model_dump(mode="json", exclude_none=True)
+        try:
+            ROLE_SCHEMAS[role][1].model_validate(final)
+        except ValidationError as error:
+            raise InvalidDecision(
+                f"Output failed validation: {problems(error)}"
+            ) from error
+    return ModelResponse(
+        tool_calls=tuple(calls), final=final, needs_input=decision.needs_input
+    )
+
+
+class BamlModelAdapter:
+    """A `ModelAdapter` whose live path is closed.
+
+    Without `offline_transport` it refuses every call. A transport is trusted test
+    or fixture code that maps rendered messages to a raw reply, and it marks the
+    adapter as a mock so the graph's real-inference budget gates still apply.
+    """
+
+    def __init__(
+        self,
+        capacity: int,
+        output_reserve: int,
+        *,
+        offline_transport: Callable[[list[dict[str, str]]], str] | None = None,
+        provider: str | None = None,
+        model_name: str | None = None,
+    ):
+        self.provider, self.model_name = provider, model_name
+        self.capacity, self.output_reserve = capacity, output_reserve
+        self.transport = offline_transport
+        self.mock = offline_transport is not None
+
+    def identity(self, role: Role) -> dict[str, str]:
+        return identity(role)
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        if self.transport is None:
+            raise LiveInferenceDisabled
+        return decode(request.role, self.transport(render(request)))

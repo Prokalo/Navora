@@ -70,3 +70,16 @@ preempted until it runs in an isolated process.
 
 Set `project_name` and `repository_path` in `navora.toml`. The demo runs without
 a target or provider credentials.
+
+## BAML prompt layer (SPEC-002.5, offline)
+
+Prompts live in `baml_src/` as one typed function per role (`OrchestratorStep`,
+`ResearcherStep`, `PlannerStep`, `BuilderStep`, `ReviewerStep`) with shared
+templates and `test` cases. The generated client in `src/navora/baml_client/` is
+checked in and never hand-edited. `baml-py` is pinned to the generator version.
+
+- Regenerate: `uv run baml-cli generate` (`tests/unit/test_baml.py` fails on drift).
+- List the prompt tests: `uv run baml-cli test --list`. Do not run them without
+  `--list`: they would call a live model.
+- `navora.graph.baml_adapter` renders prompts and decodes replies locally; its
+  `complete()` always raises `LiveInferenceDisabled` until SPEC-003.

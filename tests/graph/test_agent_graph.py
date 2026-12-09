@@ -31,6 +31,8 @@ class Script:
         )
         if isinstance(response, Exception):
             raise response
+        if callable(response):
+            return response(len(self.requests))
         return response
 
 
@@ -38,13 +40,18 @@ def final(value=DONE):
     return ModelResponse(final=value, usage=Usage(input_tokens=10, output_tokens=5))
 
 
-def tools(*names, **arguments):
+def tools(*names, prefix="c", **arguments):
     return ModelResponse(
         tool_calls=tuple(
-            ToolCall(call_id=f"c{index}", name=name, arguments=arguments)
+            ToolCall(call_id=f"{prefix}{index}", name=name, arguments=arguments)
             for index, name in enumerate(names)
         )
     )
+
+
+def fresh(*names):
+    """Every model cycle asks for new logical requests."""
+    return lambda cycle: tools(*names, prefix=f"s{cycle}-")
 
 
 @pytest.fixture
@@ -130,7 +137,7 @@ def test_invalid_tool_arguments_consume_corrections(setup):
     ],
 )
 def test_step_and_tool_budgets_stop_the_loop(setup, limits, calls, code):
-    model = Script(tools("get_specification"))
+    model = Script(fresh("get_specification"))
     result = setup(model, Policy().restrict(**limits))
     assert (
         result.error.code == code and result.error.kind == ErrorCategory.BUDGET_EXCEEDED
@@ -139,7 +146,7 @@ def test_step_and_tool_budgets_stop_the_loop(setup, limits, calls, code):
 
 
 def test_default_step_budget_is_ten(setup):
-    model = Script(tools("get_specification"))
+    model = Script(fresh("get_specification"))
     assert setup(model).error.code == "budget" and len(model.requests) == 10
 
 

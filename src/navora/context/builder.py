@@ -137,6 +137,7 @@ class ContextBuilder:
         if after > capacity:
             raise ContextOverflow("Required context exceeds the model capacity")
         utilization = after / capacity
+        peak = before / capacity  # pruning must not hide that a threshold was crossed
         return BuiltContext(
             items=tuple(kept),
             offloaded_content=offloaded,
@@ -149,8 +150,8 @@ class ContextBuilder:
                 capacity=capacity,
                 output_reserve=output_reserve,
                 utilization=round(utilization, 4),
-                warning=utilization >= self.policy.warning_threshold,
-                quality_alert=utilization >= self.policy.quality_threshold,
+                warning=peak >= self.policy.warning_threshold,
+                quality_alert=peak >= self.policy.quality_threshold,
             ),
         )
 

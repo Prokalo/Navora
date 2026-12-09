@@ -68,3 +68,45 @@ def test_other_invocations_conversations_are_refused():
 def test_protected_overflow_fails_closed():
     with pytest.raises(ContextOverflow):
         build(item("spec", 900, Kind.SPECIFICATION), reserve=200)
+
+
+def test_alerts_use_the_size_before_pruning_so_compaction_cannot_hide_them():
+    manifest = build(
+        item("spec", 200, Kind.SPECIFICATION), item("noise", 250, relevant=False)
+    ).manifest
+    assert manifest.tokens_before == 450 and manifest.tokens_after == 200
+    assert manifest.warning and manifest.quality_alert
+
+
+def test_protected_items_survive_duplicates_and_older_versions():
+    items = (
+        item("req", 5, Kind.BLOCKER, content="same"),
+        item("req2", 5, Kind.BLOCKER, content="same"),
+        item("rule", 5, Kind.POLICY, version=1),
+        item("rule", 5, Kind.POLICY, version=2),
+        item("filler", 300, relevant=False),
+    )
+    built = build(*items)
+    assert {entry.ref for entry in built.items} >= {"req", "req2", "rule"}
+    assert len([entry for entry in built.items if entry.ref == "rule"]) == 2
+
+
+def test_no_forced_compaction_to_the_target_and_no_endless_pruning():
+    items = tuple(
+        item(f"n{index}", 40, content=f"{index:02d}" * 80) for index in range(15)
+    )
+    built = build(*items)
+    assert built.manifest.removed == () and not built.offloaded_content
+    assert built.manifest.quality_alert and built.manifest.utilization > 0.25
+    assert (
+        build(*built.items).manifest.removed == ()
+    )  # a second pass makes no progress, so it stops
+
+
+def test_the_output_reserve_counts_against_capacity():
+    assert (
+        build(item("spec", 600, Kind.SPECIFICATION), reserve=300).manifest.tokens_after
+        == 900
+    )
+    with pytest.raises(ContextOverflow):
+        build(item("spec", 700, Kind.SPECIFICATION), reserve=400)
