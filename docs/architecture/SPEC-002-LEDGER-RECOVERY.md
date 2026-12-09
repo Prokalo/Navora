@@ -77,3 +77,97 @@ integration is not revalidated: its candidate had been re-integrated and tested.
 
 The old code cannot read version 2 events. After a new event has been written, going
 back means restoring the step 2 backup, which loses what happened since.
+
+# Backup, upgrade and restore
+
+Applies to every upgrade, including to SPEC-002.4. The database holds the event log, the
+evidence and the LangGraph checkpoints. These commands were run against a test database.
+
+## Back up
+
+1. Stop every process that uses the database.
+2. Write one self-contained copy. It includes data still in the write-ahead log:
+
+   ```sh
+   sqlite3 navora.db "VACUUM INTO 'navora.db.pre-002.4'"
+   ```
+
+3. Verify the copy. Work on a second copy, so the backup is never opened by the code:
+
+   ```sh
+   sqlite3 navora.db.pre-002.4 "PRAGMA integrity_check"     # prints: ok
+   cp navora.db.pre-002.4 verify.db
+   uv run python -c "from navora.ledger.store import Ledger; l = Ledger('verify.db'); [l.replay(r) for r in l.run_ids()]; print(len(l.run_ids()), 'runs verified')"
+   rm verify.db*
+   ```
+
+4. Keep, with the backup, the `config/` directory and the commit it was running
+   (`git rev-parse HEAD`).
+
+## Upgrade to SPEC-002.4
+
+No rebuild or migration is needed. Start the host process from the new code and call
+`Runtime.recover()`. Then check every returned outcome: `BLOCKED` carries the reason in
+`error`; `PAUSED` is explained below.
+
+## Restore
+
+**A restored ledger has forgotten everything after the backup, so resuming it can repeat
+those effects.** Phase 02 effects are mocks. With real effects, do not resume before each
+one listed in step 3 has been checked in the target system.
+
+1. Stop every process that uses the database.
+2. Move all three files aside together. A leftover `-wal` file beside a restored database
+   corrupts it:
+
+   ```sh
+   mkdir aside && mv navora.db aside/ && for f in navora.db-wal navora.db-shm; do [ -e $f ] && mv $f aside/; done
+   ```
+
+3. List the effects the backup does not know about:
+
+   ```sh
+   sqlite3 aside/navora.db "ATTACH 'navora.db.pre-002.4' AS saved; SELECT json_extract(event,'$.run_id'), json_extract(event,'$.operation_id'), json_extract(event,'$.timestamp') FROM main.event_log WHERE json_extract(event,'$.type')='tool.started' AND event_id NOT IN (SELECT event_id FROM saved.event_log)"
+   ```
+
+4. `cp navora.db.pre-002.4 navora.db`, check out the commit recorded with the backup, and
+   start. Rolling back from 02.4 always means restoring: older code cannot read a database
+   that 02.4 has written to.
+
+# Held and paused runs (SPEC-002.4)
+
+Do not edit the database.
+
+## Held
+
+A revocation, an unreadable revocation file, or a repository or workspace that differs
+from the one recorded **holds** the run: `start`, `resume`, `reply` and `recover` return
+`BLOCKED` with the reason in `error`, a `run.held` notification is sent, and the stored
+status is unchanged. Remove the cause and call `Runtime.resume(run_id)`; the held step
+runs again. If a revocation stopped an approved merge or deployment, a new approval is
+requested first.
+
+## Paused
+
+`Runtime.resume(run_id)` verifies unsettled effects again and never repeats one. A run
+paused only because an effect was unverified continues once it is verified. A graph that
+has already halted does not restart.
+
+| Cause | What to do |
+|---|---|
+| `unresolved_effect`, run not halted | Make the target system answer, then `resume` |
+| `unresolved_effect`, run halted | Check the target by hand, then start a new run (O-28) |
+| `legacy_operation` (below) | Check the target by hand, then start a new run |
+| Deployment of a merged change refused | A human decides; nothing resumes it (O-28) |
+
+There is no command that marks a paused operation resolved (O-28).
+
+## Operations recorded before SPEC-002.4
+
+These do not record which repository and workspace they were allowed to touch.
+
+| Recorded state | What happens |
+|---|---|
+| Completed, failed or denied | Preserved and replayed as before |
+| Interrupted read | Read again |
+| Interrupted mutation, or one not yet dispatched | Paused as `legacy_operation`; never re-executed or reconciled |

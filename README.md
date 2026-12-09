@@ -34,14 +34,20 @@ Complexity scores map to half-open ranges: L1 below 50, L2 below 75, L3 from 75.
 The SPEC-002.2 gates and handoff validators are mostly outside the running graphs.
 SPEC-002.3 pins validated policy and exact tool versions and digests for new runs.
 Recovery reports a failed run as blocked and continues with the others.
-Resource scopes filter the tools shown to models. Execution-time scope checks and
-revocation enforcement are deferred to 02.4. See [the roadmap](docs/architecture/SPEC-002-ROADMAP.md)
-for remaining work, the [02.2 closeout](docs/architecture/SPEC-002.2-CLOSEOUT.md) for
+SPEC-002.4 checks identity, assigned resources, scope and current revocations before
+every dispatch, retry, resume and cached result ([closeout](docs/architecture/SPEC-002.4-CLOSEOUT.md)).
+See [the roadmap](docs/architecture/SPEC-002-ROADMAP.md) for remaining work, the [02.2 closeout](docs/architecture/SPEC-002.2-CLOSEOUT.md) for
 compatibility changes, and [ledger recovery](docs/architecture/SPEC-002-LEDGER-RECOVERY.md)
 before opening a database written by an earlier version.
 
 `config/security.yaml` ships with no allowed human responders, so no approval can
 succeed until the owner adds actor and chat IDs.
+
+`config/revocations.yaml` is the emergency stop: add an entry to deny a role or tool in
+running work, which holds the affected run (`BLOCKED`, and a `run.held` notification) until you remove the entry and resume it. If
+the file is missing or malformed, every tool call is denied. The file is
+the one in this source checkout, wherever the process starts; pass an absolute
+`Runtime(revocations=...)` to use another.
 
 ### Where it stops on purpose
 

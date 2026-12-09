@@ -16,7 +16,7 @@ from navora.ledger.projection import RunProjection
 from navora.ledger.store import Ledger
 from navora.policy import Policy
 from navora.tools.contracts import Actor, ToolCall, ToolContext, ToolResult
-from navora.tools.engine import ToolEngine
+from navora.tools.engine import ToolEngine, hold
 
 
 @dataclass
@@ -75,12 +75,12 @@ class Services:
 
     def operation(self, run_id: UUID, spec_id: UUID, name: str, key: str, arguments: dict, **context) -> ToolResult:
         """A mandatory, graph-driven operation. No model chooses whether it happens."""
-        return self.engine.execute(
+        return hold(self.engine.execute(
             ToolContext(
                 run_id=run_id, spec_id=spec_id, actor=Actor.CONTROLLER, repository=self.repository,
                 workflow_authorized=True, **context,
             ), ToolCall(call_id=key, name=name, arguments=arguments), operation_key=f"{name}:{key}",
-        )
+        ))
 
     def move(self, run_id: UUID, spec_id: UUID, key: str, *, stage: Stage | None = None, status: Status | None = None):
         state = self.state(run_id).spec(spec_id)

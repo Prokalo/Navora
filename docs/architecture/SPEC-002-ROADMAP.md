@@ -12,7 +12,7 @@ live in `specs/`, which is not version controlled.
 | 02.1 | Design | specification documents | Complete |
 | 02.2 | State, intake, attempts, errors, diagnostic and event contracts | `contracts/`, `graph/channels.py`, `graph/handoffs.py` | **Closed** against SPEC-002.2, with the deferrals below |
 | 02.3 | Typed tools, registry, validated config | `tools/contracts.py`, `policy.py`, `config/` | **Audited** against SPEC-002.3 revision 1.1, with the deviations below |
-| 02.4 | Executor, permissions, reference tool, mocks | `tools/engine.py`, `tools/git_tags.py` | Implemented early; not audited against a sub-specification |
+| 02.4 | Executor, permissions, reference tool, mocks | `tools/engine.py`, `tools/git_tags.py` | **Closed** against SPEC-002.4 revision 1.0 on 2026-12-09, with the deferrals below ([closeout](SPEC-002.4-CLOSEOUT.md)) |
 | 02.5 | Agent graph, context builder, budgets, alerts | `graph/agent.py`, `context/` | Implemented early; does not use the 02.2 contracts |
 | 02.6 | Master, spec and diagnostic routing; integration mocks | `graph/master.py`, `spec.py`, `diagnostic.py` | Implemented early; does not use the 02.2 gates |
 | 02.7 | Retries, reservations, watchdogs | `graph/retry.py`, `watchdog.py` | Implemented early; not audited |
@@ -39,24 +39,54 @@ reconciliation no longer depends on it (O-02).
 Deviations and limits:
 
 - `ToolPolicy` is the policy fields of `ToolDefinition`, and `ConfigSnapshot` is
-  `Policy`. The handler and reconcile callbacks are still fields of the definition;
-  they are excluded from manifests, digests and schemas. Separating them belongs to 02.4.
+  `Policy`. Since 02.4 a registered definition carries no callbacks; they are in
+  `ToolBinding`.
 - `ReplayPolicy.NEVER` was added to the 02.2 enum.
 - A run pins the version and digest of each tool (T14, `ARCHITECTURE.md` §5). Runs
   created before that have no pins: they bind by their configuration, unverified.
 - `Runtime.recover()` returns a `BLOCKED` outcome with an `error` for a run it cannot
   recover (T15). Recovery is sequential, so a run that hangs still delays the others.
-- Revocations are a contract and a pure function (`survives_revocation`). Nothing
-  distributes or checks them (02.4).
-- Resource scopes filter the schemas shown to models. The engine does not enforce them
-  at execution (02.4).
 - Context thresholds now require warning < quality; they could previously be equal.
 
 ### 02.4 Executor and permissions
 
+O-03 is closed: each dispatch records its `operation_attempt_id` (GC03).
+
+Deferred from 02.4:
+
 | ID | Obligation |
 |---|---|
-| O-03 | Record `operation_attempt_id` for each execution (GC03). The ledger only counts attempts. |
+| O-26 | Logical call budgets for graph-driven operations (controller layer). |
+| O-27 | Support linked worktrees. **Mandatory prerequisite for worktree-based parallel execution** (phase 05 table below). |
+| O-28 | An operator action to resolve a paused effect, to restart delivery from it and to cancel a held run (with O-19, per-approval revocation). **Mandatory prerequisite for enabling real merge or deployment** (phase 06 table below). |
+
+#### 02.4 findings left open
+
+From the independent review (details in the closeout). None compromises an architectural
+contract (`ARCHITECTURE.md` §5 and T14/T15): each affects only mocked effects, an operator
+convenience, or a path no registered tool reaches today.
+
+| ID | Severity | Finding | Impact | Why deferred | Resolve by |
+|---|---|---|---|---|---|
+| N2 | Medium | Only a revocation that stops an approval-gated operation voids its approval; a broader one that holds an earlier step does not | After it is lifted, an unexpired approval (bound to its commit, checks revalidated) still authorizes the merge | Owner decision 2026-12-09: keep this behaviour | With O-19, before phase 06 |
+| T1 | Medium | `test_ac02_incomplete_or_ambiguous_bindings_are_rejected` and `test_ac13_secrets_reach_neither_the_ledger_nor_the_result` are weaker than intended | They could pass for the wrong reason; `test_te_decisions.py` and `test_te_review.py` cover what they miss | Approved tests are not edited without approval | 02.10 revalidation |
+| L5 | Low | `.` is accepted as a path; the policy directory is not protected by default (spec 4.5) | None today: no tool registered by `Runtime` takes a path | Nothing can reach it | Before the first file-touching tool (phase 05) |
+| L7 | Low | The results of a revoked tool stay readable through `get_tool_result` and `read_artifact` | Revocation stops new effects, not reading what was already recorded | Needs per-result scoping from the evidence index (O-09) | 02.5 |
+| L2 | Low | `load_policy` accepts a `revocations.yaml` in any config directory, but `Runtime` reads only `OWNER_REVOCATIONS` or `revocations=` | An owner can edit the wrong file | Documented in the README | 02.10 revalidation |
+| N5 | Low | A hold is notified once per operation and cause | Holding the same operation again later is silent | Notification policy belongs to the human gate | 02.8 |
+| N7 | Low | A held run cannot be cancelled, and each resume adds an audit event | A permanent revocation leaves the run resumable forever | Needs the operator actions of O-28 | With O-28 |
+| W1 | Low | Watchdog accounting around holds was reviewed by reading only | Held time is not counted, by construction; not timed | 02.7 is not audited yet | 02.7 |
+
+#### 02.4 validation still required
+
+Only macOS, a source checkout and injected exceptions were tested. Each item below is a
+requirement, not a risk accepted.
+
+| Validation | What it must show | Resolve by |
+|---|---|---|
+| Linux (case-sensitive filesystem) | Suite and demos pass; path protection, `flock` locks and the `/usr/bin/git` lookup behave | 02.10 revalidation, and before any non-macOS use |
+| Installed wheel | The package runs outside the checkout. Today `OWNER_REVOCATIONS` is absent there and every call is denied, so a supported way to point at the owner's file is needed | 02.10 revalidation, and before any packaged use |
+| Real `SIGKILL` recovery | Kill the process during a dispatch and between ledger writes; resume verifies the effect once and the operation lock is released | 02.10 revalidation, and mandatory before phase 06 |
 
 ### 02.5 Agent execution graph
 
@@ -107,5 +137,12 @@ Deviations and limits:
 
 | ID | Obligation |
 |---|---|
+| O-27 | **Mandatory prerequisite for worktree-based parallel execution.** `fetch_git_tags` refuses a linked worktree, so agents working in one cannot read their repository. Support requires verifying that the worktree's `gitdir` and `commondir` lead back to the assigned repository, and tests that a forged link is refused. |
 | O-24 | Revalidation must test the dependent's commit composed with the new dependency commits. Mocks test the commit identifier only. |
 | O-25 | With parallel attempts, a dependency can change while a dependent is being built. Readiness records dependency versions at grant time, not at build time, and must compare both. |
+
+### Phase 06, real delivery
+
+| ID | Obligation |
+|---|---|
+| O-28 | **Mandatory prerequisite for enabling any real merge or deployment.** A halted run with an unverified or legacy delivery effect, or a merged change whose deployment was refused, has no supported way forward, and a held run cannot be cancelled. A revocation only holds a run, but a single approval cannot be revoked (O-19). The registry refuses every non-mock mutating tool; do not lift that rule for delivery tools before O-28 and O-19 are closed. |

@@ -2,10 +2,11 @@
 
 import json
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import yaml
 from pydantic import (
     BaseModel,
     BeforeValidator,
@@ -39,6 +40,30 @@ class ConfigurationError(ValueError):
 
 class ConfigModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """Safe loading that rejects duplicate keys instead of keeping the last one."""
+
+
+def _mapping(loader: _StrictLoader, node: yaml.MappingNode):
+    keys = [loader.construct_object(key, deep=True) for key, _ in node.value]
+    if any(not isinstance(key, Hashable) for key in keys) or len(set(keys)) != len(keys):
+        raise yaml.constructor.ConstructorError(None, None, "duplicate or invalid key", node.start_mark)
+    return loader.construct_mapping(node)
+
+
+_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
+
+
+def read_yaml(path: Path) -> dict:
+    try:
+        value = yaml.load(path.read_text(encoding="utf-8"), Loader=_StrictLoader)
+    except (OSError, UnicodeError, yaml.YAMLError):
+        raise ConfigurationError(f"Unable to read {path.name}; check presence and syntax") from None
+    if not isinstance(value, dict):
+        raise ConfigurationError(f"{path.name} must contain a mapping")
+    return value
 
 
 class ProjectConfig(ConfigModel):

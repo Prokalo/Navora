@@ -6,7 +6,7 @@ SPEC-002.3 names: `ToolPolicy` is the policy fields of `ToolDefinition`, agent e
 
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
@@ -17,7 +17,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field, JsonValue, ValidationError, model_validator
 from pydantic_core import to_jsonable_python
 
-from navora.config import ConfigurationError, NonEmptyString
+from navora.config import ConfigurationError, NonEmptyString, read_yaml
 from navora.contracts.execution import ReplayPolicy, ToolStatus
 from navora.contracts.state import ErrorCategory, ExecutionError, Record, Role
 from navora.ledger.store import canonical
@@ -116,7 +116,7 @@ class Isolation(StrEnum):
 _TRUSTED_FIELDS = frozenset({
     "actor", "role", "project_id", "run_id", "spec_id", "task_id", "attempt_id", "execution_id", "agent_id",
     "operation_id", "approval_id", "repo", "repository", "repository_path", "workspace", "workspace_path",
-    "config_ref", "config_version",
+    "config_ref", "config_version", "operation_attempt_id", "diagnosis_id", "workflow_authorized",
 })
 
 
@@ -146,6 +146,7 @@ class ToolContext:
     commit_sha: str | None = None
     # Set by the engine, so that reconciliation can tell two identical requests apart.
     operation_id: UUID | None = None
+    operation_attempt_id: UUID | None = None  # one per actual dispatch (GC03)
     progress: Callable[[str], None] = field(default=lambda milestone: None, compare=False)
 
 
@@ -177,8 +178,9 @@ class ToolDefinition:
     scopes: frozenset[Scope]
     input_model: type[Record]
     output_model: type[Record]
-    # Executable binding: never part of the manifest, the digest or any exported schema.
-    handler: Callable[[ToolContext, Record], Record]
+    # Convenience for trusted composition: the registry moves these into a `ToolBinding`,
+    # so a registered definition never carries them.
+    handler: Callable[[ToolContext, Record], Record] | None = None
     replay_policy: ReplayPolicy
     timeout_class: str = "read_only"
     budget_ref: str = "agent_tool_calls"
@@ -192,7 +194,6 @@ class ToolDefinition:
     approval_action: str | None = None  # which human decision authorizes a gated operation
     requires_merged: bool = False  # deployment policy: only after the approved merge
     requires_diagnosis: bool = False  # only within an open investigation
-    # Returns the verified outcome, NOT_EXECUTED when proven not to have happened, or None if unknown.
     reconcile: Callable[[ToolContext, Record], "Record | object | None"] | None = None
 
     def __post_init__(self):
@@ -237,6 +238,16 @@ class ToolDefinition:
         }
 
 
+@dataclass(frozen=True)
+class ToolBinding:
+    """The code behind one exact tool version. Never part of a manifest, digest or schema."""
+    identity: ToolIdentity
+    handler: Callable[[ToolContext, Record], Record]
+    # Returns the verified outcome, NOT_EXECUTED when proven not to have happened, or None if unknown.
+    reconcile: Callable[[ToolContext, Record], "Record | object | None"] | None = None
+    simulated: bool = False
+
+
 class ToolCall(Record):
     call_id: NonEmptyString  # the provider's correlation ID, not the operation identity
     name: NonEmptyString
@@ -276,6 +287,17 @@ def survives_revocation(granted: bool, current: Revocations | None, actor: Actor
     return granted and current is not None and not any(
         item.actor in (None, actor) and item.tool in (None, tool) for item in current.entries
     )
+
+
+def load_revocations(path: Path) -> Revocations | None:
+    """The owner's current denials. None means unverifiable, which denies; it never means empty."""
+    try:
+        data = read_yaml(Path(path))
+        if "entries" not in data:
+            return None
+        return Revocations.model_validate_json(json.dumps(data), strict=True)
+    except (TypeError, ValueError):  # includes ConfigurationError and ValidationError
+        return None
 
 
 class UnknownTool(LookupError):
@@ -342,6 +364,7 @@ def _validate(tool: ToolDefinition) -> None:
     _require(tool.risk != Risk.T3 or tool.isolation == Isolation.SANDBOX, "Controlled execution requires a sandbox")
     _require(tool.risk != Risk.T2 or tool.isolation != Isolation.NONE, "Mutation requires isolation")
     _require(not tool.network_destinations, "Network access is disabled until isolation is verified")
+    # Real merge or deployment also requires O-28 (docs/architecture/SPEC-002-ROADMAP.md).
     _require(read_only or tool.mock, "Unsafe operations must be mocked until isolation is verified")
     for model in (tool.input_model, tool.output_model):
         _require(model.model_config.get("extra") == "forbid", "Tool schemas must reject unknown fields")
@@ -362,6 +385,7 @@ class RegistrySnapshot:
     selected: Mapping[str, ToolDefinition]  # the one enabled version behind each name
     schemas: Mapping[str, str]
     manifest: str
+    bindings: Mapping[tuple[str, str], ToolBinding]
 
     @property
     def digest(self) -> str:
@@ -393,9 +417,18 @@ class RegistrySnapshot:
 
 
 class ToolRegistry:
-    def __init__(self, definitions: tuple[ToolDefinition, ...] = ()):
+    def __init__(
+        self, definitions: tuple[ToolDefinition, ...] = (), *, bindings: tuple[ToolBinding, ...] | None = None,
+    ):
+        """Given `bindings`, they alone are executable and any callbacks on definitions are ignored."""
         self._tools: dict[tuple[str, str], ToolDefinition] = {}
+        self._bindings: dict[tuple[str, str], ToolBinding] = {}
+        self._explicit = bindings is not None
         self._frozen = False
+        for binding in bindings or ():
+            key = binding.identity.name, binding.identity.version
+            _require(key not in self._bindings, "Tool version is bound twice")
+            self._bindings[key] = binding
         for definition in definitions:
             self.register(definition)
 
@@ -403,7 +436,11 @@ class ToolRegistry:
         _require(not self._frozen, "The registry is frozen")
         _validate(tool)
         _require((tool.name, tool.version) not in self._tools, "Tool version is already registered")
-        self._tools[tool.name, tool.version] = tool
+        if not self._explicit and tool.handler is not None:
+            self._bindings[tool.name, tool.version] = ToolBinding(
+                tool.identity, tool.handler, tool.reconcile, simulated=tool.mock,
+            )
+        self._tools[tool.name, tool.version] = replace(tool, handler=None, reconcile=None)
 
     def freeze(
         self, *, disabled: tuple[str, ...] = (), selected: tuple[ToolIdentity, ...] = (),
@@ -413,12 +450,17 @@ class ToolRegistry:
 
         With `pins`, bind exactly what a run recorded, whatever has been published since.
         """
+        _require(set(self._bindings) == set(self._tools), "Every tool version needs exactly one binding")
+        _require(all(callable(item.handler) for item in self._bindings.values()), "A binding needs a handler")
+        _require(all(item.simulated == self._tools[key].mock for key, item in self._bindings.items()),
+                 "A binding's classification contradicts its declaration")
         bound = self._select(disabled, selected) if pins is None else self._restore(pins)
         self._frozen = True
         return RegistrySnapshot(
             definitions=MappingProxyType(dict(self._tools)), selected=MappingProxyType(bound),
             schemas=MappingProxyType({name: canonical(tool.schema()) for name, tool in bound.items()}),
             manifest=canonical([self._tools[key].metadata() for key in sorted(self._tools, key=_order)]),
+            bindings=MappingProxyType(dict(self._bindings)),
         )
 
     def _restore(self, pins: Mapping[str, tuple[str, str]]) -> dict[str, ToolDefinition]:

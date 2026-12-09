@@ -93,7 +93,9 @@ def test_versions_coexist_but_need_an_exact_selection():
         with pytest.raises(ConfigurationError):
             registry.freeze(**bad)
     snapshot = registry.freeze(selected=(older.identity,))
-    assert snapshot.get("read_thing") is older and snapshot.resolve(newer.identity) is newer
+    for bound, source in ((snapshot.get("read_thing"), older), (snapshot.resolve(newer.identity), newer)):
+        assert (bound.identity, bound.digest) == (source.identity, source.digest)
+        assert snapshot.bindings[source.name, source.version].handler is source.handler
     assert [item["version"] for item in snapshot.list_definitions()] == ["1.9.0", "1.10.0"]
     with pytest.raises(UnknownTool) as error:
         snapshot.resolve(ToolIdentity(name="read_thing", version="3.0.0"))

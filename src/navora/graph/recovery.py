@@ -9,13 +9,21 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
 
-from navora.contracts.execution import ReplayPolicy, ToolStatus
+from navora.contracts.execution import OperationRecord, ReplayPolicy, ToolStatus
 from navora.contracts.state import Record
 from navora.ledger.store import IntegrityFailure, Ledger, PersistenceFailure
 from navora.policy import Policy
 from navora.tools.engine import ToolEngine
 
 _UNSETTLED = {ToolStatus.RUNNING, ToolStatus.VALIDATING, ToolStatus.RECONCILING, ToolStatus.PAUSED}
+
+
+def unsettled(operation: OperationRecord) -> bool:
+    """A dispatched effect with no recorded outcome. Reads are simply read again."""
+    return (
+        operation.kind == "tool" and operation.status in _UNSETTLED
+        and operation.replay_policy != ReplayPolicy.SAFE_READ
+    )
 
 
 class ReconciliationBlocked(PersistenceFailure):
@@ -96,13 +104,11 @@ def reconcile(ledger: Ledger, saver, run_id: UUID, engine_for) -> Reconciliation
     settled, unresolved = [], []
     engine: ToolEngine | None = None
     for operation in replayed.operations.values():
-        if operation.kind != "tool" or operation.status not in _UNSETTLED:
+        if not unsettled(operation):
             continue
-        if operation.replay_policy == ReplayPolicy.SAFE_READ:
-            continue  # replaying the node simply reads again
         engine = engine or engine_for()
         status = engine.settle(run_id, operation.operation_id)
-        (unresolved if status == ToolStatus.PAUSED else settled).append(operation.operation_id)
+        (unresolved if status in _UNSETTLED else settled).append(operation.operation_id)
     report = ReconciliationReport(projection_rebuilt=rebuilt, settled=tuple(settled), unresolved=tuple(unresolved))
     ledger.record(run_id, "reconciliation.completed", str(ledger.head(run_id)), {"report": report})
     return report

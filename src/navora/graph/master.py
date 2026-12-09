@@ -381,21 +381,25 @@ class MasterGraph:
         turn = self._turn(state)
         self.s.move(run_id, root, f"approval:{turn}", stage=Stage.HUMAN_APPROVAL)
         delivery = self.s.state(run_id).delivery
+        merged = delivery.merged_sha is not None  # a renewal for an interrupted deployment
         decision = self._await(
             run_id, root, f"approval:{turn}", decision_type=DecisionType.APPROVAL, action="merge",
-            reason=f"Approve merge of {candidate}", pr_url=delivery.pr_url, commit_sha=candidate,
+            reason=f"Approve {'deployment' if merged else 'merge'} of {candidate}", pr_url=delivery.pr_url,
+            commit_sha=candidate,
         )
         if decision is None:
             return {"next": "approval"}  # still unanswered: pause again
         self.s.move(run_id, root, f"decided:{decision.decision_id}", status=Status.RUNNING)
         if decision.selected_action != Action.APPROVE:
+            if merged:
+                return self._halted("deployment of the merged change was not authorized", Status.PAUSED)
             return {"next": "rework", "failure": {"stage": "delivery", "candidate": candidate}}
-        return {"next": "merge", "decision_id": str(decision.decision_id)}
+        return {"next": "deploy" if merged else "merge", "decision_id": str(decision.decision_id)}
 
     def _merge(self, run_id: UUID, state: MasterState) -> dict:
         root, candidate = self._root(run_id), state["candidate"]
         approval = UUID(state["decision_id"])
-        self.s.move(run_id, root, f"merge:{candidate}", stage=Stage.MERGE)
+        self.s.move(run_id, root, f"merge:{candidate}:{approval}", stage=Stage.MERGE)
         if self.s.state(run_id).delivery.merged_sha is None:
             recheck = self.s.operation(run_id, root, "run_ci_checks", f"revalidate:{approval}", {"commit_sha": candidate})
             if recheck.error:
@@ -411,6 +415,9 @@ class MasterGraph:
             approval_id=approval, commit_sha=candidate,
         )
         if merge.error:
+            if merge.error.code == "approval_expired":
+                self.s.move(run_id, root, f"renew:{approval}", stage=Stage.HUMAN_APPROVAL)
+                return {"next": "approval"}
             return self._halted(f"merge unresolved: {merge.error.kind}", Status.PAUSED)
         if not merge.output["merged"]:
             return {"next": "rework", "failure": {"stage": "delivery", "candidate": candidate}}
@@ -422,11 +429,14 @@ class MasterGraph:
     def _deploy(self, run_id: UUID, state: MasterState) -> dict:
         root, candidate = self._root(run_id), state["candidate"]
         approval = UUID(state["decision_id"])
-        self.s.move(run_id, root, f"deploy:{candidate}", stage=Stage.DEPLOY)
+        self.s.move(run_id, root, f"deploy:{candidate}:{approval}", stage=Stage.DEPLOY)
         deploy = self.s.operation(
             run_id, root, "deploy", str(approval), {"merged_sha": self.s.state(run_id).delivery.merged_sha},
             approval_id=approval, commit_sha=candidate,
         )
+        if deploy.error and deploy.error.code == "approval_expired":
+            self.s.move(run_id, root, f"renew:{approval}", stage=Stage.HUMAN_APPROVAL)
+            return {"next": "approval"}
         if deploy.error or not deploy.output["deployed"]:
             # Immediate escalation: never a retry, never an automatic production repair.
             self.s.record(
