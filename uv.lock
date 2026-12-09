@@ -38,6 +38,21 @@ wheels = [
 ]
 
 [[package]]
+name = "baml-py"
+version = "0.226.3"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b6/2b/d70d2177a78bdfb0240fe9de0a85df2f2895224988e6fdd6a92995e4e673/baml_py-0.226.3-cp38-abi3-macosx_10_12_x86_64.whl", hash = "sha256:672b85e59a512bc13044f4a1f1413ac4d31d9ab14d9f2ba53a596db2f05c0446", size = 20183852, upload-time = "2026-10-28T18:45:46.924Z" },
+    { url = "https://files.pythonhosted.org/packages/79/68/16ed2157a43435f154568e95c3ddd2997cfdf24984bb0c646e9a27797510/baml_py-0.226.3-cp38-abi3-macosx_11_0_arm64.whl", hash = "sha256:a74882530021c765f2b747d28e3d489b2716ea7fab5f2f924003578b94f3b5cf", size = 19207573, upload-time = "2026-10-28T18:45:50.159Z" },
+    { url = "https://files.pythonhosted.org/packages/bc/db/4ac6fdd89e42b70bdbde342f73dc7b2437deb93e2148630d75b32631df15/baml_py-0.226.3-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:0816aaf63979384af4397a71c8c20697453aed855fcedec18f41987239380af7", size = 20676264, upload-time = "2026-10-28T18:45:52.546Z" },
+    { url = "https://files.pythonhosted.org/packages/da/db/f3778a09c80d6fb9517c6cdb3dc17818ef12ede8a38c42da2e933cea7ba3/baml_py-0.226.3-cp38-abi3-manylinux_2_24_aarch64.whl", hash = "sha256:7ba4176e6aa645dca57485abe2ff960c4941a6c0ca55b04a9b9a2cf847712000", size = 20031976, upload-time = "2026-10-28T18:45:55.043Z" },
+    { url = "https://files.pythonhosted.org/packages/9f/50/23e344b6573dc48354f3f4e1c26daf9f4ca85001ec6bc261682b4cfc2016/baml_py-0.226.3-cp38-abi3-musllinux_1_1_aarch64.whl", hash = "sha256:a10837e860e07a73e6b7ed244f018eb84a20b3ddd7295c2e6cab3c8dfee8f2cc", size = 20213530, upload-time = "2026-10-28T18:45:57.455Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/bc/d48380c16d1e7e4f0bd2259204d823b6fe552c66d8e2157adf9f2c109aba/baml_py-0.226.3-cp38-abi3-musllinux_1_1_x86_64.whl", hash = "sha256:9467efb03c02f889536c89a09b9a379577cb17d251b3c78ae78c0d4b1e05fedd", size = 20939707, upload-time = "2026-10-28T18:45:59.96Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/3a/b11a35b5f7018c789c75f1492a0f96029daa9614f958add702060a1f2c27/baml_py-0.226.3-cp38-abi3-win_amd64.whl", hash = "sha256:1d7d6c2df88e4292736c9584fcc3832c1d60df1a805f6692d0443e30f556954e", size = 20821700, upload-time = "2026-10-28T18:46:02.141Z" },
+    { url = "https://files.pythonhosted.org/packages/39/c0/34a9cf2cad19586aa6b6d145312bc29a388fcb3c9d03ec10593d8e42d2af/baml_py-0.226.3-cp38-abi3-win_arm64.whl", hash = "sha256:71acd1f8e08aea2abab7f230300962cbb17188133d99f2278b32ac13df8b6eff", size = 19265240, upload-time = "2026-10-28T18:46:04.756Z" },
+]
+
+[[package]]
 name = "black"
 version = "26.12.0"
 source = { registry = "https://pypi.org/simple" }
@@ -561,6 +576,7 @@ name = "navora"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "baml-py" },
     { name = "langchain-core" },
     { name = "langchain-groq" },
     { name = "langgraph" },
@@ -581,6 +597,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "baml-py", specifier = "==0.226.3" },
     { name = "langchain-core", specifier = ">=1.8.5" },
     { name = "langchain-groq", specifier = ">=1.2.1" },
     { name = "langgraph", specifier = ">=1.2.25" },

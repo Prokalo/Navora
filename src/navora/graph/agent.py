@@ -33,10 +33,18 @@ from navora.contracts.state import (
     Status,
     UsageStatus,
 )
-from navora.graph.models import ModelAdapter, ModelRequest, ModelResponse
+from navora.graph.models import (
+    InvalidDecision,
+    ModelAdapter,
+    ModelRequest,
+    ModelResponse,
+    Usage,
+    problems,
+)
 from navora.identifiers import derive
 from navora.ledger.store import (
     Ledger,
+    LedgerConflict,
     PersistenceFailure,
     canonical,
     evidence_ref,
@@ -73,8 +81,14 @@ class AgentState(TypedDict, total=False):
     messages: list[ContextItem]
     built: BuiltContext
     response: ModelResponse
+    rejected: (
+        bool  # the last decision was refused and corrected, so no response applies
+    )
     step: int
     tool_calls: int
+    seen: dict[
+        str, str
+    ]  # call_id -> request fingerprint, so a replayed ID never runs twice
     corrections: int
     input_tokens: int
     output_tokens: int
@@ -131,9 +145,15 @@ class AgentGraph:
         graph.add_conditional_edges(
             "model",
             lambda s: (
-                END if done(s) else "tools" if s["response"].tool_calls else "final"
+                END
+                if done(s)
+                else (
+                    "context"
+                    if s.get("rejected")
+                    else "tools" if s["response"].tool_calls else "final"
+                )
             ),
-            [END, "tools", "final"],
+            [END, "context", "tools", "final"],
         )
         graph.add_conditional_edges(
             "tools", lambda s: END if done(s) else "context", [END, "context"]
@@ -158,6 +178,33 @@ class AgentGraph:
         if recorded is not None:
             return recorded.validate_for(request)
         limits = self.policy.limits(request.role)
+        try:
+            return self._invoke(request, task_name, stage, diagnosis_id, limits)
+        except LedgerConflict:
+            return AgentResult(
+                identity=request.identity,
+                role=request.role,
+                status=Status.FAILED,
+                error=_failure(
+                    ErrorCategory.UNEXPECTED_FAILURE,
+                    "record_conflict",
+                    "Recorded state conflicts with this invocation",
+                ),
+            )
+        except PersistenceFailure:
+            # Evidence could not be written, so nothing downstream may rely on this run.
+            return AgentResult(
+                identity=request.identity,
+                role=request.role,
+                status=Status.FAILED,
+                error=_failure(
+                    ErrorCategory.UNEXPECTED_FAILURE,
+                    "evidence_write_failed",
+                    "Evidence could not be persisted",
+                ),
+            )
+
+    def _invoke(self, request, task_name, stage, diagnosis_id, limits) -> AgentResult:
         state = self.graph.invoke(
             {
                 "request": request,
@@ -167,6 +214,7 @@ class AgentGraph:
                 "messages": [],
                 "step": 0,
                 "tool_calls": 0,
+                "seen": {},
                 "corrections": 0,
                 "input_tokens": 0,
                 "output_tokens": 0,
@@ -265,7 +313,72 @@ class AgentGraph:
                 },
                 spec_id=identity.spec_id,
             )
+        if problem := self._config_problem(state):
+            return self._finish(state, problem)
         return {}
+
+    def _config_problem(self, state: AgentState) -> ExecutionError | None:
+        """Pin the effective configuration, and refuse an adapter that cannot honour it."""
+        request = state["request"]
+        identity = request.identity
+        config, model = request.config, self.model
+        if model.capacity <= 0 or model.output_reserve < 0:
+            return _failure(
+                ErrorCategory.UNEXPECTED_FAILURE,
+                "adapter_incompatible",
+                "Adapter capacity and output reserve are invalid",
+            )
+        for field, declared in (
+            (config.agent_provider, getattr(model, "provider", None)),
+            (config.agent_model, getattr(model, "model_name", None)),
+        ):
+            if field is not None and field != declared:
+                return _failure(
+                    ErrorCategory.UNEXPECTED_FAILURE,
+                    "config_incompatible",
+                    "The adapter is not the provider or model this invocation pins",
+                )
+        sampling = config.agent_temperature is not None or config.agent_reasoning
+        if (
+            sampling
+            and not model.mock
+            and not getattr(model, "enforces_sampling", False)
+        ):
+            # shortcut: offline fixtures only record these; SPEC-003 adapters must enforce them.
+            return _failure(
+                ErrorCategory.UNEXPECTED_FAILURE,
+                "config_incompatible",
+                "The adapter cannot enforce the pinned temperature or reasoning",
+            )
+        pinned = {
+            "config": config,
+            "limits": self.policy.limits(request.role),
+            "corrections": self.policy.factory.retries.model_correction,
+            "context": self.policy.context,
+            "budgets": self.policy.role_budgets(request.role),
+            "factory_budgets": self.policy.factory.budgets,
+            "retries": self.policy.factory.retries,
+            "model_identity": getattr(model, "identity", lambda role: {})(request.role),
+        }
+        try:
+            self.ledger.record(
+                identity.run_id,
+                "agent.config_pinned",
+                str(identity.execution_id),
+                {
+                    "execution_id": identity.execution_id,
+                    "config_id": evidence_ref(plain(pinned)),
+                    **pinned,
+                },
+                spec_id=identity.spec_id,
+            )
+        except LedgerConflict:
+            return _failure(
+                ErrorCategory.UNEXPECTED_FAILURE,
+                "config_changed",
+                "The pinned configuration changed after the invocation started",
+            )
+        return None
 
     def _items(self, state: AgentState) -> tuple[ContextItem, ...]:
         request = state["request"]
@@ -316,7 +429,7 @@ class AgentGraph:
                 "agent_cost": 0.0,
             }
             for event in self.ledger.events(identity.run_id):
-                if event.type != "model.responded":
+                if event.type not in {"model.responded", "agent.correction"}:
                     continue
                 usage = event.data["usage"]
                 totals["run_cost"] += usage["cost_usd"]
@@ -361,6 +474,11 @@ class AgentGraph:
                 _failure(
                     ErrorCategory.BUDGET_EXCEEDED, "context_overflow", str(overflow)
                 ),
+            )
+        except ValueError as error:  # foreign or unmatched messages
+            return self._finish(
+                state,
+                _failure(ErrorCategory.INVALID_OUTPUT, "context_invalid", str(error)),
             )
         key = f"{identity.execution_id}:{state['step'] + 1}"
         manifest = built.manifest
@@ -413,7 +531,11 @@ class AgentGraph:
                 identity.run_id,
                 "model.requested",
                 str(operation_id),
-                {"role": request.role, "step": step},
+                {
+                    "role": request.role,
+                    "step": step,
+                    **getattr(self.model, "identity", lambda role: {})(request.role),
+                },
                 spec_id=identity.spec_id,
                 operation_id=operation_id,
             )
@@ -427,8 +549,31 @@ class AgentGraph:
                 tools=self.engine.registry.schemas_for(
                     Actor.of(request.role), AGENT_SCOPES
                 ),
+                config=request.config,
             )
-            response, error = self._complete(call)
+            try:
+                if found := self.ledger.find(
+                    identity.run_id, "agent.correction", str(operation_id)
+                ):  # replay: a rejected decision is never asked for again
+                    raise InvalidDecision(
+                        str(found.data["feedback"]),
+                        Usage.model_validate(found.data["usage"]),
+                    )
+                response, error = self._complete(call)
+            except InvalidDecision as invalid:
+                usage = {
+                    "step": step,
+                    "input_tokens": state["input_tokens"] + invalid.usage.input_tokens,
+                    "output_tokens": state["output_tokens"]
+                    + invalid.usage.output_tokens,
+                }
+                return {**usage, "rejected": True} | self._correct(
+                    {**state, **usage},
+                    str(invalid),
+                    kind="decision",
+                    key=str(operation_id),
+                    usage=invalid.usage,
+                )
             if error is not None:
                 self.ledger.record(
                     identity.run_id,
@@ -460,6 +605,7 @@ class AgentGraph:
             )
         return {
             "response": response,
+            "rejected": False,
             "step": step,
             "input_tokens": state["input_tokens"] + response.usage.input_tokens,
             "output_tokens": state["output_tokens"] + response.usage.output_tokens,
@@ -483,7 +629,7 @@ class AgentGraph:
             except TransientFailure:
                 if attempt < attempts:
                     self.sleep(min(2 ** (attempt - 1), 30))
-            except PersistenceFailure:
+            except PersistenceFailure, InvalidDecision:
                 raise
             except ValidationError:
                 return None, _failure(
@@ -515,20 +661,62 @@ class AgentGraph:
             or response.final
         ):
             return self._correct(
-                state, "Return either distinct tool calls or one final answer"
+                state,
+                "Return either distinct tool calls or one final answer",
+                kind="batch",
             )
         messages, count, invalid = list(state["messages"]), state["tool_calls"], False
-        for index, call in enumerate(response.tool_calls):
-            count += 1  # denied and invalid requests count too
-            if count > limit:
-                return self._finish(
+        seen = dict(state["seen"])
+        fingerprints = {
+            call.call_id: canonical(plain(call.model_copy(update={"call_id": ""})))
+            for call in response.tool_calls
+        }
+        for call_id, fingerprint in fingerprints.items():
+            if seen.get(call_id, fingerprint) != fingerprint:
+                return self._correct(
                     state,
-                    _failure(
-                        ErrorCategory.BUDGET_EXCEEDED,
-                        "tool_budget",
-                        "Tool call budget is exhausted",
-                    ),
+                    "A call ID was already used for a different request",
+                    kind="batch",
                 )
+        new = [call_id for call_id in fingerprints if call_id not in seen]
+        batch = {
+            "execution_id": identity.execution_id,
+            "step": state["step"],
+            "new": new,
+            "replayed": [call_id for call_id in fingerprints if call_id in seen],
+            "used": count,
+            "limit": limit,
+        }
+        key = f"{identity.execution_id}:{state['step']}"
+        if len(new) > limit - count:
+            # Whole-batch admission: nothing runs unless every new request fits.
+            self.ledger.record(
+                identity.run_id,
+                "tool.batch_rejected",
+                key,
+                batch,
+                spec_id=identity.spec_id,
+            )
+            return self._finish(
+                state,
+                _failure(
+                    ErrorCategory.BUDGET_EXCEEDED,
+                    "tool_budget",
+                    "Tool call budget is exhausted",
+                ),
+            )
+        self.ledger.record(
+            identity.run_id,
+            "tool.batch_admitted",
+            key,
+            batch,
+            spec_id=identity.spec_id,
+        )
+        count += len(
+            new
+        )  # denied and invalid requests count too; a replayed ID does not
+        seen |= fingerprints
+        for call in response.tool_calls:
             result = hold(
                 self.engine.execute(
                     ToolContext(
@@ -541,7 +729,7 @@ class AgentGraph:
                         diagnosis_id=state["diagnosis_id"],
                     ),
                     call,
-                    operation_key=f"{identity.execution_id}:{state['step']}:{index}",
+                    operation_key=f"{identity.execution_id}:{call.call_id}",
                 )
             )
             if result.status == ToolStatus.PAUSED:
@@ -572,39 +760,61 @@ class AgentGraph:
                     execution_id=identity.execution_id,
                 ),
             ]
-        updates = {"messages": messages, "tool_calls": count}
+        updates = {"messages": messages, "tool_calls": count, "seen": seen}
         if invalid:
-            if state["corrections"] >= self.policy.factory.retries.model_correction:
-                return self._finish(
-                    state,
-                    _failure(
-                        ErrorCategory.INVALID_OUTPUT,
-                        "corrections_exhausted",
-                        "Tool arguments stayed invalid",
-                    ),
-                )
-            updates["corrections"] = state["corrections"] + 1
+            updates |= self._correct(
+                {**state, **updates},
+                "Tool arguments were invalid; see the tool errors",
+                kind="arguments",
+            )
         return updates
 
-    def _correct(self, state: AgentState, feedback: str) -> dict:
-        if state["corrections"] >= self.policy.factory.retries.model_correction:
+    def _correct(
+        self,
+        state: AgentState,
+        feedback: str,
+        *,
+        kind: str,
+        key: str | None = None,
+        usage: Usage | None = None,
+    ) -> dict:
+        """One bounded correction. The step it follows was already counted."""
+        exhausted = state["corrections"] >= self.policy.factory.retries.model_correction
+        identity = state["request"].identity
+        corrections = state["corrections"] + (not exhausted)
+        # Recorded even when exhausted, so the last call's usage and the stop are on the ledger.
+        self.ledger.record(
+            identity.run_id,
+            "agent.correction",
+            key or f"{identity.execution_id}:{state['step']}:{kind}",
+            {
+                "execution_id": identity.execution_id,
+                "step": state["step"],
+                "kind": kind,
+                "corrections": corrections,
+                "exhausted": exhausted,
+                "feedback": feedback,
+                "usage": usage or Usage(),
+            },
+            spec_id=identity.spec_id,
+        )
+        if exhausted:
             return self._finish(
                 state,
                 _failure(
                     ErrorCategory.INVALID_OUTPUT, "corrections_exhausted", feedback
                 ),
             )
-        execution_id = state["request"].identity.execution_id
         item = ContextItem(
             ref=f"correction:{state['step']}",
             kind=Kind.FEEDBACK,
             content=feedback,
             trusted=True,
-            execution_id=execution_id,
+            execution_id=identity.execution_id,
         )
         return {
             "messages": [*state["messages"], item],
-            "corrections": state["corrections"] + 1,
+            "corrections": corrections,
         }
 
     def _final(self, state: AgentState) -> dict:
@@ -616,17 +826,15 @@ class AgentGraph:
         final = state["response"].final
         schema = ROLE_SCHEMAS[state["request"].role][1]
         if final is None:
-            return self._correct(state, "Return either tool calls or a final answer")
+            return self._correct(
+                state, "Return either tool calls or a final answer", kind="final"
+            )
         try:
             output = schema.model_validate_json(canonical(final))
         except ValidationError as error:
-            problems = "; ".join(
-                f"{'.'.join(map(str, item['loc'])) or 'output'}: {item['msg']}"
-                for item in error.errors(
-                    include_input=False, include_url=False, include_context=False
-                )
+            return self._correct(
+                state, f"Output failed validation: {problems(error)}", kind="final"
             )
-            return self._correct(state, f"Output failed validation: {problems}")
         return self._finish(state, output=output)
 
     def _finish(
