@@ -430,12 +430,23 @@ def _tool_requested(state, event, data):
     state.operations[key] = OperationRecord(
         operation_id=event.operation_id, kind="tool", name=data["name"], status=ToolStatus.REQUESTED,
         replay_policy=data["replay_policy"], spec_id=event.spec_id, approval_id=data.get("approval_id"),
+        execution_id=data.get("binding", {}).get("execution_id"),
     )
+
+
+class BudgetExhausted(ValueError):
+    """Raised inside the write transaction, so check and reservation are one step."""
 
 
 @on("tool.authorized")
 def _tool_authorized(state, event, data):
-    _operation(state, event, ToolStatus.AUTHORIZED)
+    limit = data.get("budget_limit")
+    if limit is not None:
+        execution_id = state.operations[str(event.operation_id)].execution_id
+        used = sum(item.charged and item.execution_id == execution_id for item in state.operations.values())
+        if used >= limit:
+            raise BudgetExhausted("Tool call budget is exhausted")
+    _operation(state, event, ToolStatus.AUTHORIZED, charged=limit is not None)
 
 
 @on("tool.denied")
@@ -445,7 +456,10 @@ def _tool_denied(state, event, data):
 
 @on("tool.started")
 def _tool_started(state, event, data):
-    _operation(state, event, ToolStatus.RUNNING, attempts=state.operations[str(event.operation_id)].attempts + 1)
+    _operation(
+        state, event, ToolStatus.RUNNING, attempts=state.operations[str(event.operation_id)].attempts + 1,
+        operation_attempt_id=data.get("operation_attempt_id"),
+    )
 
 
 @on("tool.validating")
@@ -632,6 +646,13 @@ def _human_consumed(state, event, data):
     state.bindings[data["decision_id"]] = evolve(binding, consumed=True)
 
 
+@on("human.invalidated")
+def _human_invalidated(state, event, data):
+    """A revoked approval authorizes nothing from this moment, so a new one is requested."""
+    binding = state.bindings[data["decision_id"]]
+    state.bindings[data["decision_id"]] = evolve(binding, expires_at=min(binding.expires_at, event.timestamp))
+
+
 @on("notification.requested")
 def _notification_requested(state, event, data):
     state.notifications[data["dedup_key"]] = "requested"
@@ -646,7 +667,7 @@ def _notification_outcome(state, event, data):
     "assessment.rejected", "error.detected", "model.failed", "human.rejected", "integration.started",
     "integration.failed", "context.built", "context.warning", "context.quality_exceeded", "context.compacted",
     "context.compaction_deferred", "execution.progress", "execution.warning", "execution.timeout",
-    "reconciliation.completed", "reconciliation.blocked",
+    "reconciliation.completed", "reconciliation.blocked", "tool.access_denied",
 )
 def _audit_only(state, event, data):
     """Facts retained for audit that change no projected state."""

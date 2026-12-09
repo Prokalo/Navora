@@ -26,7 +26,7 @@ from navora.identifiers import derive
 from navora.ledger.store import Ledger, PersistenceFailure, canonical, evidence_ref, plain
 from navora.policy import Policy, Timeout
 from navora.tools.contracts import AGENT_SCOPES, Actor, ToolContext, TransientFailure
-from navora.tools.engine import ToolEngine
+from navora.tools.engine import ToolEngine, hold
 from navora.watchdog import TIMEOUTS, Watchdog, WatchdogState
 
 INSTRUCTIONS = {
@@ -338,13 +338,13 @@ class AgentGraph:
                 return self._finish(state, _failure(
                     ErrorCategory.BUDGET_EXCEEDED, "tool_budget", "Tool call budget is exhausted",
                 ))
-            result = self.engine.execute(
+            result = hold(self.engine.execute(
                 ToolContext(
                     run_id=identity.run_id, spec_id=identity.spec_id, actor=Actor.of(request.role),
                     repository=self.repository, workspace=request.workspace.path,
                     execution_id=identity.execution_id, diagnosis_id=state["diagnosis_id"],
                 ), call, operation_key=f"{identity.execution_id}:{state['step']}:{index}",
-            )
+            ))
             if result.status == ToolStatus.PAUSED:
                 return self._finish(state, result.error)
             invalid |= result.error is not None and result.error.kind == ErrorCategory.INVALID_OUTPUT

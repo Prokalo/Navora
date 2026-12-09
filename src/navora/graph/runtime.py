@@ -20,20 +20,24 @@ from navora.contracts.state import (
 from navora.graph.agent import AgentGraph
 from navora.graph.master import MasterGraph
 from navora.graph.models import ModelAdapter
-from navora.graph.recovery import ReconciliationReport, reconcile, run_lock
+from navora.graph.recovery import ReconciliationReport, reconcile, run_lock, unsettled
 from navora.graph.retry import RetryEngine
 from navora.graph.services import Services
 from navora.graph.workflow_tools import Backend, workflow_tools
 from navora.human import HumanGate, HumanReply, Notifier, Transport
 from navora.ledger.store import Ledger, PersistenceFailure
 from navora.policy import Policy
-from navora.tools.contracts import ToolRegistry
-from navora.tools.engine import ToolEngine
+from navora.tools.contracts import ToolRegistry, load_revocations
+from navora.tools.engine import ToolEngine, ToolHold
 from navora.tools.git_tags import fetch_git_tags
 from navora.tools.retrieval import retrieval_tools
 
 
 logger = logging.getLogger(__name__)
+
+# The owner's file in this source checkout, never one found from the working directory.
+# An installed package has no such file, so every call is denied until `revocations=` is given.
+OWNER_REVOCATIONS = Path(__file__).resolve().parents[3] / "config" / "revocations.yaml"
 
 
 class PendingDecision(Record):
@@ -47,7 +51,7 @@ class RunOutcome(Record):
     run_id: UUID
     status: Status
     pending: PendingDecision | None = None
-    # Set when recovery refused the run; `status` is then BLOCKED and nothing stored was changed to say so.
+    # Set when the run was refused or held; `status` is then BLOCKED and the stored status is unchanged.
     error: ExecutionError | None = None
 
 
@@ -57,9 +61,12 @@ class Runtime:
         backend: Backend, transport: Transport, protected_paths: tuple[Path, ...] = (),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC), monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep, crash: Callable[[str], None] = lambda point: None,
-        repository_ref: str = "repository:assigned",
+        repository_ref: str = "repository:assigned", revocations: Path = OWNER_REVOCATIONS,
     ):
         self.repository_ref = repository_ref
+        if not Path(revocations).is_absolute():
+            raise ConfigurationError("The revocation source must be an absolute path")
+        self.revocations = Path(revocations)  # read through any symlink at every dispatch
         self.ledger = Ledger(database, clock=clock)
         self.repository, self.workspaces = Path(repository), Path(workspaces)
         self.policy, self.model, self.backend, self.transport = policy, model, backend, transport
@@ -77,13 +84,18 @@ class Runtime:
 
     def services(self, policy: Policy, pins: dict | None = None) -> Services:
         notifier = Notifier(self.ledger, self.transport)
+        limits = policy.tools.timeouts.read_only
         registry = ToolRegistry((
-            fetch_git_tags(policy.tools.timeouts.read_only.absolute_seconds), *retrieval_tools(self.ledger),
+            # `git tag` reports no progress, so the quiet limit is the deadline.
+            fetch_git_tags(limits.inactivity_seconds or limits.absolute_seconds), *retrieval_tools(self.ledger),
             *workflow_tools(self.backend),
         ))
         engine = ToolEngine(
-            self.ledger, registry, policy, protected_paths=self.protected_paths, sleep=self.sleep,
-            crash=self.crash, monotonic=self.monotonic, alert=notifier, pins=pins,
+            self.ledger, registry, policy, protected_paths=(*self.protected_paths, self.revocations),
+            sleep=self.sleep, crash=self.crash, monotonic=self.monotonic, alert=notifier, pins=pins,
+            revocations=lambda: load_revocations(self.revocations), repository=self.repository,
+            workspaces=self.workspaces,
+            sandbox=True,  # simulated: every controlled-execution binding is a mock
         )
         agents = AgentGraph(
             self.ledger, engine, self.model, policy, repository=self.repository, alert=notifier, sleep=self.sleep,
@@ -155,7 +167,14 @@ class Runtime:
         return MasterGraph(self.run_services(run_id), self.checkpointer)
 
     def _drive(self, run_id: UUID, value) -> RunOutcome:
-        self.graph(run_id).graph.invoke(value, self._config(run_id))
+        try:
+            self.graph(run_id).graph.invoke(value, self._config(run_id))
+        except ToolHold as held:
+            self.run_services(run_id).notifier(
+                run_id=run_id, spec_id=self.ledger.state(run_id).run.root_spec_id, kind="run.held",
+                dedup_key=f"held:{held.error.code}:{held.operation_id}", message=held.error.message,
+            )
+            return RunOutcome(run_id=run_id, status=Status.BLOCKED, error=held.error)
         return self.outcome(run_id)
 
     def outcome(self, run_id: UUID) -> RunOutcome:
@@ -181,10 +200,16 @@ class Runtime:
         state = self.ledger.state(run_id)
         if report.unresolved:
             services = self.run_services(run_id)
-            services.run_status(run_id, Status.PAUSED, f"unresolved:{report.unresolved[0]}", "Uncertain side effect")
+            key = f"unresolved:{report.unresolved[0]}"
+            # A cancelled run stays cancelled. Each pause of an operation is announced once.
+            if state.run.status not in TERMINAL and state.run.status != Status.PAUSED:
+                services.run_status(run_id, Status.PAUSED, f"{key}:{self.ledger.head(run_id)}", "Uncertain side effect")
+            pauses = sum(
+                item.type == "run.transitioned" and item.key.startswith(f"{key}:") for item in self.ledger.events(run_id)
+            )
             services.notifier(
-                run_id=run_id, spec_id=state.run.root_spec_id, kind="run.halted",
-                dedup_key=f"unresolved:{report.unresolved[0]}", message="An external effect could not be verified",
+                run_id=run_id, spec_id=state.run.root_spec_id, kind="run.halted", dedup_key=f"{key}:{pauses}",
+                message="An external effect could not be verified",
             )
             return RunOutcome(run_id=run_id, status=self.ledger.state(run_id).run.status)
         snapshot = self.graph(run_id).graph.get_state(self._config(run_id))
@@ -195,8 +220,17 @@ class Runtime:
         if snapshot.interrupts:
             return self._drive(run_id, Command(resume=True))
         if snapshot.next:
+            self._lift_reconciliation_pause(run_id)
             return self._drive(run_id, None)
         return self.outcome(run_id)
+
+    def _lift_reconciliation_pause(self, run_id: UUID) -> None:
+        """Every effect is verified now. A pause with any other cause is left alone."""
+        if self.ledger.state(run_id).run.status != Status.PAUSED:
+            return
+        moves = [item for item in self.ledger.events(run_id) if item.type == "run.transitioned"]
+        if moves[-1].key.startswith("unresolved:"):
+            self.run_services(run_id).run_status(run_id, Status.RUNNING, f"verified:{self.ledger.head(run_id)}")
 
     def reply(self, reply: HumanReply) -> RunOutcome:
         """Validate and persist the decision first, then wake the graph."""
@@ -211,7 +245,8 @@ class Runtime:
         for run_id in self.ledger.run_ids():
             try:
                 state = self.ledger.state(run_id)
-                if state.run is None or state.run.status not in TERMINAL:
+                # A finished run can still owe the verification of a dispatched effect.
+                if state.run is None or state.run.status not in TERMINAL or any(map(unsettled, state.operations.values())):
                     outcomes.append(self.resume(run_id))
             except Exception as failure:
                 outcomes.append(self._unrecovered(run_id, failure))

@@ -1,0 +1,7 @@
+# Emergency denials, re-read before every tool dispatch, retry, resume and result disclosure.
+# Deny-only: an entry narrows what a run pinned, never widens it. Omitted fields match all:
+#   - {actor: builder}            every tool, for one role
+#   - {tool: merge_pull_request}  one tool, for everyone
+#   - {}                          everything
+# A missing or malformed file denies every tool call.
+entries: []

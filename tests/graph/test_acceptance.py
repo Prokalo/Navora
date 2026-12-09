@@ -168,8 +168,12 @@ def test_a_run_keeps_its_configuration_and_tool_versions(tmp_path, monkeypatch):
     data["tools"]["versions"] = [{"name": "fetch_git_tags", "version": "2.0.0"}]
     factory.restart().policy = Policy.model_validate(data)
     bound = factory.runtime.run_services(first.run_id).engine.registry
-    assert bound.get("fetch_git_tags") is original and bound.get("another_tool") is None
-    assert factory.runtime.services(factory.runtime.policy).engine.registry.get("fetch_git_tags") is newer
+    current = factory.runtime.services(factory.runtime.policy).engine.registry
+    for registry, source in ((bound, original), (current, newer)):
+        chosen = registry.get("fetch_git_tags")
+        assert (chosen.identity, chosen.digest) == (source.identity, source.digest)
+        assert registry.bindings[source.name, source.version].handler is source.handler
+    assert bound.get("another_tool") is None
     assert factory.finish(factory.runtime.resume(first.run_id)).status == Status.COMPLETED
 
 

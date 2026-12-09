@@ -396,6 +396,10 @@ class OperationRecord(Record):
     revision: Count = 0  # counts lifecycle transitions, giving each one a unique event key
     result_ref: NonEmptyString | None = None
     error: ExecutionError | None = None
+    # SPEC-002.4. Absent on operations recorded before it.
+    execution_id: UUID4 | None = None
+    charged: bool = False  # counted against its execution's tool-call budget
+    operation_attempt_id: UUID4 | None = None  # the latest dispatch
 
 
 class Route(StrEnum):

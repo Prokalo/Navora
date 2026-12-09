@@ -1,18 +1,17 @@
 """Owner-editable SPEC-002 policy: strict YAML, validated, versioned and pinned per run."""
 
 import json
-from collections.abc import Hashable, Mapping
+from collections.abc import Mapping
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Literal, Self
 
-import yaml
 from pydantic import (
     AfterValidator, Field, ValidationError, WrapSerializer, model_validator,
 )
 
-from navora.config import ConfigModel, ConfigurationError, NonEmptyString
+from navora.config import ConfigModel, ConfigurationError, NonEmptyString, read_yaml
 from navora.contracts.state import Role
 from navora.ledger.redaction import redact
 from navora.ledger.store import canonical
@@ -243,30 +242,6 @@ class Policy(ConfigModel):
             raise refused from None
 
 
-class _StrictLoader(yaml.SafeLoader):
-    """Safe loading that rejects duplicate keys instead of keeping the last one."""
-
-
-def _mapping(loader: _StrictLoader, node: yaml.MappingNode):
-    keys = [loader.construct_object(key, deep=True) for key, _ in node.value]
-    if any(not isinstance(key, Hashable) for key in keys) or len(set(keys)) != len(keys):
-        raise yaml.constructor.ConstructorError(None, None, "duplicate or invalid key", node.start_mark)
-    return loader.construct_mapping(node)
-
-
-_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
-
-
-def _read(path: Path) -> dict:
-    try:
-        value = yaml.load(path.read_text(encoding="utf-8"), Loader=_StrictLoader)
-    except (OSError, UnicodeError, yaml.YAMLError):
-        raise ConfigurationError(f"Unable to read {path.name}; check presence and syntax") from None
-    if not isinstance(value, dict):
-        raise ConfigurationError(f"{path.name} must contain a mapping")
-    return value
-
-
 def _numeric_flag(source, resolved) -> bool:
     """A fixed `Literal[True]` accepts 1, even in strict mode."""
     if isinstance(resolved, dict):
@@ -279,11 +254,12 @@ def load_policy(directory: Path = Path("config")) -> Policy:
     directory = Path(directory)
     names = ("factory", "context", "notifications", "security", "tools")
     expected = {f"{name}.yaml" for name in names} | {f"agents/{role.value}.yaml" for role in Role}
+    expected.add("revocations.yaml")  # current state, read at each dispatch; never pinned with the policy
     present = {path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file()}
     if unknown := sorted(name for name in present - expected if not Path(name).name.startswith(".")):
         raise ConfigurationError(f"Unknown policy files: {', '.join(unknown)}")
-    data = {name: _read(directory / f"{name}.yaml") for name in names}
-    data["agents"] = {role.value: _read(directory / "agents" / f"{role.value}.yaml") for role in Role}
+    data = {name: read_yaml(directory / f"{name}.yaml") for name in names}
+    data["agents"] = {role.value: read_yaml(directory / "agents" / f"{role.value}.yaml") for role in Role}
     try:
         text = json.dumps(data, allow_nan=False)
         if redact(json.loads(text)) != json.loads(text):

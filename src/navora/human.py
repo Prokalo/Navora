@@ -106,7 +106,7 @@ class HumanGate:
         self, run_id: UUID, spec_id: UUID, key: str, *, decision_type: DecisionType, action: str, reason: str,
         evidence_refs: tuple[str, ...] = (), pr_url: str | None = None, commit_sha: str | None = None,
     ) -> HumanDecisionState:
-        """Idempotent per `key`; an expired unanswered request is replaced by a fresh one."""
+        """Idempotent per `key`; an expired request or approval is replaced by a fresh one."""
         generation = 0
         while True:
             decision_id = derive(run_id, "decision", key, generation)
@@ -115,7 +115,8 @@ class HumanGate:
             if existing is None:
                 break
             expired = self.ledger.clock() >= state.bindings[str(decision_id)].expires_at
-            if existing.status == DecisionStatus.RESOLVED or not expired:
+            refused = existing.status == DecisionStatus.RESOLVED and existing.selected_action != Action.APPROVE
+            if not expired or refused:
                 return existing
             generation += 1
         now = self.ledger.clock()
