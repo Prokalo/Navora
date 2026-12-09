@@ -15,61 +15,115 @@ from navora.human import HumanReply, MockTelegram
 from navora.policy import Policy, load_policy
 
 _CHILDREN = tuple(
-    {"key": key, "spec_name": key, "specification": f"Build the billing {key}", "complexity_level": level,
-     "depends_on": list(depends_on)}
-    for key, level, depends_on in (("database", "L1", ()), ("api", "L1", ("database",)), ("ui", "L2", ("api",)))
+    {
+        "key": key,
+        "spec_name": key,
+        "specification": f"Build the billing {key}",
+        "complexity_level": level,
+        "depends_on": list(depends_on),
+    }
+    for key, level, depends_on in (
+        ("database", "L1", ()),
+        ("api", "L1", ("database",)),
+        ("ui", "L2", ("api",)),
+    )
 )
 
 
 def _demo_policy(config: Path) -> Policy:
     """The shipped policy allows no human responder; the demo adds a mock one."""
     data = (load_policy(config) if config.is_dir() else Policy()).model_dump()
-    data["security"]["human_approval"] |= {"allowed_actors": ["demo-owner"], "allowed_chats": ["demo-chat"]}
+    data["security"]["human_approval"] |= {
+        "allowed_actors": ["demo-owner"],
+        "allowed_chats": ["demo-chat"],
+    }
     return Policy.model_validate(data)
 
 
 def run_demo(path: Path, *, config: Path = Path("config")) -> tuple[str, ...]:
-    world = MockWorld(score=85, children=_CHILDREN, scripts={
-        "integration:ui": [False], "diagnose": [{"failures": [["api"]]}],
-    })
+    world = MockWorld(
+        score=85,
+        children=_CHILDREN,
+        scripts={
+            "integration:ui": [False],
+            "diagnose": [{"failures": [["api"]]}],
+        },
+    )
     transport = MockTelegram()
     (path / "repository").mkdir()
     runtime = Runtime(
-        database=path / "navora.db", repository=path / "repository", workspaces=path / "workspaces",
-        policy=_demo_policy(config), model=MockModel(world), backend=world, transport=transport,
+        database=path / "navora.db",
+        repository=path / "repository",
+        workspaces=path / "workspaces",
+        policy=_demo_policy(config),
+        model=MockModel(world),
+        backend=world,
+        transport=transport,
     )
     world.bind(runtime.ledger)
-    outcome = runtime.start(runtime.intake(
-        project_id=uuid4(), spec_name="billing", objective="Add a billing summary",
-        requirements=(Requirement(key="R1", text="Summarize billing from the approved source"),),
-        acceptance_criteria=(AcceptanceCriterion(
-            key="A1", text="Totals match the approved source", requirement_keys=("R1",),
-        ),),
-    ))
+    outcome = runtime.start(
+        runtime.intake(
+            project_id=uuid4(),
+            spec_name="billing",
+            objective="Add a billing summary",
+            requirements=(
+                Requirement(
+                    key="R1", text="Summarize billing from the approved source"
+                ),
+            ),
+            acceptance_criteria=(
+                AcceptanceCriterion(
+                    key="A1",
+                    text="Totals match the approved source",
+                    requirement_keys=("R1",),
+                ),
+            ),
+        )
+    )
     lines = [f"Paused for a human: {outcome.pending.reason}"]
 
     state = runtime.ledger.state(outcome.run_id)
     decision = state.decisions[str(outcome.pending.decision_id)]
-    outcome = runtime.reply(HumanReply(
-        decision_id=decision.decision_id, project_id=state.run.project_id, run_id=state.run.run_id,
-        spec_id=decision.spec_id, actor="demo-owner", chat_id="demo-chat", token=transport.token,
-        action=Action.APPROVE, pr_url=decision.pr_url, commit_sha=decision.commit_sha,
-    ))
+    outcome = runtime.reply(
+        HumanReply(
+            decision_id=decision.decision_id,
+            project_id=state.run.project_id,
+            run_id=state.run.run_id,
+            spec_id=decision.spec_id,
+            actor="demo-owner",
+            chat_id="demo-chat",
+            token=transport.token,
+            action=Action.APPROVE,
+            pr_url=decision.pr_url,
+            commit_sha=decision.commit_sha,
+        )
+    )
 
     state = runtime.ledger.state(outcome.run_id)
     for report in (item.report for item in state.diagnoses.values()):
-        names = ", ".join(state.spec(item).spec_name for item in report.affected_spec_ids)
-        lines.append(f"Diagnosis: {report.origin} defect in {names} ({report.root_cause})")
+        names = ", ".join(
+            state.spec(item).spec_name for item in report.affected_spec_ids
+        )
+        lines.append(
+            f"Diagnosis: {report.origin} defect in {names} ({report.root_cause})"
+        )
     rows = project_tasks(
-        state.run, tuple(state.specs.values()), tuple(state.tasks.values()), tuple(state.executions.values()),
+        state.run,
+        tuple(state.specs.values()),
+        tuple(state.tasks.values()),
+        tuple(state.executions.values()),
         state.run.updated_at,
     )
     lines += [
         f"{row.spec_name:9} | {row.task_name:22} | {row.status} | retries {row.retries_used}/{row.retry_limit}"
         for row in rows
     ]
-    lines.append(f"Run {outcome.status} | {state.cursor} events | config {state.config_version}")
-    lines += [f"Mock Telegram | {item.kind} | {item.message}" for item in transport.sent]
+    lines.append(
+        f"Run {outcome.status} | {state.cursor} events | config {state.config_version}"
+    )
+    lines += [
+        f"Mock Telegram | {item.kind} | {item.message}" for item in transport.sent
+    ]
     return tuple(lines)
 
 

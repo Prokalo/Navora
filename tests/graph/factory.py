@@ -11,13 +11,21 @@ from navora.policy import Policy
 
 def policy():
     data = Policy().model_dump()
-    data["security"]["human_approval"] |= {"allowed_actors": ["owner"], "allowed_chats": ["chat"]}
+    data["security"]["human_approval"] |= {
+        "allowed_actors": ["owner"],
+        "allowed_chats": ["chat"],
+    }
     return Policy.model_validate(data)
 
 
 def child(key, *depends_on, level="L1"):
-    return {"key": key, "spec_name": key, "specification": f"Build {key}", "complexity_level": level,
-            "depends_on": list(depends_on)}
+    return {
+        "key": key,
+        "spec_name": key,
+        "specification": f"Build {key}",
+        "complexity_level": level,
+        "depends_on": list(depends_on),
+    }
 
 
 THREE = (child("db"), child("api", "db"), child("ui", "api", level="L2"))
@@ -36,28 +44,52 @@ class Factory:
         repository = self.path / "repo"
         repository.mkdir(exist_ok=True)
         self.runtime = Runtime(
-            database=self.path / "navora.db", repository=repository, workspaces=self.path / "workspaces",
-            policy=policy(), model=MockModel(self.world), backend=self.world, transport=self.transport,
-            sleep=lambda _: None, **{**self.options, **options},
+            database=self.path / "navora.db",
+            repository=repository,
+            workspaces=self.path / "workspaces",
+            policy=policy(),
+            model=MockModel(self.world),
+            backend=self.world,
+            transport=self.transport,
+            sleep=lambda _: None,
+            **{**self.options, **options},
         )
         self.world.bind(self.runtime.ledger)
         return self.runtime
 
     def start(self):
-        return self.runtime.start(self.runtime.intake(
-            project_id=uuid4(), spec_name="root", objective="Add billing",
-            requirements=(Requirement(key="R1", text="Bill customers"),),
-            acceptance_criteria=(AcceptanceCriterion(key="A1", text="It works", requirement_keys=("R1",)),),
-        ))
+        return self.runtime.start(
+            self.runtime.intake(
+                project_id=uuid4(),
+                spec_name="root",
+                objective="Add billing",
+                requirements=(Requirement(key="R1", text="Bill customers"),),
+                acceptance_criteria=(
+                    AcceptanceCriterion(
+                        key="A1", text="It works", requirement_keys=("R1",)
+                    ),
+                ),
+            )
+        )
 
     def reply(self, outcome, action=Action.APPROVE, **fields):
         state = self.state(outcome)
         decision = state.decisions[str(outcome.pending.decision_id)]
-        return self.runtime.reply(HumanReply(
-            decision_id=decision.decision_id, project_id=state.run.project_id, run_id=state.run.run_id,
-            spec_id=decision.spec_id, actor="owner", chat_id="chat", token="mock-token", action=action,
-            pr_url=decision.pr_url, commit_sha=decision.commit_sha, **fields,
-        ))
+        return self.runtime.reply(
+            HumanReply(
+                decision_id=decision.decision_id,
+                project_id=state.run.project_id,
+                run_id=state.run.run_id,
+                spec_id=decision.spec_id,
+                actor="owner",
+                chat_id="chat",
+                token="mock-token",
+                action=action,
+                pr_url=decision.pr_url,
+                commit_sha=decision.commit_sha,
+                **fields,
+            )
+        )
 
     def finish(self, outcome):
         """Approve merge requests until the run stops asking for approval."""
@@ -69,13 +101,23 @@ class Factory:
         return self.runtime.ledger.state(outcome.run_id)
 
     def spec(self, outcome, name):
-        return next(item for item in self.state(outcome).specs.values() if item.spec_name == name)
+        return next(
+            item
+            for item in self.state(outcome).specs.values()
+            if item.spec_name == name
+        )
 
     def attempts(self, outcome, name):
         return self.state(outcome).attempts_for(self.spec(outcome, name).spec_id)
 
     def count(self, operation):
-        return sum(1 for item in self.world.performed if item.split(":")[0] == operation)
+        return sum(
+            1 for item in self.world.performed if item.split(":")[0] == operation
+        )
 
     def events(self, outcome, event_type):
-        return [item for item in self.runtime.ledger.events(outcome.run_id) if item.type == event_type]
+        return [
+            item
+            for item in self.runtime.ledger.events(outcome.run_id)
+            if item.type == event_type
+        ]

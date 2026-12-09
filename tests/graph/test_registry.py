@@ -6,8 +6,21 @@ import pytest
 from navora.config import ConfigurationError
 from navora.contracts.state import Record
 from navora.tools.contracts import (
-    AGENT_SCOPES, AGENTS, EVERYONE, Actor, Revocation, Revocations, Risk, Scope, SideEffect, ToolDefinition,
-    ToolIdentity, ToolRegistry, ToolResult, UnknownTool, survives_revocation,
+    AGENT_SCOPES,
+    AGENTS,
+    EVERYONE,
+    Actor,
+    Revocation,
+    Revocations,
+    Risk,
+    Scope,
+    SideEffect,
+    ToolDefinition,
+    ToolIdentity,
+    ToolRegistry,
+    ToolResult,
+    UnknownTool,
+    survives_revocation,
 )
 from navora.tools.git_tags import fetch_git_tags
 
@@ -17,28 +30,56 @@ class Empty(Record):
 
 
 READ = ToolDefinition(
-    name="read_thing", version="1.0.0", description="read", risk=Risk.T1, side_effect=SideEffect.READ_ONLY,
-    allowed_actors=frozenset({Actor.BUILDER}), scopes={Scope.REPOSITORY}, input_model=Empty, output_model=Empty,
-    handler=lambda context, args: Empty(), replay_policy="safe_read",
+    name="read_thing",
+    version="1.0.0",
+    description="read",
+    risk=Risk.T1,
+    side_effect=SideEffect.READ_ONLY,
+    allowed_actors=frozenset({Actor.BUILDER}),
+    scopes={Scope.REPOSITORY},
+    input_model=Empty,
+    output_model=Empty,
+    handler=lambda context, args: Empty(),
+    replay_policy="safe_read",
 )
 
 
 def test_only_authorized_schemas_are_exposed():
     snapshot = ToolRegistry((READ,)).freeze()
-    assert [tool["name"] for tool in snapshot.schemas_for(Actor.BUILDER, AGENT_SCOPES)] == ["read_thing"]
+    assert [
+        tool["name"] for tool in snapshot.schemas_for(Actor.BUILDER, AGENT_SCOPES)
+    ] == ["read_thing"]
     assert snapshot.schemas_for(Actor.REVIEWER, AGENT_SCOPES) == ()
 
 
-@pytest.mark.parametrize("changes", [
-    {"risk": Risk.T2, "side_effect": SideEffect.WORKSPACE_MUTATION, "allowed_actors": frozenset({Actor.REVIEWER}),
-     "replay_policy": "reconcile", "mock": True},
-    {"risk": Risk.T2, "side_effect": SideEffect.WORKSPACE_MUTATION, "replay_policy": "reconcile"},
-    {"risk": Risk.T5, "side_effect": SideEffect.CRITICAL, "allowed_actors": frozenset({Actor.CONTROLLER}),
-     "replay_policy": "reconcile", "mock": True, "model_callable": False},
-    {"replay_policy": "reconcile"},
-    {"network_destinations": ("example.com",)},
-    {"allowed_actors": frozenset()},
-])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {
+            "risk": Risk.T2,
+            "side_effect": SideEffect.WORKSPACE_MUTATION,
+            "allowed_actors": frozenset({Actor.REVIEWER}),
+            "replay_policy": "reconcile",
+            "mock": True,
+        },
+        {
+            "risk": Risk.T2,
+            "side_effect": SideEffect.WORKSPACE_MUTATION,
+            "replay_policy": "reconcile",
+        },
+        {
+            "risk": Risk.T5,
+            "side_effect": SideEffect.CRITICAL,
+            "allowed_actors": frozenset({Actor.CONTROLLER}),
+            "replay_policy": "reconcile",
+            "mock": True,
+            "model_callable": False,
+        },
+        {"replay_policy": "reconcile"},
+        {"network_destinations": ("example.com",)},
+        {"allowed_actors": frozenset()},
+    ],
+)
 def test_unsafe_registrations_are_rejected(changes):
     with pytest.raises(ValueError):
         ToolRegistry((replace(READ, **changes),))
@@ -56,16 +97,44 @@ class Number(Record):
     value: float
 
 
-@pytest.mark.parametrize("changes", [
-    {"name": "ReadThing"}, {"name": ""}, {"version": "1.0"}, {"version": "1.0.0-rc1"}, {"version": "01.0.0"},
-    {"version": "latest"}, {"description": " "}, {"risk": "T9"}, {"isolation": "vm"}, {"approval": "maybe"},
-    {"scopes": frozenset()}, {"scopes": {"secrets"}}, {"scopes": {Scope.WORKSPACE}},
-    {"scopes": {Scope.DELIVERY_TARGET}}, {"scopes": {Scope.EXTERNAL_DOCS}, "allowed_actors": {Actor.CONTROLLER}},
-    {"timeout_class": "forever"}, {"budget_ref": "unlimited"}, {"redaction": "none"}, {"input_model": Scoped},
-    {"risk": Risk.T4, "side_effect": SideEffect.EXTERNAL_MUTATION, "allowed_actors": {Actor.CONTROLLER},
-     "replay_policy": "reconcile", "mock": True, "model_callable": False},
-    {"risk": Risk.T3, "side_effect": SideEffect.CONTROLLED_EXECUTION, "replay_policy": "reconcile", "mock": True},
-])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"name": "ReadThing"},
+        {"name": ""},
+        {"version": "1.0"},
+        {"version": "1.0.0-rc1"},
+        {"version": "01.0.0"},
+        {"version": "latest"},
+        {"description": " "},
+        {"risk": "T9"},
+        {"isolation": "vm"},
+        {"approval": "maybe"},
+        {"scopes": frozenset()},
+        {"scopes": {"secrets"}},
+        {"scopes": {Scope.WORKSPACE}},
+        {"scopes": {Scope.DELIVERY_TARGET}},
+        {"scopes": {Scope.EXTERNAL_DOCS}, "allowed_actors": {Actor.CONTROLLER}},
+        {"timeout_class": "forever"},
+        {"budget_ref": "unlimited"},
+        {"redaction": "none"},
+        {"input_model": Scoped},
+        {
+            "risk": Risk.T4,
+            "side_effect": SideEffect.EXTERNAL_MUTATION,
+            "allowed_actors": {Actor.CONTROLLER},
+            "replay_policy": "reconcile",
+            "mock": True,
+            "model_callable": False,
+        },
+        {
+            "risk": Risk.T3,
+            "side_effect": SideEffect.CONTROLLED_EXECUTION,
+            "replay_policy": "reconcile",
+            "mock": True,
+        },
+    ],
+)
 def test_invalid_declarations_are_rejected(changes):
     with pytest.raises(ConfigurationError):
         ToolRegistry((replace(READ, **changes),))
@@ -87,16 +156,24 @@ def test_versions_coexist_but_need_an_exact_selection():
         ToolRegistry((READ, replace(READ)))
     registry = ToolRegistry((newer, older))
     for bad in (
-        {}, {"selected": (ToolIdentity(name="read_thing", version="2.0.0"),)}, {"disabled": ("missing",)},
+        {},
+        {"selected": (ToolIdentity(name="read_thing", version="2.0.0"),)},
+        {"disabled": ("missing",)},
         {"selected": (newer.identity, older.identity)},
     ):
         with pytest.raises(ConfigurationError):
             registry.freeze(**bad)
     snapshot = registry.freeze(selected=(older.identity,))
-    for bound, source in ((snapshot.get("read_thing"), older), (snapshot.resolve(newer.identity), newer)):
+    for bound, source in (
+        (snapshot.get("read_thing"), older),
+        (snapshot.resolve(newer.identity), newer),
+    ):
         assert (bound.identity, bound.digest) == (source.identity, source.digest)
         assert snapshot.bindings[source.name, source.version].handler is source.handler
-    assert [item["version"] for item in snapshot.list_definitions()] == ["1.9.0", "1.10.0"]
+    assert [item["version"] for item in snapshot.list_definitions()] == [
+        "1.9.0",
+        "1.10.0",
+    ]
     with pytest.raises(UnknownTool) as error:
         snapshot.resolve(ToolIdentity(name="read_thing", version="3.0.0"))
     assert error.value.error.code == "unknown_tool"
@@ -105,7 +182,10 @@ def test_versions_coexist_but_need_an_exact_selection():
 def test_disabled_and_graph_only_tools_are_not_shown():
     graph_only = replace(READ, name="graph_thing", model_callable=False)
     snapshot = ToolRegistry((READ, graph_only)).freeze(disabled=("read_thing",))
-    assert snapshot.schemas_for(Actor.BUILDER, AGENT_SCOPES) == () and snapshot.get("read_thing") is None
+    assert (
+        snapshot.schemas_for(Actor.BUILDER, AGENT_SCOPES) == ()
+        and snapshot.get("read_thing") is None
+    )
 
 
 def test_snapshots_are_immutable_and_their_digest_is_stable():
@@ -115,7 +195,10 @@ def test_snapshots_are_immutable_and_their_digest_is_stable():
     snapshot = registry.freeze()
     digest = snapshot.digest
     assert digest == ToolRegistry((other, READ)).freeze().digest
-    assert digest != ToolRegistry((replace(READ, description="changed"), other)).freeze().digest
+    assert (
+        digest
+        != ToolRegistry((replace(READ, description="changed"), other)).freeze().digest
+    )
     with pytest.raises(ConfigurationError):
         registry.register(replace(READ, name="late"))
     grants.add(Actor.REVIEWER)
@@ -125,15 +208,29 @@ def test_snapshots_are_immutable_and_their_digest_is_stable():
         snapshot.selected["late"] = READ
     with pytest.raises(AttributeError):
         snapshot.manifest = "[]"
-    assert snapshot.digest == digest and snapshot.schemas_for(Actor.REVIEWER, AGENT_SCOPES) == ()
-    assert snapshot.schemas_for(Actor.BUILDER, AGENT_SCOPES)[0]["parameters"]["type"] == "object"
+    assert (
+        snapshot.digest == digest
+        and snapshot.schemas_for(Actor.REVIEWER, AGENT_SCOPES) == ()
+    )
+    assert (
+        snapshot.schemas_for(Actor.BUILDER, AGENT_SCOPES)[0]["parameters"]["type"]
+        == "object"
+    )
     assert "handler" not in snapshot.manifest
 
 
-@pytest.mark.parametrize(("model", "value"), [
-    (Text, {"text": 1}), (Text, {"text": "a", "path": "/"}), (Number, {"value": "1"}), (Number, {"value": True}),
-    (Number, {"value": float("nan")}), (Number, {"value": float("inf")}), (Number, Number(value=float("nan"))),
-])
+@pytest.mark.parametrize(
+    ("model", "value"),
+    [
+        (Text, {"text": 1}),
+        (Text, {"text": "a", "path": "/"}),
+        (Number, {"value": "1"}),
+        (Number, {"value": True}),
+        (Number, {"value": float("nan")}),
+        (Number, {"value": float("inf")}),
+        (Number, Number(value=float("nan"))),
+    ],
+)
 def test_arguments_and_outputs_are_never_coerced(model, value):
     tool = replace(READ, input_model=model, output_model=model)
     for parse in (tool.parse_input, tool.parse_output):
@@ -142,7 +239,11 @@ def test_arguments_and_outputs_are_never_coerced(model, value):
 
 
 def test_reference_tool_contract():
-    tool = ToolRegistry((fetch_git_tags(),)).freeze().resolve(ToolIdentity(name="fetch_git_tags", version="1.0.0"))
+    tool = (
+        ToolRegistry((fetch_git_tags(),))
+        .freeze()
+        .resolve(ToolIdentity(name="fetch_git_tags", version="1.0.0"))
+    )
     assert tool.allowed_actors == AGENTS and Actor.CONTROLLER not in tool.allowed_actors
     tool.parse_input({})
     for extra in ("repository", "path", "command"):
@@ -160,7 +261,11 @@ def test_results_never_carry_both_output_and_error():
     error = UnknownTool().error
     ToolResult(**base, status="COMPLETED", output={})
     ToolResult(**base, status="FAILED", error=error)
-    for status, output, failure in (("COMPLETED", {}, error), ("COMPLETED", None, None), ("FAILED", {}, None)):
+    for status, output, failure in (
+        ("COMPLETED", {}, error),
+        ("COMPLETED", None, None),
+        ("FAILED", {}, None),
+    ):
         with pytest.raises(ValueError):
             ToolResult(**base, status=status, output=output, error=failure)
 
@@ -168,8 +273,18 @@ def test_results_never_carry_both_output_and_error():
 def test_revocations_only_ever_deny():
     revoked = Revocations(entries=(Revocation(actor=Actor.BUILDER, tool="read_thing"),))
     for granted in (False, True):
-        assert survives_revocation(granted, Revocations(), Actor.BUILDER, "read_thing") is granted
-        assert survives_revocation(granted, revoked, Actor.REVIEWER, "read_thing") is granted
+        assert (
+            survives_revocation(granted, Revocations(), Actor.BUILDER, "read_thing")
+            is granted
+        )
+        assert (
+            survives_revocation(granted, revoked, Actor.REVIEWER, "read_thing")
+            is granted
+        )
         assert not survives_revocation(granted, revoked, Actor.BUILDER, "read_thing")
-        assert not survives_revocation(granted, None, Actor.REVIEWER, "read_thing")  # unverifiable
-    assert not survives_revocation(True, Revocations(entries=(Revocation(),)), Actor.PLANNER, "other")
+        assert not survives_revocation(
+            granted, None, Actor.REVIEWER, "read_thing"
+        )  # unverifiable
+    assert not survives_revocation(
+        True, Revocations(entries=(Revocation(),)), Actor.PLANNER, "other"
+    )

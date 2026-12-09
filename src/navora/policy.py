@@ -8,7 +8,11 @@ from types import MappingProxyType
 from typing import Annotated, Literal, Self
 
 from pydantic import (
-    AfterValidator, Field, ValidationError, WrapSerializer, model_validator,
+    AfterValidator,
+    Field,
+    ValidationError,
+    WrapSerializer,
+    model_validator,
 )
 
 from navora.config import ConfigModel, ConfigurationError, NonEmptyString, read_yaml
@@ -25,6 +29,7 @@ Ratio = Annotated[float, Field(strict=True, gt=0, lt=1)]
 
 class Retries(ConfigModel):
     """Values may be lowered; the approved ceilings cannot be raised."""
+
     runtime: Annotated[int, Field(strict=True, ge=0, le=3)] = 3
     model_correction: Annotated[int, Field(strict=True, ge=0, le=2)] = 2
     specification: Annotated[int, Field(strict=True, ge=0, le=2)] = 2
@@ -107,7 +112,10 @@ class Timeout(ConfigModel):
 
     @model_validator(mode="after")
     def validate_timeouts(self) -> Self:
-        if self.inactivity_seconds is not None and self.inactivity_seconds > self.absolute_seconds:
+        if (
+            self.inactivity_seconds is not None
+            and self.inactivity_seconds > self.absolute_seconds
+        ):
             raise ValueError("Inactivity timeout cannot exceed the absolute limit")
         return self
 
@@ -192,14 +200,16 @@ class Policy(ConfigModel):
     security: SecurityPolicy = Field(default_factory=SecurityPolicy)
     tools: ToolsPolicy = Field(default_factory=ToolsPolicy)
     agents: Annotated[
-        Mapping[Role, AgentPolicy], AfterValidator(MappingProxyType),
+        Mapping[Role, AgentPolicy],
+        AfterValidator(MappingProxyType),
         WrapSerializer(lambda value, handler: handler(dict(value))),
     ] = Field(default_factory=dict, validate_default=True)
 
     @model_validator(mode="after")
     def validate_consistency(self) -> Self:
         if self.notifications.context_thresholds != (
-            self.context.warning_threshold, self.context.quality_threshold
+            self.context.warning_threshold,
+            self.context.quality_threshold,
         ):
             raise ValueError("Notification thresholds contradict the context policy")
         if any(role != item.agent for role, item in self.agents.items()):
@@ -210,7 +220,10 @@ class Policy(ConfigModel):
 
     @property
     def version(self) -> str:
-        return "cfg-" + sha256(canonical(self.model_dump(mode="json")).encode()).hexdigest()[:24]
+        return (
+            "cfg-"
+            + sha256(canonical(self.model_dump(mode="json")).encode()).hexdigest()[:24]
+        )
 
     def limits(self, role: Role) -> Limits:
         """Factory defaults, then role overrides."""
@@ -226,11 +239,16 @@ class Policy(ConfigModel):
 
     def restrict(self, **limits) -> Self:
         """A run override, issued by the owner, may only tighten execution limits."""
-        refused = ConfigurationError("Run overrides may only lower known execution limits")
+        refused = ConfigurationError(
+            "Run overrides may only lower known execution limits"
+        )
         defaults = self.factory.execution_defaults.model_dump()
         data = self.model_dump()
         try:
-            if any(name not in defaults or value > defaults[name] for name, value in limits.items()):
+            if any(
+                name not in defaults or value > defaults[name]
+                for name, value in limits.items()
+            ):
                 raise refused
             data["factory"]["execution_defaults"] |= limits
             for agent in data["agents"].values():
@@ -238,14 +256,18 @@ class Policy(ConfigModel):
                     if agent["execution"].get(name) is not None:
                         agent["execution"][name] = min(agent["execution"][name], value)
             return type(self).model_validate(data)
-        except (TypeError, ValidationError):
+        except TypeError, ValidationError:
             raise refused from None
 
 
 def _numeric_flag(source, resolved) -> bool:
     """A fixed `Literal[True]` accepts 1, even in strict mode."""
     if isinstance(resolved, dict):
-        return any(_numeric_flag(value, resolved[key]) for key, value in source.items() if key in resolved)
+        return any(
+            _numeric_flag(value, resolved[key])
+            for key, value in source.items()
+            if key in resolved
+        )
     return isinstance(resolved, bool) and type(source) is not bool
 
 
@@ -253,13 +275,26 @@ def load_policy(directory: Path = Path("config")) -> Policy:
     """Load every policy file; a missing or unknown file or setting is an error."""
     directory = Path(directory)
     names = ("factory", "context", "notifications", "security", "tools")
-    expected = {f"{name}.yaml" for name in names} | {f"agents/{role.value}.yaml" for role in Role}
-    expected.add("revocations.yaml")  # current state, read at each dispatch; never pinned with the policy
-    present = {path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file()}
-    if unknown := sorted(name for name in present - expected if not Path(name).name.startswith(".")):
+    expected = {f"{name}.yaml" for name in names} | {
+        f"agents/{role.value}.yaml" for role in Role
+    }
+    expected.add(
+        "revocations.yaml"
+    )  # current state, read at each dispatch; never pinned with the policy
+    present = {
+        path.relative_to(directory).as_posix()
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+    if unknown := sorted(
+        name for name in present - expected if not Path(name).name.startswith(".")
+    ):
         raise ConfigurationError(f"Unknown policy files: {', '.join(unknown)}")
     data = {name: read_yaml(directory / f"{name}.yaml") for name in names}
-    data["agents"] = {role.value: read_yaml(directory / "agents" / f"{role.value}.yaml") for role in Role}
+    data["agents"] = {
+        role.value: read_yaml(directory / "agents" / f"{role.value}.yaml")
+        for role in Role
+    }
     try:
         text = json.dumps(data, allow_nan=False)
         if redact(json.loads(text)) != json.loads(text):
@@ -273,10 +308,14 @@ def load_policy(directory: Path = Path("config")) -> Policy:
         problems = "; ".join(
             # An unknown key is source text, so it is not echoed.
             f"{'.'.join(map(str, item['loc'][:-1] if item['type'] == 'extra_forbidden' else item['loc']))}: {item['msg']}"
-            for item in error.errors(include_input=False, include_context=False, include_url=False)
+            for item in error.errors(
+                include_input=False, include_context=False, include_url=False
+            )
         )
         raise ConfigurationError(problems) from None
     except ConfigurationError:
         raise
-    except (TypeError, ValueError):
-        raise ConfigurationError("Policy values must be plain, finite JSON data") from None
+    except TypeError, ValueError:
+        raise ConfigurationError(
+            "Policy values must be plain, finite JSON data"
+        ) from None

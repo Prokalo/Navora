@@ -17,7 +17,10 @@ _SECRET_VALUES = (
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\b\d{6,}:[A-Za-z0-9_\-]{30,}"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/\-]{16,}=*"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
+    re.compile(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
+        re.DOTALL,
+    ),
     re.compile(r"(?i)(?<=password=)[^\s&;]+"),
 )
 
@@ -33,7 +36,11 @@ def redact(value: JsonValue) -> JsonValue:
         return redact_text(value)
     if isinstance(value, dict):
         return {
-            redact_text(key): REDACTED if isinstance(item, str) and _SENSITIVE_KEYS.match(key) else redact(item)
+            redact_text(key): (
+                REDACTED
+                if isinstance(item, str) and _SENSITIVE_KEYS.match(key)
+                else redact(item)
+            )
             for key, item in value.items()
         }
     if isinstance(value, list | tuple):

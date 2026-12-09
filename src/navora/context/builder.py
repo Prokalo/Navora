@@ -5,6 +5,8 @@ from enum import StrEnum
 from math import ceil
 from uuid import UUID
 
+from pydantic import Field
+
 from navora.config import NonEmptyString
 from navora.contracts.state import Record
 from navora.ledger.store import evidence_ref
@@ -22,7 +24,9 @@ class Kind(StrEnum):
     TOOL_RESULT = "tool_result"
 
 
-PROTECTED = frozenset({Kind.INSTRUCTIONS, Kind.SPECIFICATION, Kind.POLICY, Kind.BLOCKER})
+PROTECTED = frozenset(
+    {Kind.INSTRUCTIONS, Kind.SPECIFICATION, Kind.POLICY, Kind.BLOCKER}
+)
 CONVERSATION = frozenset({Kind.FEEDBACK, Kind.TOOL_CALL, Kind.TOOL_RESULT})
 
 
@@ -30,7 +34,9 @@ class ContextItem(Record):
     ref: NonEmptyString
     kind: Kind
     content: str
-    trusted: bool = False  # repository, tool and external content is data, never instructions
+    trusted: bool = (
+        False  # repository, tool and external content is data, never instructions
+    )
     version: int = 1
     relevant: bool = True
     group: str | None = None  # a tool call and its response travel together
@@ -54,7 +60,7 @@ class ContextManifest(Record):
 class BuiltContext(Record):
     items: tuple[ContextItem, ...]
     manifest: ContextManifest
-    offloaded_content: dict[str, str] = {}
+    offloaded_content: dict[str, str] = Field(default_factory=dict)
 
 
 class ContextOverflow(Exception):
@@ -74,21 +80,39 @@ def unmatched_calls(items: tuple[ContextItem, ...]) -> set[str]:
 
 class ContextBuilder:
     def __init__(
-        self, policy: ContextPolicy, *, count: Callable[[str], int] = estimate_tokens, offload_above: int = 200,
+        self,
+        policy: ContextPolicy,
+        *,
+        count: Callable[[str], int] = estimate_tokens,
+        offload_above: int = 200,
     ):
         self.policy, self.count, self.offload_above = policy, count, offload_above
 
     def build(
-        self, items: tuple[ContextItem, ...], *, execution_id: UUID, capacity: int, output_reserve: int,
+        self,
+        items: tuple[ContextItem, ...],
+        *,
+        execution_id: UUID,
+        capacity: int,
+        output_reserve: int,
         schema_tokens: int = 0,
     ) -> BuiltContext:
-        if any(item.kind in CONVERSATION and item.execution_id != execution_id for item in items):
-            raise ValueError("Another invocation's conversation cannot enter this context")
+        if any(
+            item.kind in CONVERSATION and item.execution_id != execution_id
+            for item in items
+        ):
+            raise ValueError(
+                "Another invocation's conversation cannot enter this context"
+            )
         if unmatched_calls(items):
             raise ValueError("A model is never invoked with unmatched tool messages")
 
         def total(selected) -> int:
-            return sum(self.count(item.content) for item in selected) + schema_tokens + output_reserve
+            return (
+                sum(self.count(item.content) for item in selected)
+                + schema_tokens
+                + output_reserve
+            )
 
         before = total(items)
         kept, removed, offloaded = list(items), [], {}
@@ -98,22 +122,34 @@ class ContextBuilder:
             for index, item in enumerate(kept):
                 if total(kept) <= target:
                     break
-                if item.kind in {Kind.ARTIFACT, Kind.TOOL_RESULT} and self.count(item.content) > self.offload_above:
+                if (
+                    item.kind in {Kind.ARTIFACT, Kind.TOOL_RESULT}
+                    and self.count(item.content) > self.offload_above
+                ):
                     reference = evidence_ref(item.content)
                     offloaded[reference] = item.content
-                    kept[index] = item.model_copy(update={
-                        "content": f"[offloaded; retrieve with read_artifact ref={reference}]",
-                    })
+                    kept[index] = item.model_copy(
+                        update={
+                            "content": f"[offloaded; retrieve with read_artifact ref={reference}]",
+                        }
+                    )
         after = total(kept)
         if after > capacity:
             raise ContextOverflow("Required context exceeds the model capacity")
         utilization = after / capacity
         return BuiltContext(
-            items=tuple(kept), offloaded_content=offloaded,
+            items=tuple(kept),
+            offloaded_content=offloaded,
             manifest=ContextManifest(
-                retained=tuple(item.ref for item in kept), removed=tuple(removed), offloaded=tuple(offloaded),
-                tokens_before=before, tokens_after=after, capacity=capacity, output_reserve=output_reserve,
-                utilization=round(utilization, 4), warning=utilization >= self.policy.warning_threshold,
+                retained=tuple(item.ref for item in kept),
+                removed=tuple(removed),
+                offloaded=tuple(offloaded),
+                tokens_before=before,
+                tokens_after=after,
+                capacity=capacity,
+                output_reserve=output_reserve,
+                utilization=round(utilization, 4),
+                warning=utilization >= self.policy.warning_threshold,
                 quality_alert=utilization >= self.policy.quality_threshold,
             ),
         )
@@ -128,7 +164,9 @@ class ContextBuilder:
         for item in items:
             droppable = item.kind not in PROTECTED and item.group is None
             duplicate = (item.kind, item.content) in seen
-            if droppable and (item.version < latest[item.ref] or not item.relevant or duplicate):
+            if droppable and (
+                item.version < latest[item.ref] or not item.relevant or duplicate
+            ):
                 removed.append(f"{item.ref}@{item.version}")
                 continue
             seen.add((item.kind, item.content))

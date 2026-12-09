@@ -24,7 +24,9 @@ from navora.ledger.store import canonical
 
 ToolName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")]
 # Stable releases only.
-ToolVersion = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")]
+ToolVersion = Annotated[
+    str, Field(pattern=r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+]
 
 
 class ToolIdentity(Record):
@@ -58,7 +60,7 @@ class Actor(StrEnum):
     CONTROLLER = "controller"  # deterministic infrastructure, never a model
 
     @classmethod
-    def of(cls, role: Role) -> "Actor":
+    def of(cls, role: Role) -> Actor:
         return cls(role.value)
 
 
@@ -87,6 +89,7 @@ SIDE_EFFECTS: dict[Risk, SideEffect] = {
 
 class Scope(StrEnum):
     """What a tool touches. The trusted runtime resolves it; arguments never do."""
+
     OWN_RUN = "own_run"
     REPOSITORY = "repository"
     WORKSPACE = "workspace"
@@ -113,11 +116,31 @@ class Isolation(StrEnum):
 
 
 # Names a model must never be able to supply as arguments.
-_TRUSTED_FIELDS = frozenset({
-    "actor", "role", "project_id", "run_id", "spec_id", "task_id", "attempt_id", "execution_id", "agent_id",
-    "operation_id", "approval_id", "repo", "repository", "repository_path", "workspace", "workspace_path",
-    "config_ref", "config_version", "operation_attempt_id", "diagnosis_id", "workflow_authorized",
-})
+_TRUSTED_FIELDS = frozenset(
+    {
+        "actor",
+        "role",
+        "project_id",
+        "run_id",
+        "spec_id",
+        "task_id",
+        "attempt_id",
+        "execution_id",
+        "agent_id",
+        "operation_id",
+        "approval_id",
+        "repo",
+        "repository",
+        "repository_path",
+        "workspace",
+        "workspace_path",
+        "config_ref",
+        "config_version",
+        "operation_attempt_id",
+        "diagnosis_id",
+        "workflow_authorized",
+    }
+)
 
 
 class TransientFailure(Exception):
@@ -134,6 +157,7 @@ NOT_EXECUTED = object()
 @dataclass(frozen=True)
 class ToolContext:
     """Identity and authority supplied by the runtime, never by model arguments."""
+
     run_id: UUID
     spec_id: UUID
     actor: Actor
@@ -147,14 +171,18 @@ class ToolContext:
     # Set by the engine, so that reconciliation can tell two identical requests apart.
     operation_id: UUID | None = None
     operation_attempt_id: UUID | None = None  # one per actual dispatch (GC03)
-    progress: Callable[[str], None] = field(default=lambda milestone: None, compare=False)
+    progress: Callable[[str], None] = field(
+        default=lambda milestone: None, compare=False
+    )
 
 
 def _strict(model: type[BaseModel], value) -> BaseModel:
     """Validate as JSON transport: no coercion and no non-finite numbers."""
     if isinstance(value, BaseModel):
         value = value.model_dump(warnings=False)
-    return model.model_validate_json(json.dumps(value, allow_nan=False, default=to_jsonable_python), strict=True)
+    return model.model_validate_json(
+        json.dumps(value, allow_nan=False, default=to_jsonable_python), strict=True
+    )
 
 
 def invalid_fields(error: ValueError) -> str:
@@ -162,8 +190,16 @@ def invalid_fields(error: ValueError) -> str:
     if not isinstance(error, ValidationError):
         return "arguments"
     return ", ".join(
-        ".".join(map(str, item["loc"][:-1] if item["type"] == "extra_forbidden" else item["loc"])) or "arguments"
-        for item in error.errors(include_input=False, include_context=False, include_url=False)
+        ".".join(
+            map(
+                str,
+                item["loc"][:-1] if item["type"] == "extra_forbidden" else item["loc"],
+            )
+        )
+        or "arguments"
+        for item in error.errors(
+            include_input=False, include_context=False, include_url=False
+        )
     )
 
 
@@ -191,14 +227,20 @@ class ToolDefinition:
     redaction: str = "standard"
     mock: bool = False
     path_arguments: tuple[str, ...] = ()
-    approval_action: str | None = None  # which human decision authorizes a gated operation
+    approval_action: str | None = (
+        None  # which human decision authorizes a gated operation
+    )
     requires_merged: bool = False  # deployment policy: only after the approved merge
     requires_diagnosis: bool = False  # only within an open investigation
-    reconcile: Callable[[ToolContext, Record], "Record | object | None"] | None = None
+    reconcile: Callable[[ToolContext, Record], Record | object | None] | None = None
 
     def __post_init__(self):
-        for name, kind in (("allowed_actors", frozenset), ("scopes", frozenset),
-                           ("network_destinations", tuple), ("path_arguments", tuple)):
+        for name, kind in (
+            ("allowed_actors", frozenset),
+            ("scopes", frozenset),
+            ("network_destinations", tuple),
+            ("path_arguments", tuple),
+        ):
             object.__setattr__(self, name, kind(getattr(self, name)))
 
     @property
@@ -218,7 +260,9 @@ class ToolDefinition:
     def schema(self) -> dict[str, JsonValue]:
         """The only part a model sees."""
         return {
-            "name": self.name, "version": self.version, "description": self.description,
+            "name": self.name,
+            "version": self.version,
+            "description": self.description,
             "parameters": self.input_model.model_json_schema(),
         }
 
@@ -229,10 +273,14 @@ class ToolDefinition:
 
     def metadata(self) -> dict[str, JsonValue]:
         data = {
-            item.name: getattr(self, item.name) for item in fields(self)
+            item.name: getattr(self, item.name)
+            for item in fields(self)
             if item.name not in {"input_model", "output_model", "handler", "reconcile"}
         }
-        return {key: sorted(value) if isinstance(value, frozenset) else value for key, value in data.items()} | {
+        return {
+            key: sorted(value) if isinstance(value, frozenset) else value
+            for key, value in data.items()
+        } | {
             "input_schema": self.input_model.model_json_schema(),
             "output_schema": self.output_model.model_json_schema(),
         }
@@ -241,17 +289,18 @@ class ToolDefinition:
 @dataclass(frozen=True)
 class ToolBinding:
     """The code behind one exact tool version. Never part of a manifest, digest or schema."""
+
     identity: ToolIdentity
     handler: Callable[[ToolContext, Record], Record]
     # Returns the verified outcome, NOT_EXECUTED when proven not to have happened, or None if unknown.
-    reconcile: Callable[[ToolContext, Record], "Record | object | None"] | None = None
+    reconcile: Callable[[ToolContext, Record], Record | object | None] | None = None
     simulated: bool = False
 
 
 class ToolCall(Record):
     call_id: NonEmptyString  # the provider's correlation ID, not the operation identity
     name: NonEmptyString
-    arguments: dict[str, JsonValue] = {}
+    arguments: dict[str, JsonValue] = Field(default_factory=dict)
 
 
 class ToolResult(Record):
@@ -267,13 +316,18 @@ class ToolResult(Record):
     @model_validator(mode="after")
     def validate_outcome(self) -> Self:
         succeeded = self.status == ToolStatus.COMPLETED
-        if succeeded != (self.output is not None) or succeeded == (self.error is not None):
-            raise ValueError("A result carries either a successful output or a classified error")
+        if succeeded != (self.output is not None) or succeeded == (
+            self.error is not None
+        ):
+            raise ValueError(
+                "A result carries either a successful output or a classified error"
+            )
         return self
 
 
 class Revocation(Record):
     """An emergency denial. An omitted field matches everything."""
+
     actor: Actor | None = None
     tool: ToolName | None = None
 
@@ -282,10 +336,17 @@ class Revocations(Record):
     entries: tuple[Revocation, ...] = ()
 
 
-def survives_revocation(granted: bool, current: Revocations | None, actor: Actor, tool: str) -> bool:
+def survives_revocation(
+    granted: bool, current: Revocations | None, actor: Actor, tool: str
+) -> bool:
     """Deny-only: narrows a pinned grant, never widens it. Unverifiable state (None) denies."""
-    return granted and current is not None and not any(
-        item.actor in (None, actor) and item.tool in (None, tool) for item in current.entries
+    return (
+        granted
+        and current is not None
+        and not any(
+            item.actor in (None, actor) and item.tool in (None, tool)
+            for item in current.entries
+        )
     )
 
 
@@ -296,14 +357,18 @@ def load_revocations(path: Path) -> Revocations | None:
         if "entries" not in data:
             return None
         return Revocations.model_validate_json(json.dumps(data), strict=True)
-    except (TypeError, ValueError):  # includes ConfigurationError and ValidationError
+    except TypeError, ValueError:  # includes ConfigurationError and ValidationError
         return None
 
 
 class UnknownTool(LookupError):
     def __init__(self):
         super().__init__("No such tool version is registered")
-        self.error = ExecutionError(code="unknown_tool", message=str(self), kind=ErrorCategory.AUTHORIZATION_DENIED)
+        self.error = ExecutionError(
+            code="unknown_tool",
+            message=str(self),
+            kind=ErrorCategory.AUTHORIZATION_DENIED,
+        )
 
 
 def _require(condition: bool, message: str) -> None:
@@ -316,7 +381,9 @@ def _argument_names(schema) -> set[str]:
         return set().union(*map(_argument_names, schema)) if schema else set()
     if not isinstance(schema, dict):
         return set()
-    return set(schema.get("properties", ())).union(*map(_argument_names, schema.values()))
+    return set(schema.get("properties", ())).union(
+        *map(_argument_names, schema.values())
+    )
 
 
 def _validate(tool: ToolDefinition) -> None:
@@ -324,52 +391,100 @@ def _validate(tool: ToolDefinition) -> None:
     try:
         ToolIdentity(name=tool.name, version=tool.version)
     except ValidationError:
-        raise ConfigurationError("A tool needs a snake_case name and an exact stable version") from None
+        raise ConfigurationError(
+            "A tool needs a snake_case name and an exact stable version"
+        ) from None
     _require(bool(tool.description.strip()), "A tool needs a description")
     _require(
-        tool.risk in set(Risk) and tool.side_effect in set(SideEffect) and tool.replay_policy in set(ReplayPolicy)
-        and tool.approval in set(Approval) and tool.isolation in set(Isolation) and tool.scopes <= set(Scope),
+        tool.risk in set(Risk)
+        and tool.side_effect in set(SideEffect)
+        and tool.replay_policy in set(ReplayPolicy)
+        and tool.approval in set(Approval)
+        and tool.isolation in set(Isolation)
+        and tool.scopes <= set(Scope),
         "Unknown policy value",
     )
-    _require(tool.timeout_class in {"read_only", "model_inference", "tests"}, "Unknown timeout class")
-    _require(tool.budget_ref in {"agent_tool_calls", "workflow"}, "Unknown budget reference")
+    _require(
+        tool.timeout_class in {"read_only", "model_inference", "tests"},
+        "Unknown timeout class",
+    )
+    _require(
+        tool.budget_ref in {"agent_tool_calls", "workflow"}, "Unknown budget reference"
+    )
     _require(tool.redaction == "standard", "Unknown redaction policy")
     _require(
         bool(tool.allowed_actors) and tool.allowed_actors <= CEILING[tool.risk],
         "Tool grants exceed the role matrix for its risk level",
     )
     _require(bool(tool.scopes), "A tool must declare its resource scopes")
-    _require(tool.side_effect == SIDE_EFFECTS[tool.risk], "Side effect contradicts the risk level")
+    _require(
+        tool.side_effect == SIDE_EFFECTS[tool.risk],
+        "Side effect contradicts the risk level",
+    )
     read_only = tool.side_effect == SideEffect.READ_ONLY
     _require(
-        read_only == (tool.replay_policy == ReplayPolicy.SAFE_READ), "Only reads may be replayed without reconciliation",
+        read_only == (tool.replay_policy == ReplayPolicy.SAFE_READ),
+        "Only reads may be replayed without reconciliation",
     )
-    _require(not (read_only and tool.scopes & _WRITE_SCOPES), "A read cannot hold a write scope")
-    _require(tool.risk != Risk.T2 or Scope.WORKSPACE in tool.scopes, "Mutation is confined to a workspace")
     _require(
-        Scope.DELIVERY_TARGET not in tool.scopes or tool.allowed_actors == {Actor.CONTROLLER},
+        not (read_only and tool.scopes & _WRITE_SCOPES),
+        "A read cannot hold a write scope",
+    )
+    _require(
+        tool.risk != Risk.T2 or Scope.WORKSPACE in tool.scopes,
+        "Mutation is confined to a workspace",
+    )
+    _require(
+        Scope.DELIVERY_TARGET not in tool.scopes
+        or tool.allowed_actors == {Actor.CONTROLLER},
         "Only the Controller touches delivery targets",
     )
     _require(
-        Scope.EXTERNAL_DOCS not in tool.scopes or Actor.CONTROLLER not in tool.allowed_actors,
+        Scope.EXTERNAL_DOCS not in tool.scopes
+        or Actor.CONTROLLER not in tool.allowed_actors,
         "The Controller does not search documentation",
     )
-    _require(tool.risk != Risk.T4 or tool.approval in {Approval.WORKFLOW, Approval.HUMAN},
-             "External mutations require workflow authorization")
-    _require(tool.risk != Risk.T5 or tool.requires_approval, "Critical operations require authorization")
-    _require(not tool.requires_approval or tool.approval_action is not None,
-             "Gated tools must name the authorizing decision")
-    _require(not (tool.risk in {Risk.T4, Risk.T5} and tool.model_callable),
-             "External mutations are workflow operations, not model tools")
-    _require(tool.risk != Risk.T3 or tool.isolation == Isolation.SANDBOX, "Controlled execution requires a sandbox")
-    _require(tool.risk != Risk.T2 or tool.isolation != Isolation.NONE, "Mutation requires isolation")
-    _require(not tool.network_destinations, "Network access is disabled until isolation is verified")
-    # Real merge or deployment also requires O-28 (docs/architecture/SPEC-002-ROADMAP.md).
-    _require(read_only or tool.mock, "Unsafe operations must be mocked until isolation is verified")
-    for model in (tool.input_model, tool.output_model):
-        _require(model.model_config.get("extra") == "forbid", "Tool schemas must reject unknown fields")
     _require(
-        not tool.model_callable or not _argument_names(tool.input_model.model_json_schema()) & _TRUSTED_FIELDS,
+        tool.risk != Risk.T4 or tool.approval in {Approval.WORKFLOW, Approval.HUMAN},
+        "External mutations require workflow authorization",
+    )
+    _require(
+        tool.risk != Risk.T5 or tool.requires_approval,
+        "Critical operations require authorization",
+    )
+    _require(
+        not tool.requires_approval or tool.approval_action is not None,
+        "Gated tools must name the authorizing decision",
+    )
+    _require(
+        not (tool.risk in {Risk.T4, Risk.T5} and tool.model_callable),
+        "External mutations are workflow operations, not model tools",
+    )
+    _require(
+        tool.risk != Risk.T3 or tool.isolation == Isolation.SANDBOX,
+        "Controlled execution requires a sandbox",
+    )
+    _require(
+        tool.risk != Risk.T2 or tool.isolation != Isolation.NONE,
+        "Mutation requires isolation",
+    )
+    _require(
+        not tool.network_destinations,
+        "Network access is disabled until isolation is verified",
+    )
+    # Real merge or deployment also requires O-28 (docs/architecture/SPEC-002-ROADMAP.md).
+    _require(
+        read_only or tool.mock,
+        "Unsafe operations must be mocked until isolation is verified",
+    )
+    for model in (tool.input_model, tool.output_model):
+        _require(
+            model.model_config.get("extra") == "forbid",
+            "Tool schemas must reject unknown fields",
+        )
+    _require(
+        not tool.model_callable
+        or not _argument_names(tool.input_model.model_json_schema()) & _TRUSTED_FIELDS,
         "Identity and authority never come from model arguments",
     )
 
@@ -381,6 +496,7 @@ def _order(identity: tuple[str, str]):
 @dataclass(frozen=True)
 class RegistrySnapshot:
     """Immutable view: exports are rebuilt from the text captured at freeze time."""
+
     definitions: Mapping[tuple[str, str], ToolDefinition]
     selected: Mapping[str, ToolDefinition]  # the one enabled version behind each name
     schemas: Mapping[str, str]
@@ -394,7 +510,10 @@ class RegistrySnapshot:
     @property
     def pins(self) -> dict[str, list[str]]:
         """What a run records: the exact version and declaration behind each name."""
-        return {name: [tool.version, tool.digest] for name, tool in sorted(self.selected.items())}
+        return {
+            name: [tool.version, tool.digest]
+            for name, tool in sorted(self.selected.items())
+        }
 
     def resolve(self, identity: ToolIdentity) -> ToolDefinition:
         tool = self.definitions.get((identity.name, identity.version))
@@ -408,17 +527,26 @@ class RegistrySnapshot:
     def list_definitions(self) -> tuple[dict[str, JsonValue], ...]:
         return tuple(json.loads(self.manifest))
 
-    def schemas_for(self, actor: Actor, scopes: frozenset[Scope]) -> tuple[dict[str, JsonValue], ...]:
+    def schemas_for(
+        self, actor: Actor, scopes: frozenset[Scope]
+    ) -> tuple[dict[str, JsonValue], ...]:
         """What a model may be shown, given the scopes the runtime can resolve. Not authorization."""
         return tuple(
-            json.loads(self.schemas[name]) for name, tool in sorted(self.selected.items())
-            if tool.model_callable and actor in AGENTS and actor in tool.allowed_actors and tool.scopes <= scopes
+            json.loads(self.schemas[name])
+            for name, tool in sorted(self.selected.items())
+            if tool.model_callable
+            and actor in AGENTS
+            and actor in tool.allowed_actors
+            and tool.scopes <= scopes
         )
 
 
 class ToolRegistry:
     def __init__(
-        self, definitions: tuple[ToolDefinition, ...] = (), *, bindings: tuple[ToolBinding, ...] | None = None,
+        self,
+        definitions: tuple[ToolDefinition, ...] = (),
+        *,
+        bindings: tuple[ToolBinding, ...] | None = None,
     ):
         """Given `bindings`, they alone are executable and any callbacks on definitions are ignored."""
         self._tools: dict[tuple[str, str], ToolDefinition] = {}
@@ -435,55 +563,97 @@ class ToolRegistry:
     def register(self, tool: ToolDefinition) -> None:
         _require(not self._frozen, "The registry is frozen")
         _validate(tool)
-        _require((tool.name, tool.version) not in self._tools, "Tool version is already registered")
+        _require(
+            (tool.name, tool.version) not in self._tools,
+            "Tool version is already registered",
+        )
         if not self._explicit and tool.handler is not None:
             self._bindings[tool.name, tool.version] = ToolBinding(
-                tool.identity, tool.handler, tool.reconcile, simulated=tool.mock,
+                tool.identity,
+                tool.handler,
+                tool.reconcile,
+                simulated=tool.mock,
             )
-        self._tools[tool.name, tool.version] = replace(tool, handler=None, reconcile=None)
+        self._tools[tool.name, tool.version] = replace(
+            tool, handler=None, reconcile=None
+        )
 
     def freeze(
-        self, *, disabled: tuple[str, ...] = (), selected: tuple[ToolIdentity, ...] = (),
+        self,
+        *,
+        disabled: tuple[str, ...] = (),
+        selected: tuple[ToolIdentity, ...] = (),
         pins: Mapping[str, tuple[str, str]] | None = None,
     ) -> RegistrySnapshot:
         """Bind each name to one exact version. There is no "latest".
 
         With `pins`, bind exactly what a run recorded, whatever has been published since.
         """
-        _require(set(self._bindings) == set(self._tools), "Every tool version needs exactly one binding")
-        _require(all(callable(item.handler) for item in self._bindings.values()), "A binding needs a handler")
-        _require(all(item.simulated == self._tools[key].mock for key, item in self._bindings.items()),
-                 "A binding's classification contradicts its declaration")
-        bound = self._select(disabled, selected) if pins is None else self._restore(pins)
+        _require(
+            set(self._bindings) == set(self._tools),
+            "Every tool version needs exactly one binding",
+        )
+        _require(
+            all(callable(item.handler) for item in self._bindings.values()),
+            "A binding needs a handler",
+        )
+        _require(
+            all(
+                item.simulated == self._tools[key].mock
+                for key, item in self._bindings.items()
+            ),
+            "A binding's classification contradicts its declaration",
+        )
+        bound = (
+            self._select(disabled, selected) if pins is None else self._restore(pins)
+        )
         self._frozen = True
         return RegistrySnapshot(
-            definitions=MappingProxyType(dict(self._tools)), selected=MappingProxyType(bound),
-            schemas=MappingProxyType({name: canonical(tool.schema()) for name, tool in bound.items()}),
-            manifest=canonical([self._tools[key].metadata() for key in sorted(self._tools, key=_order)]),
+            definitions=MappingProxyType(dict(self._tools)),
+            selected=MappingProxyType(bound),
+            schemas=MappingProxyType(
+                {name: canonical(tool.schema()) for name, tool in bound.items()}
+            ),
+            manifest=canonical(
+                [self._tools[key].metadata() for key in sorted(self._tools, key=_order)]
+            ),
             bindings=MappingProxyType(dict(self._bindings)),
         )
 
-    def _restore(self, pins: Mapping[str, tuple[str, str]]) -> dict[str, ToolDefinition]:
+    def _restore(
+        self, pins: Mapping[str, tuple[str, str]]
+    ) -> dict[str, ToolDefinition]:
         bound = {}
         for name, (version, digest) in pins.items():
             tool = self._tools.get((name, version))
-            _require(tool is not None and tool.digest == digest, f"Pinned tool {name} {version} is missing or modified")
+            _require(
+                tool is not None and tool.digest == digest,
+                f"Pinned tool {name} {version} is missing or modified",
+            )
             bound[name] = tool
         return bound
 
-    def _select(self, disabled: tuple[str, ...], selected: tuple[ToolIdentity, ...]) -> dict[str, ToolDefinition]:
+    def _select(
+        self, disabled: tuple[str, ...], selected: tuple[ToolIdentity, ...]
+    ) -> dict[str, ToolDefinition]:
         versions: dict[str, list[str]] = {}
         for name, version in sorted(self._tools, key=_order):
             versions.setdefault(name, []).append(version)
         chosen = {item.name: item.version for item in selected}
-        _require(len(chosen) == len(selected), "A tool has conflicting version selections")
+        _require(
+            len(chosen) == len(selected), "A tool has conflicting version selections"
+        )
         _require(set(disabled) <= set(versions), "A disabled tool is not registered")
-        _require(all((name, version) in self._tools for name, version in chosen.items()),
-                 "A selected tool version is not registered")
+        _require(
+            all((name, version) in self._tools for name, version in chosen.items()),
+            "A selected tool version is not registered",
+        )
         bound = {}
         for name, available in versions.items():
             if name in disabled:
                 continue
-            _require(name in chosen or len(available) == 1, f"Select one version of {name}")
+            _require(
+                name in chosen or len(available) == 1, f"Select one version of {name}"
+            )
             bound[name] = self._tools[name, chosen.get(name, available[0])]
         return bound

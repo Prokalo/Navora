@@ -45,6 +45,7 @@ class ReviewerVerdict(Record):
 
 class DiagnosticRound(Record):
     """Deterministic analysis comes first in every round; model work is optional."""
+
     diagnosis_id: UUID4
     round_number: RoundNumber
     input_evidence_refs: Annotated[Texts, Field(min_length=1)]
@@ -64,9 +65,13 @@ class DiagnosticRound(Record):
         return self
 
 
-def validate_rounds(diagnosis_id: UUID4, rounds: tuple[DiagnosticRound, ...], *, limit: int = 3) -> None:
+def validate_rounds(
+    diagnosis_id: UUID4, rounds: tuple[DiagnosticRound, ...], *, limit: int = 3
+) -> None:
     if len(rounds) > min(limit, 3):
         raise ValueError("Diagnostic round budget exceeded")
     for number, item in enumerate(rounds, 1):
         if item.diagnosis_id != diagnosis_id or item.round_number != number:
-            raise ValueError("Rounds are ordered, unique and belong to one investigation")
+            raise ValueError(
+                "Rounds are ordered, unique and belong to one investigation"
+            )

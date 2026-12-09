@@ -10,7 +10,11 @@ from typing import Self
 from pydantic import UUID4, model_validator
 
 from navora.config import NonEmptyString
-from navora.contracts.execution import RetryReservation, SpecReadinessState, authorize_transition
+from navora.contracts.execution import (
+    RetryReservation,
+    SpecReadinessState,
+    authorize_transition,
+)
 from navora.contracts.state import Complexity, Record, SpecState, Stage, Status
 
 
@@ -46,12 +50,20 @@ ENTITY_STATUSES = {
 
 CAUSES = {
     Status.PENDING: frozenset(),
-    Status.RUNNING: frozenset({
-        Cause.DISPATCH, Cause.DEPENDENCY, Cause.DECISION_RESOLVED, Cause.RECONCILIATION, Cause.AUTHORIZED_RETRY,
-    }),
+    Status.RUNNING: frozenset(
+        {
+            Cause.DISPATCH,
+            Cause.DEPENDENCY,
+            Cause.DECISION_RESOLVED,
+            Cause.RECONCILIATION,
+            Cause.AUTHORIZED_RETRY,
+        }
+    ),
     Status.WAITING: frozenset({Cause.DEPENDENCY, Cause.DECISION_REQUESTED}),
     Status.RETRYING: frozenset({Cause.AUTHORIZED_RETRY, Cause.INTEGRATION_REWORK}),
-    Status.PAUSED: frozenset({Cause.INTERVENTION, Cause.RECONCILIATION, Cause.DECISION_REQUESTED}),
+    Status.PAUSED: frozenset(
+        {Cause.INTERVENTION, Cause.RECONCILIATION, Cause.DECISION_REQUESTED}
+    ),
     Status.BLOCKED: frozenset({Cause.DEPENDENCY, Cause.RECONCILIATION}),
     Status.COMPLETED: frozenset({Cause.GATE_PASSED}),
     Status.FAILED: frozenset({Cause.GATE_FAILED, Cause.INTERVENTION}),
@@ -59,22 +71,35 @@ CAUSES = {
 }
 
 _DELIVERY = (
-    Stage.DELIVER_PR, Stage.GREPTILE_REVIEW, Stage.CI_CONFLICT_CHECK, Stage.HUMAN_APPROVAL, Stage.MERGE,
-    Stage.DEPLOY, Stage.DONE,
+    Stage.DELIVER_PR,
+    Stage.GREPTILE_REVIEW,
+    Stage.CI_CONFLICT_CHECK,
+    Stage.HUMAN_APPROVAL,
+    Stage.MERGE,
+    Stage.DEPLOY,
+    Stage.DONE,
 )
 
 
 def stage_path(complexity: Complexity, *, child: bool) -> tuple[Stage, ...]:
     if complexity == Complexity.L3:
         return (
-            Stage.ORCHESTRATE, Stage.RESEARCH, Stage.PLAN, Stage.DECOMPOSE, Stage.INTEGRATE, Stage.TEST, *_DELIVERY,
+            Stage.ORCHESTRATE,
+            Stage.RESEARCH,
+            Stage.PLAN,
+            Stage.DECOMPOSE,
+            Stage.INTEGRATE,
+            Stage.TEST,
+            *_DELIVERY,
         )
     planning = (Stage.RESEARCH, Stage.PLAN) if complexity == Complexity.L2 else ()
     path = (Stage.ORCHESTRATE, *planning, Stage.BUILD, Stage.REVIEW, Stage.TEST)
     return path if child else (*path, *_DELIVERY)
 
 
-def validate_stage(spec: SpecState, stage: Stage, *, authorized_rework: bool = False) -> None:
+def validate_stage(
+    spec: SpecState, stage: Stage, *, authorized_rework: bool = False
+) -> None:
     """One required gate at a time. Only authorized rework may go back, and never forward."""
     current = spec.current_stage
     if stage == current:
@@ -86,11 +111,19 @@ def validate_stage(spec: SpecState, stage: Stage, *, authorized_rework: bool = F
     if current in detour:
         if stage == detour[current]:
             return
-    elif current in path and path.index(current) + 1 < len(path) and stage == path[path.index(current) + 1]:
+    elif (
+        current in path
+        and path.index(current) + 1 < len(path)
+        and stage == path[path.index(current) + 1]
+    ):
         return
     if authorized_rework and current in path and current != Stage.DONE:
         position = path.index(current)
-        if parent and position >= path.index(Stage.INTEGRATE) and stage in {Stage.BUILD, Stage.INTEGRATE}:
+        if (
+            parent
+            and position >= path.index(Stage.INTEGRATE)
+            and stage in {Stage.BUILD, Stage.INTEGRATE}
+        ):
             return
         if not parent and stage == Stage.BUILD and position > path.index(Stage.BUILD):
             return
@@ -113,7 +146,10 @@ class TransitionIntent(Record):
     def validate_shape(self) -> Self:
         if (self.previous_stage is None) != (self.next_stage is None):
             raise ValueError("A stage change names both stages")
-        if self.next_stage is not None and self.entity not in {Entity.SPEC, Entity.TASK}:
+        if self.next_stage is not None and self.entity not in {
+            Entity.SPEC,
+            Entity.TASK,
+        }:
             raise ValueError("Only specifications and tasks have stages")
         if not {self.previous_status, self.next_status} <= ENTITY_STATUSES[self.entity]:
             raise ValueError(f"A {self.entity} has no such status")
@@ -122,15 +158,20 @@ class TransitionIntent(Record):
     @property
     def changes(self) -> bool:
         """A no-op write is not a transition."""
-        return self.previous_status != self.next_status or self.previous_stage != self.next_stage
+        return (
+            self.previous_status != self.next_status
+            or self.previous_stage != self.next_stage
+        )
 
     def check_allowlist(self) -> None:
         """The context-free part: allowed status pair, cause and the evidence it needs."""
         if self.previous_status == self.next_status:
             return
         reopening = (
-            self.entity == Entity.SPEC and self.previous_status == Status.COMPLETED
-            and self.next_status == Status.RETRYING and self.cause == Cause.INTEGRATION_REWORK
+            self.entity == Entity.SPEC
+            and self.previous_status == Status.COMPLETED
+            and self.next_status == Status.RETRYING
+            and self.cause == Cause.INTEGRATION_REWORK
         )
         if not reopening:
             authorize_transition(self.previous_status, self.next_status)
@@ -143,7 +184,10 @@ class TransitionIntent(Record):
 
 
 def validate_transition(
-    intent: TransitionIntent, *, spec: SpecState | None = None, readiness: SpecReadinessState | None = None,
+    intent: TransitionIntent,
+    *,
+    spec: SpecState | None = None,
+    readiness: SpecReadinessState | None = None,
     reservation: RetryReservation | None = None,
 ) -> bool:
     """Return False for a no-op, True for an authorized change, and raise otherwise."""
@@ -152,21 +196,40 @@ def validate_transition(
         return False
     intent.check_allowlist()
     if intent.entity == Entity.SPEC and (
-        spec is None or spec.spec_id != intent.entity_id or spec.status != intent.previous_status
-        or (intent.previous_stage is not None and spec.current_stage != intent.previous_stage)
+        spec is None
+        or spec.spec_id != intent.entity_id
+        or spec.status != intent.previous_status
+        or (
+            intent.previous_stage is not None
+            and spec.current_stage != intent.previous_stage
+        )
     ):
-        raise ValueError("Transition was prepared against a different specification state")
+        raise ValueError(
+            "Transition was prepared against a different specification state"
+        )
     authorized = (
-        reservation is not None and reservation.reservation_id is not None
+        reservation is not None
+        and reservation.reservation_id is not None
         and intent.authorization_ref == str(reservation.reservation_id)
         and (intent.entity != Entity.SPEC or reservation.covers(intent.entity_id))
     )
-    if intent.next_status == Status.RETRYING and intent.previous_status != Status.RETRYING and not authorized:
+    if (
+        intent.next_status == Status.RETRYING
+        and intent.previous_status != Status.RETRYING
+        and not authorized
+    ):
         raise ValueError("Retrying requires a reservation that covers this scope")
-    if intent.previous_status == Status.COMPLETED and intent.next_status != Status.COMPLETED:
+    if (
+        intent.previous_status == Status.COMPLETED
+        and intent.next_status != Status.COMPLETED
+    ):
         if (
-            spec is None or spec.parent_spec_id is None or readiness is None or readiness.spec_id != spec.spec_id
-            or readiness.ready or readiness.invalidated_at is None
+            spec is None
+            or spec.parent_spec_id is None
+            or readiness is None
+            or readiness.spec_id != spec.spec_id
+            or readiness.ready
+            or readiness.invalidated_at is None
         ):
             raise ValueError("Only a child with invalidated readiness can be reworked")
         if intent.attempt_id is None or intent.attempt_id == readiness.attempt_id:

@@ -6,12 +6,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
 from factory import THREE, Factory
-from navora.graph import runtime as runtime_module
+
 from navora.contracts.monitor import project_tasks
 from navora.contracts.persistence import CheckpointLink, SQLiteStore
 from navora.contracts.state import Action, Role, Status
+from navora.graph import runtime as runtime_module
 from navora.graph.models import ModelResponse
 from navora.ledger.redaction import REDACTED
 from navora.ledger.store import PersistenceFailure
@@ -19,7 +19,11 @@ from navora.policy import Policy
 from navora.tools.contracts import ToolCall
 from navora.tools.git_tags import fetch_git_tags
 
-RETURN = {"action": Action.RETURN_TO_BUILDER, "instructions": "Round with decimals", "additional_retry_budget": 1}
+RETURN = {
+    "action": Action.RETURN_TO_BUILDER,
+    "instructions": "Round with decimals",
+    "additional_retry_budget": 1,
+}
 
 
 def builder_context(factory):
@@ -46,24 +50,48 @@ def test_human_instructions_reach_the_builder(tmp_path):
 
 
 def test_ordinary_state_is_never_mistaken_for_a_secret(tmp_path):
-    factory = Factory(tmp_path, score=90, children=THREE, scripts={
-        "integration:ui": [False], "diagnose": [{"failures": [["api"]]}], "review:db": [False] * 3})
+    factory = Factory(
+        tmp_path,
+        score=90,
+        children=THREE,
+        scripts={
+            "integration:ui": [False],
+            "diagnose": [{"failures": [["api"]]}],
+            "review:db": [False] * 3,
+        },
+    )
     done = factory.finish(factory.reply(factory.start(), **RETURN))
     assert done.status == Status.COMPLETED
-    assert REDACTED not in "\n".join(sqlite3.connect(factory.runtime.ledger.path).iterdump())
-    assert {item.permit.split(":")[0] for item in factory.state(done).attempts.values()} >= {
-        "initial", "rework", "integration"}
+    assert REDACTED not in "\n".join(
+        sqlite3.connect(factory.runtime.ledger.path).iterdump()
+    )
+    assert {
+        item.permit.split(":")[0] for item in factory.state(done).attempts.values()
+    } >= {"initial", "rework", "integration"}
 
 
-@pytest.mark.parametrize("name", [
-    "merge_pull_request", "deploy", "push_branch", "run_tests", "run_targeted_test", "shell",
-])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "merge_pull_request",
+        "deploy",
+        "push_branch",
+        "run_tests",
+        "run_targeted_test",
+        "shell",
+    ],
+)
 def test_a_model_cannot_drive_workflow_operations(tmp_path, name):
     call = ModelResponse(tool_calls=(ToolCall(call_id="c", name=name, arguments={}),))
     factory = Factory(tmp_path, scripts={"builder:root": [call]})
     waiting = factory.start()
-    denied = [item for item in factory.state(waiting).operations.values()
-              if item.name == name and item.error and item.error.kind == "authorization_denied"]
+    denied = [
+        item
+        for item in factory.state(waiting).operations.values()
+        if item.name == name
+        and item.error
+        and item.error.kind == "authorization_denied"
+    ]
     assert len(denied) == 1
     assert factory.count("merge_pull_request") == factory.count("deploy") == 0
 
@@ -77,11 +105,18 @@ def test_an_approval_cannot_be_spent_twice(tmp_path):
     state = factory.state(again)
     spent = state.decisions[str(waiting.pending.decision_id)]
     result = services.operation(
-        again.run_id, spent.spec_id, "merge_pull_request", "second-use",
-        {"pr_url": spent.pr_url, "commit_sha": spent.commit_sha}, approval_id=spent.decision_id,
+        again.run_id,
+        spent.spec_id,
+        "merge_pull_request",
+        "second-use",
+        {"pr_url": spent.pr_url, "commit_sha": spent.commit_sha},
+        approval_id=spent.decision_id,
         commit_sha=spent.commit_sha,
     )
-    assert result.error.code == "approval_spent" and factory.count("merge_pull_request") == 1
+    assert (
+        result.error.code == "approval_spent"
+        and factory.count("merge_pull_request") == 1
+    )
 
 
 def test_diagnostic_tests_need_an_open_investigation(tmp_path):
@@ -89,7 +124,10 @@ def test_diagnostic_tests_need_an_open_investigation(tmp_path):
     waiting = factory.start()
     services = factory.runtime.services(factory.runtime.pinned_policy(waiting.run_id))
     result = services.operation(
-        waiting.run_id, factory.spec(waiting, "root").spec_id, "run_targeted_test", "x",
+        waiting.run_id,
+        factory.spec(waiting, "root").spec_id,
+        "run_targeted_test",
+        "x",
         {"commit_sha": "abc", "spec_ids": []},
     )
     assert result.error.code == "no_diagnosis"
@@ -126,9 +164,14 @@ def test_graph_state_is_a_valid_foundation_checkpoint(tmp_path, clock):
     link = CheckpointLink(thread_id=str(waiting.run_id), checkpoint_id="current")
     store = SQLiteStore(tmp_path / "foundation.sqlite", lambda _: True)
     stored = store.save_checkpoint(state.checkpoint(link)).checkpoint
-    rows = project_tasks(stored.run, stored.specs, stored.tasks, stored.executions, state.run.updated_at)
+    rows = project_tasks(
+        stored.run, stored.specs, stored.tasks, stored.executions, state.run.updated_at
+    )
     assert {row.spec_name for row in rows} == {"root", "db", "api", "ui"}
-    assert store.get_pending_decisions(waiting.run_id)[0].decision_id == waiting.pending.decision_id
+    assert (
+        store.get_pending_decisions(waiting.run_id)[0].decision_id
+        == waiting.pending.decision_id
+    )
 
 
 def test_every_operation_is_traceable(tmp_path):
@@ -140,10 +183,25 @@ def test_every_operation_is_traceable(tmp_path):
     assert all(event.config_version == pinned for event in events[2:])
     kinds = {event.type for event in events}
     assert {
-        "run.created", "config.pinned", "agent.started", "context.built", "model.requested", "model.responded",
-        "agent.completed", "tool.requested", "tool.authorized", "tool.started", "tool.completed",
-        "attempt.started", "attempt.finished", "human.requested", "human.decided", "human.consumed",
-        "notification.delivered", "delivery.updated", "run.transitioned",
+        "run.created",
+        "config.pinned",
+        "agent.started",
+        "context.built",
+        "model.requested",
+        "model.responded",
+        "agent.completed",
+        "tool.requested",
+        "tool.authorized",
+        "tool.started",
+        "tool.completed",
+        "attempt.started",
+        "attempt.finished",
+        "human.requested",
+        "human.decided",
+        "human.consumed",
+        "notification.delivered",
+        "delivery.updated",
+        "run.transitioned",
     } <= kinds
 
 
@@ -163,7 +221,11 @@ def test_a_run_keeps_its_configuration_and_tool_versions(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_module, "fetch_git_tags", lambda timeout: original)
     published = runtime_module.retrieval_tools
     extra = replace(original, name="another_tool")
-    monkeypatch.setattr(runtime_module, "retrieval_tools", lambda ledger: (*published(ledger), newer, extra))
+    monkeypatch.setattr(
+        runtime_module,
+        "retrieval_tools",
+        lambda ledger: (*published(ledger), newer, extra),
+    )
     data = factory.runtime.policy.model_dump()
     data["tools"]["versions"] = [{"name": "fetch_git_tags", "version": "2.0.0"}]
     factory.restart().policy = Policy.model_validate(data)
@@ -174,15 +236,22 @@ def test_a_run_keeps_its_configuration_and_tool_versions(tmp_path, monkeypatch):
         assert (chosen.identity, chosen.digest) == (source.identity, source.digest)
         assert registry.bindings[source.name, source.version].handler is source.handler
     assert bound.get("another_tool") is None
-    assert factory.finish(factory.runtime.resume(first.run_id)).status == Status.COMPLETED
+    assert (
+        factory.finish(factory.runtime.resume(first.run_id)).status == Status.COMPLETED
+    )
 
 
 def test_published_tool_versions_never_change(tmp_path):
     """T14. Never edit or delete a line: publish a new version and add its line."""
-    published = json.loads((Path(__file__).parent / "fixtures" / "published_tools.json").read_text())
+    published = json.loads(
+        (Path(__file__).parent / "fixtures" / "published_tools.json").read_text()
+    )
     runtime = Factory(tmp_path).runtime
     registry = runtime.services(runtime.policy).engine.registry
-    assert {f"{name}@{version}": tool.digest for (name, version), tool in registry.definitions.items()} == published
+    assert {
+        f"{name}@{version}": tool.digest
+        for (name, version), tool in registry.definitions.items()
+    } == published
 
 
 @pytest.mark.parametrize("modified", ["in place", "removed"])
@@ -195,9 +264,14 @@ def test_a_blocked_run_does_not_stop_the_others(tmp_path, monkeypatch, modified)
     factory.restart().policy = Policy.model_validate(data)
     healthy = factory.start()
 
-    changed = replace(fetch_git_tags(), **(
-        {"description": "edited"} if modified == "in place" else {"version": "2.0.0"}
-    ))
+    changed = replace(
+        fetch_git_tags(),
+        **(
+            {"description": "edited"}
+            if modified == "in place"
+            else {"version": "2.0.0"}
+        ),
+    )
     monkeypatch.setattr(runtime_module, "fetch_git_tags", lambda timeout: changed)
     outcomes = {item.run_id: item for item in factory.restart().recover()}
     assert outcomes[blocked.run_id].status == Status.BLOCKED

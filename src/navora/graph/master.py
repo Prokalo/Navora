@@ -12,19 +12,47 @@ from langgraph.types import interrupt
 
 from navora.contracts.agent import FailureOrigin, PlannerInput, ResearcherInput
 from navora.contracts.execution import (
-    ChildCommit, ClassificationError, IntegrationCheckpoint, classify, decompose, dependency_order,
+    ChildCommit,
+    ClassificationError,
+    IntegrationCheckpoint,
+    classify,
+    decompose,
+    dependency_order,
 )
 from navora.contracts.intake import orchestrator_input
 from navora.contracts.state import (
-    Action, ChildSpec, Complexity, DecisionStatus, DecisionType, ErrorCategory, Role, SpecState, Stage, Status,
+    Action,
+    ChildSpec,
+    Complexity,
+    DecisionStatus,
+    DecisionType,
+    ErrorCategory,
+    Role,
+    SpecState,
+    Stage,
+    Status,
 )
 from navora.graph.diagnostic import DiagnosticGraph
 from navora.graph.services import Services
 from navora.graph.spec import SpecGraph, SpecOutcome, rework_key
 
 NODES = (
-    "orchestrate", "execute", "decompose", "children", "integrate", "parent_tests", "diagnose", "parent_rework",
-    "deliver", "checks", "approval", "merge", "deploy", "rework", "human", "halt",
+    "orchestrate",
+    "execute",
+    "decompose",
+    "children",
+    "integrate",
+    "parent_tests",
+    "diagnose",
+    "parent_rework",
+    "deliver",
+    "checks",
+    "approval",
+    "merge",
+    "deploy",
+    "rework",
+    "human",
+    "halt",
 )
 
 
@@ -49,7 +77,9 @@ class MasterGraph:
         graph = StateGraph(MasterState)
         for name in NODES:
             graph.add_node(name, self._node(name))
-            graph.add_conditional_edges(name, lambda state: state["next"], [*NODES, END])
+            graph.add_conditional_edges(
+                name, lambda state: state["next"], [*NODES, END]
+            )
         graph.add_edge(START, "orchestrate")
         self.graph = graph.compile(checkpointer=checkpointer)
 
@@ -71,64 +101,117 @@ class MasterGraph:
 
     def _orchestrate(self, run_id: UUID, state: MasterState) -> dict:
         intake = self.s.state(run_id).intake
-        clarifications = tuple(state.get("clarifications", {}).get(str(intake.spec_id), ()))
+        clarifications = tuple(
+            state.get("clarifications", {}).get(str(intake.spec_id), ())
+        )
         result = self.s.agent(
-            run_id, intake.spec_id, Role.ORCHESTRATOR, orchestrator_input(intake), "assessment",
+            run_id,
+            intake.spec_id,
+            Role.ORCHESTRATOR,
+            orchestrator_input(intake),
+            "assessment",
             clarifications=clarifications,
         )
         if result.error:
-            return self._halted(f"assessment failed: {result.error.kind}", Status.BLOCKED)
+            return self._halted(
+                f"assessment failed: {result.error.kind}", Status.BLOCKED
+            )
         try:
             level = classify(result.output)
         except ClassificationError as error:
-            self.s.record(run_id, "assessment.rejected", "assessment", {"reason": str(error)})
+            self.s.record(
+                run_id, "assessment.rejected", "assessment", {"reason": str(error)}
+            )
             return self._halted(str(error), Status.BLOCKED)
         spec = SpecState(
-            spec_id=intake.spec_id, spec_name=intake.spec_name, complexity=level, current_stage=Stage.ORCHESTRATE,
-            status=Status.RUNNING, branch_name=f"navora/{intake.spec_id.hex[:8]}",
+            spec_id=intake.spec_id,
+            spec_name=intake.spec_name,
+            complexity=level,
+            current_stage=Stage.ORCHESTRATE,
+            status=Status.RUNNING,
+            branch_name=f"navora/{intake.spec_id.hex[:8]}",
         )
         if str(spec.spec_id) not in self.s.state(run_id).specs:
-            self.s.record(run_id, "spec.initialized", str(spec.spec_id), {"spec": spec}, spec_id=spec.spec_id)
+            self.s.record(
+                run_id,
+                "spec.initialized",
+                str(spec.spec_id),
+                {"spec": spec},
+                spec_id=spec.spec_id,
+            )
         return {"next": "decompose" if level == Complexity.L3 else "execute"}
 
     # Specification execution ---------------------------------------------
 
     def _run_spec(self, run_id, spec_id, state) -> SpecOutcome:
         return self.spec_graph.run(
-            run_id, spec_id, authorization=state.get("authorizations", {}).get(str(spec_id), "initial"),
+            run_id,
+            spec_id,
+            authorization=state.get("authorizations", {}).get(str(spec_id), "initial"),
             clarifications=tuple(state.get("clarifications", {}).get(str(spec_id), ())),
         )
 
     def _stopped(self, spec_id: UUID, outcome: SpecOutcome, resume: str) -> dict:
         """Route an unvalidated specification outcome."""
         if outcome.kind == "halted":
-            return {**self._halted(outcome.reason, Status.PAUSED), "gate": {"spec_id": str(spec_id)}}
-        return {"next": "human", "gate": {
-            "kind": "input" if outcome.kind == "needs_input" else "retry", "spec_id": str(spec_id),
-            "round_key": outcome.round_key, "scopes": [str(spec_id)], "resume": resume, "reason": outcome.reason,
-        }}
+            return {
+                **self._halted(outcome.reason, Status.PAUSED),
+                "gate": {"spec_id": str(spec_id)},
+            }
+        return {
+            "next": "human",
+            "gate": {
+                "kind": "input" if outcome.kind == "needs_input" else "retry",
+                "spec_id": str(spec_id),
+                "round_key": outcome.round_key,
+                "scopes": [str(spec_id)],
+                "resume": resume,
+                "reason": outcome.reason,
+            },
+        }
 
     def _execute(self, run_id: UUID, state: MasterState) -> dict:
         root = self._root(run_id)
         outcome = self._run_spec(run_id, root, state)
         if outcome.kind != "validated":
             return self._stopped(root, outcome, "execute")
-        return {"next": "deliver", "candidate": self.s.state(run_id).attempts[str(outcome.attempt_id)].commit_sha}
+        return {
+            "next": "deliver",
+            "candidate": self.s.state(run_id)
+            .attempts[str(outcome.attempt_id)]
+            .commit_sha,
+        }
 
     def _decompose(self, run_id: UUID, state: MasterState) -> dict:
         run = self.s.state(run_id)
         root, intake = run.run.root_spec_id, run.intake
         clarifications = tuple(state.get("clarifications", {}).get(str(root), ()))
         constraints = (*intake.requirement_texts, *intake.constraint_texts)
-        research = self.s.agent(run_id, root, Role.RESEARCHER, ResearcherInput(
-            research_queries=(intake.objective,), constraints=constraints,
-        ), "parent:research", clarifications=clarifications)
+        research = self.s.agent(
+            run_id,
+            root,
+            Role.RESEARCHER,
+            ResearcherInput(
+                research_queries=(intake.objective,),
+                constraints=constraints,
+            ),
+            "parent:research",
+            clarifications=clarifications,
+        )
         if research.error:
             return self._parent_failure(root, research, "research")
-        plan = self.s.agent(run_id, root, Role.PLANNER, PlannerInput(
-            objective=intake.objective, research_findings=research.output.findings,
-            constraints=(*constraints, "Decompose into L1/L2 child specifications"),
-        ), "parent:plan", clarifications=clarifications)
+        plan = self.s.agent(
+            run_id,
+            root,
+            Role.PLANNER,
+            PlannerInput(
+                objective=intake.objective,
+                research_findings=research.output.findings,
+                constraints=(*constraints, "Decompose into L1/L2 child specifications"),
+            ),
+            "parent:plan",
+            clarifications=clarifications,
+        )
         if plan.error:
             return self._parent_failure(root, plan, "planning")
         try:
@@ -142,27 +225,45 @@ class MasterGraph:
 
     def _parent_failure(self, root: UUID, result, activity: str) -> dict:
         if result.error.kind != ErrorCategory.MISSING_INFORMATION:
-            return self._halted(f"{activity} failed: {result.error.kind}", Status.PAUSED)
-        return self._stopped(root, SpecOutcome(
-            kind="needs_input", round_key=str(result.identity.execution_id), reason=result.error.message,
-        ), "decompose")
+            return self._halted(
+                f"{activity} failed: {result.error.kind}", Status.PAUSED
+            )
+        return self._stopped(
+            root,
+            SpecOutcome(
+                kind="needs_input",
+                round_key=str(result.identity.execution_id),
+                reason=result.error.message,
+            ),
+            "decompose",
+        )
 
     def _initialize_child(self, run_id: UUID, child: ChildSpec) -> None:
         if str(child.spec_id) in self.s.state(run_id).specs:
             return
         spec = SpecState(
-            spec_id=child.spec_id, parent_spec_id=child.parent_spec_id, spec_name=child.spec_name,
-            complexity=child.complexity_level, current_stage=Stage.ORCHESTRATE, status=Status.PENDING,
+            spec_id=child.spec_id,
+            parent_spec_id=child.parent_spec_id,
+            spec_name=child.spec_name,
+            complexity=child.complexity_level,
+            current_stage=Stage.ORCHESTRATE,
+            status=Status.PENDING,
             branch_name=f"navora/{child.parent_spec_id.hex[:8]}/{child.spec_id.hex[:8]}",
         )
         self.s.record(
-            run_id, "spec.initialized", str(spec.spec_id), {"spec": spec, "child": child}, spec_id=spec.spec_id,
+            run_id,
+            "spec.initialized",
+            str(spec.spec_id),
+            {"spec": spec, "child": child},
+            spec_id=spec.spec_id,
         )
 
     def _ordered_children(self, run_id: UUID) -> tuple[ChildSpec, ...]:
         run = self.s.state(run_id)
         parent = run.spec(run.run.root_spec_id)
-        return dependency_order(run.child_specs[str(item)] for item in parent.child_spec_ids)
+        return dependency_order(
+            run.child_specs[str(item)] for item in parent.child_spec_ids
+        )
 
     def _children(self, run_id: UUID, state: MasterState) -> dict:
         """Sequential in Phase 02. A failed child contains only its dependents."""
@@ -177,9 +278,16 @@ class MasterGraph:
                 continue
             outcome = self._run_spec(run_id, child.spec_id, state)
             if outcome.kind != "validated":
-                finished = self.s.state(run_id).spec(child.spec_id).status == Status.COMPLETED
+                finished = (
+                    self.s.state(run_id).spec(child.spec_id).status == Status.COMPLETED
+                )
                 if outcome.kind != "needs_input" and not finished:
-                    self.s.move(run_id, child.spec_id, f"stopped:{outcome.attempt_id}", status=Status.PAUSED)
+                    self.s.move(
+                        run_id,
+                        child.spec_id,
+                        f"stopped:{outcome.attempt_id}",
+                        status=Status.PAUSED,
+                    )
                 stopped = stopped or (child.spec_id, outcome)
         if stopped:
             return self._stopped(*stopped, "children")
@@ -190,7 +298,9 @@ class MasterGraph:
     def _base_commit(self, run_id: UUID) -> str:
         """A completed parent rework becomes the base that children are re-integrated onto."""
         attempts = [
-            item for item in self.s.state(run_id).attempts_for(self._root(run_id)) if item.commit_sha
+            item
+            for item in self.s.state(run_id).attempts_for(self._root(run_id))
+            if item.commit_sha
         ]
         return attempts[-1].commit_sha if attempts else "main"
 
@@ -203,90 +313,173 @@ class MasterGraph:
         base = self._base_commit(run_id)
         current = tuple(
             ChildCommit(
-                spec_id=child.spec_id, attempt_id=run.readiness[str(child.spec_id)].attempt_id,
-                commit_sha=run.attempts[str(run.readiness[str(child.spec_id)].attempt_id)].commit_sha,
-            ) for child in ordered
+                spec_id=child.spec_id,
+                attempt_id=run.readiness[str(child.spec_id)].attempt_id,
+                commit_sha=run.attempts[
+                    str(run.readiness[str(child.spec_id)].attempt_id)
+                ].commit_sha,
+            )
+            for child in ordered
         )
         keep = 0
         for index, checkpoint in enumerate(run.integrations):
-            if checkpoint.base_commit != base or checkpoint.children != current[:index + 1]:
+            if (
+                checkpoint.base_commit != base
+                or checkpoint.children != current[: index + 1]
+            ):
                 break
             keep = index + 1
         if keep < len(run.integrations):
             self.s.record(
-                run_id, "integration.invalidated", f"{self.s.ledger.head(run_id)}", {"keep": keep}, spec_id=root,
+                run_id,
+                "integration.invalidated",
+                f"{self.s.ledger.head(run_id)}",
+                {"keep": keep},
+                spec_id=root,
             )
         head = run.integrations[keep - 1].integrated_commit if keep else base
-        self.s.move(run_id, root, f"integrate:{head}:{state.get('recoveries', 0)}", stage=Stage.INTEGRATE)
+        self.s.move(
+            run_id,
+            root,
+            f"integrate:{head}:{state.get('recoveries', 0)}",
+            stage=Stage.INTEGRATE,
+        )
         for index in range(keep, len(ordered)):
             child, position = ordered[index], current[index]
             key = f"{head}:{position.commit_sha}:{state.get('recoveries', 0)}"
-            self.s.record(run_id, "integration.started", key, {"child": child.spec_id}, spec_id=root)
-            merge = self.s.operation(run_id, root, "merge_child", key, {
-                "base_commit": head, "child_commit": position.commit_sha, "child_spec_id": str(child.spec_id),
-            })
+            self.s.record(
+                run_id,
+                "integration.started",
+                key,
+                {"child": child.spec_id},
+                spec_id=root,
+            )
+            merge = self.s.operation(
+                run_id,
+                root,
+                "merge_child",
+                key,
+                {
+                    "base_commit": head,
+                    "child_commit": position.commit_sha,
+                    "child_spec_id": str(child.spec_id),
+                },
+            )
             if merge.error:
-                return self._halted(f"integration merge unresolved: {merge.error.kind}", Status.PAUSED)
+                return self._halted(
+                    f"integration merge unresolved: {merge.error.kind}", Status.PAUSED
+                )
             if not merge.output["merged"]:
                 return self._integration_failed(run_id, "integration", head, key)
             head = merge.output["integrated_commit"]
-            tests = self.s.operation(run_id, root, "run_tests", key, {
-                "suite": "integration", "subject": child.spec_name, "commit_sha": head,
-            })
+            tests = self.s.operation(
+                run_id,
+                root,
+                "run_tests",
+                key,
+                {
+                    "suite": "integration",
+                    "subject": child.spec_name,
+                    "commit_sha": head,
+                },
+            )
             if tests.error:
-                return self._halted(f"integration tests could not run: {tests.error.kind}", Status.PAUSED)
+                return self._halted(
+                    f"integration tests could not run: {tests.error.kind}",
+                    Status.PAUSED,
+                )
             if not tests.output["passed"]:
                 return self._integration_failed(run_id, "integration", head, key)
             checkpoint = IntegrationCheckpoint(
-                parent_spec_id=root, base_commit=base, children=current[:index + 1], integrated_commit=head,
+                parent_spec_id=root,
+                base_commit=base,
+                children=current[: index + 1],
+                integrated_commit=head,
                 evidence_refs=(merge.result_ref, tests.result_ref),
             )
             self.s.record(
-                run_id, "integration.checkpointed", f"{key}:{head}", {"checkpoint": checkpoint}, spec_id=root,
+                run_id,
+                "integration.checkpointed",
+                f"{key}:{head}",
+                {"checkpoint": checkpoint},
+                spec_id=root,
             )
         return {"next": "parent_tests", "candidate": head}
 
     def _integration_failed(self, run_id, stage: str, candidate: str, key: str) -> dict:
         root = self._root(run_id)
         self.s.record(
-            run_id, "integration.failed", f"{stage}:{key}", {"stage": stage, "candidate": candidate}, spec_id=root,
+            run_id,
+            "integration.failed",
+            f"{stage}:{key}",
+            {"stage": stage, "candidate": candidate},
+            spec_id=root,
         )
         return {"next": "diagnose", "failure": {"stage": stage, "candidate": candidate}}
 
     def _parent_tests(self, run_id: UUID, state: MasterState) -> dict:
         root, candidate = self._root(run_id), state["candidate"]
         recoveries = state.get("recoveries", 0)
-        self.s.move(run_id, root, f"parent_tests:{candidate}:{recoveries}", stage=Stage.TEST)
-        report = self.s.operation(run_id, root, "run_tests", f"{candidate}:{recoveries}", {
-            "suite": "parent", "subject": "parent", "commit_sha": candidate,
-        })
+        self.s.move(
+            run_id, root, f"parent_tests:{candidate}:{recoveries}", stage=Stage.TEST
+        )
+        report = self.s.operation(
+            run_id,
+            root,
+            "run_tests",
+            f"{candidate}:{recoveries}",
+            {
+                "suite": "parent",
+                "subject": "parent",
+                "commit_sha": candidate,
+            },
+        )
         if report.error:
-            return self._halted(f"parent tests could not run: {report.error.kind}", Status.PAUSED)
+            return self._halted(
+                f"parent tests could not run: {report.error.kind}", Status.PAUSED
+            )
         if not report.output["passed"]:
-            return self._integration_failed(run_id, "parent_tests", candidate, f"{candidate}:{recoveries}")
+            return self._integration_failed(
+                run_id, "parent_tests", candidate, f"{candidate}:{recoveries}"
+            )
         return {"next": "deliver"}
 
     def _diagnose(self, run_id: UUID, state: MasterState) -> dict:
         root, failure = self._root(run_id), state["failure"]
         recoveries = state.get("recoveries", 0)
         report = self.diagnostics.run(
-            run_id, root, failure_stage=failure["stage"], commit_sha=failure["candidate"],
+            run_id,
+            root,
+            failure_stage=failure["stage"],
+            commit_sha=failure["candidate"],
             key=f"{failure['stage']}:{failure['candidate']}:{recoveries}",
         )
         if report.origin == FailureOrigin.INFRASTRUCTURE:
             # Runtime recovery spends no specification retry, but stays bounded.
             if recoveries >= self.s.policy.factory.retries.runtime:
-                return self._halted("infrastructure recovery is exhausted", Status.PAUSED)
+                return self._halted(
+                    "infrastructure recovery is exhausted", Status.PAUSED
+                )
             return {"next": "integrate", "recoveries": recoveries + 1}
         if report.origin == FailureOrigin.UNKNOWN:
-            return {"next": "human", "gate": {
-                "kind": "attribution", "spec_id": str(root), "round_key": f"integration:{report.diagnosis_id}",
-                "scopes": [str(root)], "resume": "integrate", "reason": report.root_cause,
-            }}
+            return {
+                "next": "human",
+                "gate": {
+                    "kind": "attribution",
+                    "spec_id": str(root),
+                    "round_key": f"integration:{report.diagnosis_id}",
+                    "scopes": [str(root)],
+                    "resume": "integrate",
+                    "reason": report.root_cause,
+                },
+            }
         affected = [str(item) for item in report.affected_spec_ids]
         gate = {
-            "kind": "retry", "spec_id": str(root), "round_key": f"integration:{report.diagnosis_id}",
-            "scopes": [str(root), *affected], "reason": report.root_cause,
+            "kind": "retry",
+            "spec_id": str(root),
+            "round_key": f"integration:{report.diagnosis_id}",
+            "scopes": [str(root), *affected],
+            "reason": report.root_cause,
             "resume": "children" if affected else "parent_rework",
         }
         return self._reserve(run_id, state, gate)
@@ -300,10 +493,18 @@ class MasterGraph:
         # A proven defect revokes readiness whether or not a retry can be paid for.
         for spec_id in affected:
             self.s.record(
-                run_id, "readiness.invalidated", f"{key}:{spec_id}", {"reason": gate["reason"]}, spec_id=spec_id,
+                run_id,
+                "readiness.invalidated",
+                f"{key}:{spec_id}",
+                {"reason": gate["reason"]},
+                spec_id=spec_id,
             )
         if self.s.retries.reserve(run_id, key, scopes) is None:
-            pending = [item for item in self.s.retries.exhausted(run_id, key) if not self._open_grant(run_id, item)]
+            pending = [
+                item
+                for item in self.s.retries.exhausted(run_id, key)
+                if not self._open_grant(run_id, item)
+            ]
             return {"next": "human", "gate": {**gate, "spec_id": str(pending[0])}}
         authorizations = dict(state.get("authorizations", {}))
         for spec_id in affected:
@@ -312,7 +513,10 @@ class MasterGraph:
             return {"next": "children", "authorizations": authorizations}
         authorizations[str(root)] = key
         parent = self.s.state(run_id).spec(root).complexity == Complexity.L3
-        return {"next": "parent_rework" if parent else "execute", "authorizations": authorizations}
+        return {
+            "next": "parent_rework" if parent else "execute",
+            "authorizations": authorizations,
+        }
 
     def _open_grant(self, run_id: UUID, spec_id: UUID) -> bool:
         return any(
@@ -337,41 +541,85 @@ class MasterGraph:
         root, candidate = self._root(run_id), state["candidate"]
         turn = self._turn(state)
         self.s.move(run_id, root, f"deliver:{turn}", stage=Stage.DELIVER_PR)
-        push = self.s.operation(run_id, root, "push_branch", turn, {"commit_sha": candidate})
+        push = self.s.operation(
+            run_id, root, "push_branch", turn, {"commit_sha": candidate}
+        )
         if push.error:
             return self._halted(f"push unresolved: {push.error.kind}", Status.PAUSED)
-        pr = self.s.operation(run_id, root, "create_pull_request", turn, {"commit_sha": candidate})
+        pr = self.s.operation(
+            run_id, root, "create_pull_request", turn, {"commit_sha": candidate}
+        )
         if pr.error:
-            return self._halted(f"pull request unresolved: {pr.error.kind}", Status.PAUSED)
-        self.s.record(run_id, "delivery.updated", f"pr:{turn}", {
-            "pr_url": pr.output["pr_url"], "commit_sha": candidate, "checks_passed": None,
-        }, spec_id=root)
+            return self._halted(
+                f"pull request unresolved: {pr.error.kind}", Status.PAUSED
+            )
+        self.s.record(
+            run_id,
+            "delivery.updated",
+            f"pr:{turn}",
+            {
+                "pr_url": pr.output["pr_url"],
+                "commit_sha": candidate,
+                "checks_passed": None,
+            },
+            spec_id=root,
+        )
         return {"next": "checks"}
 
     def _checks(self, run_id: UUID, state: MasterState) -> dict:
-        root, candidate, turn = self._root(run_id), state["candidate"], self._turn(state)
+        root, candidate, turn = (
+            self._root(run_id),
+            state["candidate"],
+            self._turn(state),
+        )
         passed = True
-        for name, stage in (("greptile_review", Stage.GREPTILE_REVIEW), ("run_ci_checks", Stage.CI_CONFLICT_CHECK)):
+        for name, stage in (
+            ("greptile_review", Stage.GREPTILE_REVIEW),
+            ("run_ci_checks", Stage.CI_CONFLICT_CHECK),
+        ):
             self.s.move(run_id, root, f"{name}:{turn}", stage=stage)
-            result = self.s.operation(run_id, root, name, turn, {"commit_sha": candidate})
+            result = self.s.operation(
+                run_id, root, name, turn, {"commit_sha": candidate}
+            )
             if result.error:
-                return self._halted(f"required check unavailable: {name}", Status.PAUSED)
+                return self._halted(
+                    f"required check unavailable: {name}", Status.PAUSED
+                )
             passed &= result.output["passed"]
-        self.s.record(run_id, "delivery.updated", f"checks:{turn}", {"checks_passed": passed}, spec_id=root)
+        self.s.record(
+            run_id,
+            "delivery.updated",
+            f"checks:{turn}",
+            {"checks_passed": passed},
+            spec_id=root,
+        )
         if not passed:
-            return {"next": "rework", "failure": {"stage": "delivery", "candidate": candidate}}
+            return {
+                "next": "rework",
+                "failure": {"stage": "delivery", "candidate": candidate},
+            }
         return {"next": "approval"}
 
     def _await(self, run_id: UUID, spec_id: UUID, key: str, **request):
         """Return the recorded decision, or pause. The resume value itself is never trusted."""
         decision = self.s.gate.request(run_id, spec_id, key, **request)
-        waiting = Status.WAITING if request["decision_type"] == DecisionType.APPROVAL else Status.PAUSED
+        waiting = (
+            Status.WAITING
+            if request["decision_type"] == DecisionType.APPROVAL
+            else Status.PAUSED
+        )
         if decision.status == DecisionStatus.PENDING:
-            self.s.run_status(run_id, waiting, f"wait:{decision.decision_id}", request["reason"])
-            interrupt({
-                "decision_id": str(decision.decision_id), "spec_id": str(spec_id),
-                "type": decision.decision_type.value, "reason": decision.reason,
-            })
+            self.s.run_status(
+                run_id, waiting, f"wait:{decision.decision_id}", request["reason"]
+            )
+            interrupt(
+                {
+                    "decision_id": str(decision.decision_id),
+                    "spec_id": str(spec_id),
+                    "type": decision.decision_type.value,
+                    "reason": decision.reason,
+                }
+            )
             return None
         self.s.run_status(run_id, Status.RUNNING, f"answered:{decision.decision_id}")
         return self.s.gate.consume(run_id, decision.decision_id)
@@ -381,48 +629,93 @@ class MasterGraph:
         turn = self._turn(state)
         self.s.move(run_id, root, f"approval:{turn}", stage=Stage.HUMAN_APPROVAL)
         delivery = self.s.state(run_id).delivery
-        merged = delivery.merged_sha is not None  # a renewal for an interrupted deployment
+        merged = (
+            delivery.merged_sha is not None
+        )  # a renewal for an interrupted deployment
         decision = self._await(
-            run_id, root, f"approval:{turn}", decision_type=DecisionType.APPROVAL, action="merge",
-            reason=f"Approve {'deployment' if merged else 'merge'} of {candidate}", pr_url=delivery.pr_url,
+            run_id,
+            root,
+            f"approval:{turn}",
+            decision_type=DecisionType.APPROVAL,
+            action="merge",
+            reason=f"Approve {'deployment' if merged else 'merge'} of {candidate}",
+            pr_url=delivery.pr_url,
             commit_sha=candidate,
         )
         if decision is None:
             return {"next": "approval"}  # still unanswered: pause again
-        self.s.move(run_id, root, f"decided:{decision.decision_id}", status=Status.RUNNING)
+        self.s.move(
+            run_id, root, f"decided:{decision.decision_id}", status=Status.RUNNING
+        )
         if decision.selected_action != Action.APPROVE:
             if merged:
-                return self._halted("deployment of the merged change was not authorized", Status.PAUSED)
-            return {"next": "rework", "failure": {"stage": "delivery", "candidate": candidate}}
-        return {"next": "deploy" if merged else "merge", "decision_id": str(decision.decision_id)}
+                return self._halted(
+                    "deployment of the merged change was not authorized", Status.PAUSED
+                )
+            return {
+                "next": "rework",
+                "failure": {"stage": "delivery", "candidate": candidate},
+            }
+        return {
+            "next": "deploy" if merged else "merge",
+            "decision_id": str(decision.decision_id),
+        }
 
     def _merge(self, run_id: UUID, state: MasterState) -> dict:
         root, candidate = self._root(run_id), state["candidate"]
         approval = UUID(state["decision_id"])
         self.s.move(run_id, root, f"merge:{candidate}:{approval}", stage=Stage.MERGE)
         if self.s.state(run_id).delivery.merged_sha is None:
-            recheck = self.s.operation(run_id, root, "run_ci_checks", f"revalidate:{approval}", {"commit_sha": candidate})
+            recheck = self.s.operation(
+                run_id,
+                root,
+                "run_ci_checks",
+                f"revalidate:{approval}",
+                {"commit_sha": candidate},
+            )
             if recheck.error:
-                return self._halted("required checks unavailable before merge", Status.PAUSED)
+                return self._halted(
+                    "required checks unavailable before merge", Status.PAUSED
+                )
             if not recheck.output["passed"]:
                 self.s.record(
-                    run_id, "delivery.updated", f"recheck:{approval}", {"checks_passed": False}, spec_id=root,
+                    run_id,
+                    "delivery.updated",
+                    f"recheck:{approval}",
+                    {"checks_passed": False},
+                    spec_id=root,
                 )
-                return {"next": "rework", "failure": {"stage": "delivery", "candidate": candidate}}
+                return {
+                    "next": "rework",
+                    "failure": {"stage": "delivery", "candidate": candidate},
+                }
         merge = self.s.operation(
-            run_id, root, "merge_pull_request", str(approval),
+            run_id,
+            root,
+            "merge_pull_request",
+            str(approval),
             {"pr_url": self.s.state(run_id).delivery.pr_url, "commit_sha": candidate},
-            approval_id=approval, commit_sha=candidate,
+            approval_id=approval,
+            commit_sha=candidate,
         )
         if merge.error:
             if merge.error.code == "approval_expired":
-                self.s.move(run_id, root, f"renew:{approval}", stage=Stage.HUMAN_APPROVAL)
+                self.s.move(
+                    run_id, root, f"renew:{approval}", stage=Stage.HUMAN_APPROVAL
+                )
                 return {"next": "approval"}
             return self._halted(f"merge unresolved: {merge.error.kind}", Status.PAUSED)
         if not merge.output["merged"]:
-            return {"next": "rework", "failure": {"stage": "delivery", "candidate": candidate}}
+            return {
+                "next": "rework",
+                "failure": {"stage": "delivery", "candidate": candidate},
+            }
         self.s.record(
-            run_id, "delivery.updated", f"merged:{candidate}", {"merged_sha": merge.output["merged_sha"]}, spec_id=root,
+            run_id,
+            "delivery.updated",
+            f"merged:{candidate}",
+            {"merged_sha": merge.output["merged_sha"]},
+            spec_id=root,
         )
         return {"next": "deploy"}
 
@@ -431,8 +724,13 @@ class MasterGraph:
         approval = UUID(state["decision_id"])
         self.s.move(run_id, root, f"deploy:{candidate}:{approval}", stage=Stage.DEPLOY)
         deploy = self.s.operation(
-            run_id, root, "deploy", str(approval), {"merged_sha": self.s.state(run_id).delivery.merged_sha},
-            approval_id=approval, commit_sha=candidate,
+            run_id,
+            root,
+            "deploy",
+            str(approval),
+            {"merged_sha": self.s.state(run_id).delivery.merged_sha},
+            approval_id=approval,
+            commit_sha=candidate,
         )
         if deploy.error and deploy.error.code == "approval_expired":
             self.s.move(run_id, root, f"renew:{approval}", stage=Stage.HUMAN_APPROVAL)
@@ -440,13 +738,29 @@ class MasterGraph:
         if deploy.error or not deploy.output["deployed"]:
             # Immediate escalation: never a retry, never an automatic production repair.
             self.s.record(
-                run_id, "error.detected", f"deploy:{candidate}", {"category": "deployment_failure"}, spec_id=root,
+                run_id,
+                "error.detected",
+                f"deploy:{candidate}",
+                {"category": "deployment_failure"},
+                spec_id=root,
             )
             return self._halted("deployment failure requires a human", Status.PAUSED)
-        self.s.record(run_id, "delivery.updated", f"deployed:{candidate}", {"deployed": True}, spec_id=root)
-        self.s.move(run_id, root, f"done:{candidate}", stage=Stage.DONE, status=Status.COMPLETED)
+        self.s.record(
+            run_id,
+            "delivery.updated",
+            f"deployed:{candidate}",
+            {"deployed": True},
+            spec_id=root,
+        )
+        self.s.move(
+            run_id, root, f"done:{candidate}", stage=Stage.DONE, status=Status.COMPLETED
+        )
         self.s.notifier(
-            run_id=run_id, spec_id=root, kind="run.completed", dedup_key="completed", message="Execution completed",
+            run_id=run_id,
+            spec_id=root,
+            kind="run.completed",
+            dedup_key="completed",
+            message="Execution completed",
         )
         self.s.run_status(run_id, Status.COMPLETED, "completed")
         return {"next": END}
@@ -459,13 +773,24 @@ class MasterGraph:
         attempt = self.s.state(run_id).attempts_for(root)[-1]
         # The rejected candidate is no longer ready, whether or not a retry can be paid for.
         self.s.record(
-            run_id, "readiness.invalidated", rework_key(attempt.attempt_id), {"reason": "A delivery gate failed"},
+            run_id,
+            "readiness.invalidated",
+            rework_key(attempt.attempt_id),
+            {"reason": "A delivery gate failed"},
             spec_id=root,
         )
-        return self._reserve(run_id, state, {
-            "kind": "retry", "spec_id": str(root), "round_key": rework_key(attempt.attempt_id),
-            "scopes": [str(root)], "resume": "execute", "reason": "A delivery gate failed",
-        })
+        return self._reserve(
+            run_id,
+            state,
+            {
+                "kind": "retry",
+                "spec_id": str(root),
+                "round_key": rework_key(attempt.attempt_id),
+                "scopes": [str(root)],
+                "resume": "execute",
+                "reason": "A delivery gate failed",
+            },
+        )
 
     # Human intervention ---------------------------------------------------
 
@@ -474,21 +799,34 @@ class MasterGraph:
         spec_id = UUID(gate["spec_id"])
         asking = gate["kind"] == "input"
         decision = self._await(
-            run_id, spec_id, f"{gate['kind']}:{gate['round_key']}:{spec_id}",
+            run_id,
+            spec_id,
+            f"{gate['kind']}:{gate['round_key']}:{spec_id}",
             decision_type=DecisionType.INPUT if asking else DecisionType.INTERVENTION,
-            action=gate["kind"], reason=gate["reason"],
+            action=gate["kind"],
+            reason=gate["reason"],
         )
         if decision is None:
             return {"next": "human"}
         if asking:
             clarifications = dict(state.get("clarifications", {}))
-            clarifications[str(spec_id)] = [*clarifications.get(str(spec_id), ()), decision.instructions]
-            self.s.move(run_id, spec_id, f"clarified:{decision.decision_id}", status=Status.RUNNING)
+            clarifications[str(spec_id)] = [
+                *clarifications.get(str(spec_id), ()),
+                decision.instructions,
+            ]
+            self.s.move(
+                run_id,
+                spec_id,
+                f"clarified:{decision.decision_id}",
+                status=Status.RUNNING,
+            )
             return {"next": gate["resume"], "clarifications": clarifications}
         if decision.selected_action == Action.CANCEL:
             return self._cancel(run_id, spec_id, str(decision.decision_id))
         if decision.selected_action == Action.REVISE_AND_REPLAN:
-            return self._halted("revised-specification re-entry has no approved policy", Status.PAUSED)
+            return self._halted(
+                "revised-specification re-entry has no approved policy", Status.PAUSED
+            )
         self.s.retries.grant(run_id, decision.decision_id)
         if gate["kind"] == "attribution":
             # Nobody is attributed, so the human's instructions drive a parent rework.
@@ -496,34 +834,67 @@ class MasterGraph:
         update = self._reserve(run_id, state, gate)
         if update["next"] != "human":
             if self.s.state(run_id).spec(spec_id).status == Status.PAUSED:
-                self.s.move(run_id, spec_id, f"granted:{decision.decision_id}", status=Status.RETRYING)
+                self.s.move(
+                    run_id,
+                    spec_id,
+                    f"granted:{decision.decision_id}",
+                    status=Status.RETRYING,
+                )
             if spec_id == self._root(run_id):
-                self.s.move(run_id, spec_id, f"resumed:{decision.decision_id}", status=Status.RUNNING)
+                self.s.move(
+                    run_id,
+                    spec_id,
+                    f"resumed:{decision.decision_id}",
+                    status=Status.RUNNING,
+                )
         return update
 
     def _cancel(self, run_id: UUID, spec_id: UUID, key: str) -> dict:
-        if self.s.state(run_id).spec(spec_id).status != Status.COMPLETED:  # finished history stays
+        if (
+            self.s.state(run_id).spec(spec_id).status != Status.COMPLETED
+        ):  # finished history stays
             self.s.move(run_id, spec_id, f"cancel:{key}", status=Status.CANCELLED)
         if spec_id == self._root(run_id):
-            self.s.run_status(run_id, Status.CANCELLED, f"cancel:{key}", "Cancelled by a human decision")
+            self.s.run_status(
+                run_id,
+                Status.CANCELLED,
+                f"cancel:{key}",
+                "Cancelled by a human decision",
+            )
             return {"next": END}
         # How cancelling one child propagates is undecided, so the run stays paused.
-        return self._halted("a child was cancelled; parent propagation has no approved policy", Status.PAUSED)
+        return self._halted(
+            "a child was cancelled; parent propagation has no approved policy",
+            Status.PAUSED,
+        )
 
     def _halted(self, reason: str, status: Status) -> dict:
-        return {"next": "halt", "failure": {"stage": "halt", "reason": reason, "status": status.value}}
+        return {
+            "next": "halt",
+            "failure": {"stage": "halt", "reason": reason, "status": status.value},
+        }
 
     def _halt(self, run_id: UUID, state: MasterState) -> dict:
         failure = state["failure"]
         root = self._root(run_id)
         key = f"halt:{state.get('cursor', 0)}"
-        self.s.record(run_id, "error.detected", key, {"reason": failure["reason"]}, spec_id=root)
+        self.s.record(
+            run_id, "error.detected", key, {"reason": failure["reason"]}, spec_id=root
+        )
         status = Status(failure["status"])
         run = self.s.state(run_id)
-        if str(root) in run.specs and run.spec(root).status in {Status.RUNNING, Status.WAITING, Status.RETRYING}:
+        if str(root) in run.specs and run.spec(root).status in {
+            Status.RUNNING,
+            Status.WAITING,
+            Status.RETRYING,
+        }:
             self.s.move(run_id, root, key, status=status)
         self.s.run_status(run_id, status, key, failure["reason"])
         self.s.notifier(
-            run_id=run_id, spec_id=root, kind="run.halted", dedup_key=key, message=failure["reason"],
+            run_id=run_id,
+            spec_id=root,
+            kind="run.halted",
+            dedup_key=key,
+            message=failure["reason"],
         )
         return {"next": END}

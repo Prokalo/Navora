@@ -18,7 +18,13 @@ def isolated_config(monkeypatch, tmp_path):
 def test_defaults_and_target_validation():
     config = load_config()
 
-    assert set(config.model_dump()) == {"project", "execution", "agents", "security", "observability"}
+    assert set(config.model_dump()) == {
+        "project",
+        "execution",
+        "agents",
+        "security",
+        "observability",
+    }
     assert config.project.base_branch == "main"
     assert config.execution.max_auto_retries == 2
     assert config.execution.max_concurrent_agents is None
@@ -33,7 +39,9 @@ def test_defaults_and_target_validation():
     assert "project_name" in str(error.value)
     assert "repository_path" in str(error.value)
 
-    config = load_config(overrides={"project": {"project_name": "Target", "repository_path": "work"}})
+    config = load_config(
+        overrides={"project": {"project_name": "Target", "repository_path": "work"}}
+    )
     assert config.require_project().project_name == "Target"
     assert config.require_project().repository_path == Path("work")
     assert not Path("work").exists()
@@ -42,7 +50,7 @@ def test_defaults_and_target_validation():
 def test_precedence_and_per_role_settings(monkeypatch):
     Path("navora.toml").write_text(
         '[agents.builder]\nagent_provider = "provider"\nagent_model = "toml"\n'
-        'agent_temperature = 0.2\nagent_reasoning = { budget = 600 }\n'
+        "agent_temperature = 0.2\nagent_reasoning = { budget = 600 }\n"
         '[agents.reviewer]\nagent_model = "review-model"\n',
         encoding="utf-8",
     )
@@ -69,7 +77,9 @@ def test_precedence_and_per_role_settings(monkeypatch):
         "agent_temperature": 0.2,
         "agent_reasoning": {"budget": 600},
     }
-    assert config.agents["reviewer"].model_dump(exclude_none=True) == {"agent_model": "review-model"}
+    assert config.agents["reviewer"].model_dump(exclude_none=True) == {
+        "agent_model": "review-model"
+    }
     assert "placeholder-test-value" not in config.model_dump_json()
 
 
@@ -83,7 +93,9 @@ def test_precedence_and_per_role_settings(monkeypatch):
     ],
 )
 @pytest.mark.parametrize("source", ["TOML", ".env", "environment", "runtime overrides"])
-def test_fixed_values_cannot_be_overridden_or_masked(monkeypatch, category, field, bad, good, source):
+def test_fixed_values_cannot_be_overridden_or_masked(
+    monkeypatch, category, field, bad, good, source
+):
     overrides = {category: {field: good}}
     key = f"NAVORA_{category.upper()}__{field.upper()}"
     if source == "TOML":
@@ -103,7 +115,9 @@ def test_fixed_values_cannot_be_overridden_or_masked(monkeypatch, category, fiel
 def test_fixed_json_category_conflict_is_not_masked(monkeypatch):
     monkeypatch.setenv("NAVORA_SECURITY", '{"human_approval_required": false}')
     monkeypatch.setenv("NAVORA_SECURITY__HUMAN_APPROVAL_REQUIRED", "true")
-    with pytest.raises(ConfigurationError, match=r"environment: security\.human_approval_required"):
+    with pytest.raises(
+        ConfigurationError, match=r"environment: security\.human_approval_required"
+    ):
         load_config()
 
 
@@ -112,10 +126,16 @@ def test_fixed_json_category_conflict_is_not_masked(monkeypatch):
     [
         ("NAVORA_EXECUTION__MAX_AUTO_RETRIES", "2.0", "max_auto_retries"),
         ("NAVORA_SECURITY__HUMAN_APPROVAL_REQUIRED", "1", "human_approval_required"),
-        ("NAVORA_SECURITY__AUTONOMOUS_PRODUCTION_CHANGES", "0", "autonomous_production_changes"),
+        (
+            "NAVORA_SECURITY__AUTONOMOUS_PRODUCTION_CHANGES",
+            "0",
+            "autonomous_production_changes",
+        ),
     ],
 )
-def test_fixed_environment_values_require_the_expected_type(monkeypatch, variable, value, field):
+def test_fixed_environment_values_require_the_expected_type(
+    monkeypatch, variable, value, field
+):
     monkeypatch.setenv(variable, value)
     with pytest.raises(ConfigurationError, match=field):
         load_config()
@@ -168,7 +188,9 @@ def test_errors_and_logs_exclude_source_values_and_unknown_keys(monkeypatch, cap
     Path(".env").write_text(f"GROQ_API_KEY={secret}\n")
 
     with pytest.raises(ConfigurationError) as error:
-        load_config(overrides={"execution": {"execution_timeout": secret}, secret: secret})
+        load_config(
+            overrides={"execution": {"execution_timeout": secret}, secret: secret}
+        )
     assert "execution_timeout" in str(error.value)
     assert secret not in str(error.value)
     assert secret not in repr(error.value)

@@ -5,14 +5,14 @@ import subprocess
 from uuid import uuid4
 
 import pytest
-
 import tool_harness as harness
 from factory import Factory
+from tool_harness import repository, run
+
 from navora.contracts.execution import ToolStatus
 from navora.contracts.state import AcceptanceCriterion, ErrorCategory, Requirement
 from navora.tools.contracts import Actor, ToolContext
 from navora.tools.git_tags import fetch_git_tags
-from tool_harness import repository, run
 
 
 @pytest.fixture
@@ -21,16 +21,27 @@ def rig(ledger, intake, tmp_path):
 
 
 def fetch(rig, path, key="k"):
-    return run(rig.engine(fetch_git_tags()), rig.context(repository=path), "fetch_git_tags", key=key)
+    return run(
+        rig.engine(fetch_git_tags()),
+        rig.context(repository=path),
+        "fetch_git_tags",
+        key=key,
+    )
 
 
 def failed_safely(result):
     assert result.status == ToolStatus.FAILED and result.output is None
-    assert "fatal" not in result.error.message and "/" not in result.error.message  # no raw stderr or paths
+    assert (
+        "fatal" not in result.error.message and "/" not in result.error.message
+    )  # no raw stderr or paths
 
 
 def snapshot(path):
-    return {item.relative_to(path): item.read_bytes() for item in path.rglob("*") if item.is_file()}
+    return {
+        item.relative_to(path): item.read_bytes()
+        for item in path.rglob("*")
+        if item.is_file()
+    }
 
 
 def test_ac14_empty_and_unsorted_tags_without_writes(rig, tmp_path):
@@ -48,7 +59,9 @@ def test_ac14_directory_that_is_no_repository_fails_safely(rig, tmp_path):
 
 def test_ac14_discovery_never_climbs_to_a_parent_repository(rig, tmp_path):
     parent = repository(tmp_path / "parent", "parent-tag")
-    (parent / "child" / ".git").mkdir(parents=True)  # not a repository, but looks like one
+    (parent / "child" / ".git").mkdir(
+        parents=True
+    )  # not a repository, but looks like one
     failed_safely(fetch(rig, parent / "child"))
 
 
@@ -80,7 +93,11 @@ def test_ac14_timeout_is_transient_and_bounded(rig, tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess.Popen, "communicate", expire)
     result = fetch(rig, path)
-    assert result.error.kind == ErrorCategory.TRANSIENT_FAILURE and len(started) == 4 and None not in started
+    assert (
+        result.error.kind == ErrorCategory.TRANSIENT_FAILURE
+        and len(started) == 4
+        and None not in started
+    )
 
 
 def test_ac14_a_program_on_the_callers_path_is_never_run(rig, tmp_path, monkeypatch):
@@ -107,8 +124,14 @@ def test_ac14_subprocess_deadline_respects_the_quiet_limit(tmp_path, monkeypatch
     factory = Factory(tmp_path)
     runtime = factory.runtime
     intake = runtime.intake(
-        project_id=uuid4(), spec_name="root", objective="x", requirements=(Requirement(key="R1", text="x"),),
-        acceptance_criteria=(AcceptanceCriterion(key="A1", text="x", requirement_keys=("R1",)),))
+        project_id=uuid4(),
+        spec_name="root",
+        objective="x",
+        requirements=(Requirement(key="R1", text="x"),),
+        acceptance_criteria=(
+            AcceptanceCriterion(key="A1", text="x", requirement_keys=("R1",)),
+        ),
+    )
     run_id = runtime.create(intake)
     spec_id = harness.initialize_root(runtime.ledger, run_id, intake)
     repository(runtime.repository, "v1")
@@ -119,6 +142,11 @@ def test_ac14_subprocess_deadline_respects_the_quiet_limit(tmp_path, monkeypatch
         return original(process, input=input, timeout=timeout)
 
     monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
-    context = ToolContext(run_id=run_id, spec_id=spec_id, actor=Actor.BUILDER, repository=runtime.repository)
+    context = ToolContext(
+        run_id=run_id,
+        spec_id=spec_id,
+        actor=Actor.BUILDER,
+        repository=runtime.repository,
+    )
     run(runtime.services(runtime.policy).engine, context, "fetch_git_tags")
     assert deadlines and all(item is not None and item <= 30 for item in deadlines)

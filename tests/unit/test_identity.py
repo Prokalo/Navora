@@ -34,9 +34,15 @@ def test_child_retry_and_event_correlation():
     assert child.project_id == root.project_id == project.project_id
     assert first.execution_id != retry.execution_id
     for execution in (first, retry):
-        assert execution.model_dump(exclude={"agent_id", "execution_id"}) == task.model_dump()
+        assert (
+            execution.model_dump(exclude={"agent_id", "execution_id"})
+            == task.model_dump()
+        )
         assert execution.agent_id == agent.agent_id
-    assert len({failure_event.event_id, completion_event.event_id, other_event.event_id}) == 3
+    assert (
+        len({failure_event.event_id, completion_event.event_id, other_event.event_id})
+        == 3
+    )
     for event, execution in (
         (failure_event, first),
         (completion_event, retry),
@@ -81,8 +87,15 @@ def test_only_parent_is_nullable_and_ids_are_required():
         with pytest.raises(ValidationError, match=field):
             InvocationEventIdentity.model_validate(ids | {field: None})
         with pytest.raises(ValidationError, match=field):
-            InvocationEventIdentity.model_validate({key: value for key, value in ids.items() if key != field})
-    assert InvocationEventIdentity.model_validate(ids | {"parent_spec_id": None}).parent_spec_id is None
+            InvocationEventIdentity.model_validate(
+                {key: value for key, value in ids.items() if key != field}
+            )
+    assert (
+        InvocationEventIdentity.model_validate(
+            ids | {"parent_spec_id": None}
+        ).parent_spec_id
+        is None
+    )
 
 
 def test_identity_is_frozen_and_rejects_self_parent():
@@ -92,7 +105,9 @@ def test_identity_is_frozen_and_rejects_self_parent():
         root.spec_id = uuid4()
 
     with pytest.raises(ValidationError, match="cannot be its own parent"):
-        SpecIdentity.model_validate(root.model_dump() | {"parent_spec_id": root.spec_id})
+        SpecIdentity.model_validate(
+            root.model_dump() | {"parent_spec_id": root.spec_id}
+        )
 
     with pytest.raises(ValidationError, match="extra"):
         SpecIdentity.model_validate(root.model_dump() | {"retry_count": 1})

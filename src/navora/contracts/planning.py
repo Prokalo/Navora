@@ -30,6 +30,7 @@ class PlannedTask(Record):
 
 class NormalizedPlan(Record):
     """Tasks or children in execution order."""
+
     spec_id: UUID4
     complexity: Complexity
     success_criteria: Texts = ()
@@ -39,7 +40,10 @@ class NormalizedPlan(Record):
 
 def _cover(entries, requirement_keys: Texts, criterion_keys: Texts) -> None:
     """Reference coverage only. Whether the work satisfies a requirement is a review question."""
-    for name, parent in (("requirement", requirement_keys), ("criterion", criterion_keys)):
+    for name, parent in (
+        ("requirement", requirement_keys),
+        ("criterion", criterion_keys),
+    ):
         used = {key for entry in entries for key in getattr(entry, f"{name}_keys")}
         if used - set(parent):
             raise PlanError(f"Plan references an unknown {name} key")
@@ -48,7 +52,11 @@ def _cover(entries, requirement_keys: Texts, criterion_keys: Texts) -> None:
 
 
 def normalize_plan(
-    plan: PlannerOutput | None, *, spec_id: UUID4, complexity: Complexity, requirement_keys: Texts,
+    plan: PlannerOutput | None,
+    *,
+    spec_id: UUID4,
+    complexity: Complexity,
+    requirement_keys: Texts,
     criterion_keys: Texts,
 ) -> NormalizedPlan:
     """L1 needs no plan, L2 plans tasks, L3 decomposes into L1/L2 children (its steps are ignored)."""
@@ -66,26 +74,42 @@ def normalize_plan(
             raise PlanError(str(error)) from None
         _cover(children, requirement_keys, criterion_keys)
         return NormalizedPlan(
-            spec_id=spec_id, complexity=complexity, success_criteria=plan.success_criteria, children=children,
+            spec_id=spec_id,
+            complexity=complexity,
+            success_criteria=plan.success_criteria,
+            children=children,
         )
     if plan.children:
         raise PlanError("Only L3 specifications are decomposed")
     if complexity == Complexity.L2:
-        if not plan.steps or not plan.success_criteria or any(not step.success_criteria for step in plan.steps):
+        if (
+            not plan.steps
+            or not plan.success_criteria
+            or any(not step.success_criteria for step in plan.steps)
+        ):
             raise PlanError("L2 requires executable tasks with success criteria")
         _cover(plan.steps, requirement_keys, criterion_keys)
     prerequisites = plan.prerequisites()
-    identities = {step.task_id: derive(spec_id, "task", step.task_id) for step in plan.steps}
+    identities = {
+        step.task_id: derive(spec_id, "task", step.task_id) for step in plan.steps
+    }
     by_id = {step.task_id: step for step in plan.steps}
     tasks = tuple(
         PlannedTask(
-            task_id=identities[key], proposal_id=key, task_name=by_id[key].task_name,
-            objective=by_id[key].objective, success_criteria=by_id[key].success_criteria,
+            task_id=identities[key],
+            proposal_id=key,
+            task_name=by_id[key].task_name,
+            objective=by_id[key].objective,
+            success_criteria=by_id[key].success_criteria,
             dependency_ids=tuple(identities[item] for item in prerequisites[key]),
-            requirement_keys=by_id[key].requirement_keys, criterion_keys=by_id[key].criterion_keys,
+            requirement_keys=by_id[key].requirement_keys,
+            criterion_keys=by_id[key].criterion_keys,
         )
         for key in stable_order(by_id, prerequisites)
     )
     return NormalizedPlan(
-        spec_id=spec_id, complexity=complexity, success_criteria=plan.success_criteria, tasks=tasks,
+        spec_id=spec_id,
+        complexity=complexity,
+        success_criteria=plan.success_criteria,
+        tasks=tasks,
     )

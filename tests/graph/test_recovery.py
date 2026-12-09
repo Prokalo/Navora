@@ -2,14 +2,21 @@ import sqlite3
 from collections import Counter
 
 import pytest
-
 from factory import THREE, Factory
+
 from navora.contracts.state import Status
 from navora.graph.recovery import ReconciliationBlocked, RunLocked, run_lock
 from navora.ledger.store import IntegrityFailure
 
-MUTATIONS = {"run_tests", "run_targeted_test", "merge_child", "push_branch", "create_pull_request",
-             "merge_pull_request", "deploy"}
+MUTATIONS = {
+    "run_tests",
+    "run_targeted_test",
+    "merge_child",
+    "push_branch",
+    "create_pull_request",
+    "merge_pull_request",
+    "deploy",
+}
 
 
 class Crash(BaseException):
@@ -27,12 +34,25 @@ class CrashAt:
 
 
 SCENARIOS = {
-    "l2_rework": {"score": 60, "scripts": {"review:root": [False], "tests:root": [False]}},
-    "l3_diagnosis": {"score": 90, "children": THREE[:2], "scripts": {
-        "integration:api": [False], "diagnose": [{"failures": [["api"]]}]}},
+    "l2_rework": {
+        "score": 60,
+        "scripts": {"review:root": [False], "tests:root": [False]},
+    },
+    "l3_diagnosis": {
+        "score": 90,
+        "children": THREE[:2],
+        "scripts": {"integration:api": [False], "diagnose": [{"failures": [["api"]]}]},
+    },
     # `db` is reworked; `api` fails revalidation and is reworked; `ui` is revalidated.
-    "l3_revalidation": {"score": 90, "children": THREE, "scripts": {
-        "integration:ui": [False], "diagnose": [{"failures": [["db"]]}], "tests:api": [True, False]}},
+    "l3_revalidation": {
+        "score": 90,
+        "children": THREE,
+        "scripts": {
+            "integration:ui": [False],
+            "diagnose": [{"failures": [["db"]]}],
+            "tests:api": [True, False],
+        },
+    },
 }
 
 
@@ -43,7 +63,9 @@ def drive(factory, crash=None):
         try:
             if outcome is None:
                 run_ids = factory.runtime.ledger.run_ids()
-                outcome = factory.runtime.resume(run_ids[0]) if run_ids else factory.start()
+                outcome = (
+                    factory.runtime.resume(run_ids[0]) if run_ids else factory.start()
+                )
             else:
                 outcome = factory.reply(outcome)
         except Crash:
@@ -56,10 +78,16 @@ def summary(factory, outcome):
     state = factory.state(outcome)
     return {
         "status": outcome.status,
-        "retries": sorted((spec.spec_name, spec.retries_used) for spec in state.specs.values()),
-        "attempts": sorted((state.spec(item.spec_id).spec_name, item.number, item.status.value)
-                           for item in state.attempts.values()),
-        "effects": Counter(item for item in factory.world.performed if item.split(":")[0] in MUTATIONS),
+        "retries": sorted(
+            (spec.spec_name, spec.retries_used) for spec in state.specs.values()
+        ),
+        "attempts": sorted(
+            (state.spec(item.spec_id).spec_name, item.number, item.status.value)
+            for item in state.attempts.values()
+        ),
+        "effects": Counter(
+            item for item in factory.world.performed if item.split(":")[0] in MUTATIONS
+        ),
         "decisions": len(state.decisions),
         "reservations": len(state.reservations),
         "integrations": len(state.integrations),
@@ -76,7 +104,13 @@ def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario):
     expected = summary(baseline, drive(baseline))
     assert expected["status"] == Status.COMPLETED
     kinds = {point.split(":")[0] for point in counter.seen}
-    assert kinds == {"before_execution", "after_effect", "after_result", "after_model", "before_checkpoint"}
+    assert kinds == {
+        "before_execution",
+        "after_effect",
+        "after_result",
+        "after_model",
+        "before_checkpoint",
+    }
     assert max(expected["effects"].values()) >= 1
 
     for number, point in enumerate(counter.seen, start=1):
@@ -92,8 +126,12 @@ def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario):
 
 
 def test_state_rebuilds_from_events_alone(tmp_path):
-    factory = Factory(tmp_path, score=90, children=THREE, scripts={
-        "integration:ui": [False], "diagnose": [{"failures": [["api"]]}]})
+    factory = Factory(
+        tmp_path,
+        score=90,
+        children=THREE,
+        scripts={"integration:ui": [False], "diagnose": [{"failures": [["api"]]}]},
+    )
     done = factory.finish(factory.start())
     expected = factory.state(done)
     with sqlite3.connect(factory.runtime.ledger.path) as db:
@@ -105,8 +143,15 @@ def test_state_rebuilds_from_events_alone(tmp_path):
     assert factory.runtime.reconcile(done.run_id).projection_rebuilt
     # Reconciliation appends only its own audit event.
     ignored = {"cursor", "run"}
-    assert factory.state(done).model_dump(exclude=ignored) == expected.model_dump(exclude=ignored)
-    assert expected.attempts and expected.readiness and expected.reservations and expected.decisions
+    assert factory.state(done).model_dump(exclude=ignored) == expected.model_dump(
+        exclude=ignored
+    )
+    assert (
+        expected.attempts
+        and expected.readiness
+        and expected.reservations
+        and expected.decisions
+    )
     assert expected.operations and expected.integrations and expected.config_version
 
 
@@ -114,7 +159,10 @@ def test_ledger_and_checkpoints_share_one_database(tmp_path):
     factory = Factory(tmp_path)
     factory.start()
     with sqlite3.connect(tmp_path / "navora.db") as db:
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        tables = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert {"event_log", "projections", "evidence", "checkpoints", "writes"} <= tables
 
@@ -167,7 +215,9 @@ def test_unverifiable_merge_pauses_instead_of_repeating(tmp_path):
     with pytest.raises(Crash):
         factory.reply(waiting)
     factory.world.perform = original
-    factory.world.verify = lambda name, context, arguments: None  # reality cannot be established
+    factory.world.verify = (
+        lambda name, context, arguments: None
+    )  # reality cannot be established
     outcome = factory.restart().resume(waiting.run_id)
     assert outcome.status == Status.PAUSED
     assert factory.restart().resume(waiting.run_id).status == Status.PAUSED
@@ -177,7 +227,10 @@ def test_unverifiable_merge_pauses_instead_of_repeating(tmp_path):
 def test_only_one_executor_may_own_a_run(tmp_path):
     factory = Factory(tmp_path)
     waiting = factory.start()
-    with run_lock(factory.runtime.ledger.path, waiting.run_id), pytest.raises(RunLocked):
+    with (
+        run_lock(factory.runtime.ledger.path, waiting.run_id),
+        pytest.raises(RunLocked),
+    ):
         factory.runtime.resume(waiting.run_id)
 
 
@@ -185,8 +238,16 @@ def test_a_run_keeps_its_pinned_configuration(tmp_path):
     factory = Factory(tmp_path)
     waiting = factory.start()
     factory.restart().policy = factory.runtime.policy.restrict(max_steps=1)
-    assert factory.runtime.pinned_policy(waiting.run_id).factory.execution_defaults.max_steps == 10
-    assert factory.finish(factory.runtime.resume(waiting.run_id)).status == Status.COMPLETED
+    assert (
+        factory.runtime.pinned_policy(
+            waiting.run_id
+        ).factory.execution_defaults.max_steps
+        == 10
+    )
+    assert (
+        factory.finish(factory.runtime.resume(waiting.run_id)).status
+        == Status.COMPLETED
+    )
 
 
 def test_startup_recovers_only_unfinished_runs(tmp_path):

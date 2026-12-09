@@ -15,7 +15,13 @@ from navora.config import ConfigurationError
 from navora.contracts.identity import ProjectIdentity, RunIdentity, SpecIdentity
 from navora.contracts.intake import ContextRef, SpecIntake, authorize_intake
 from navora.contracts.state import (
-    AcceptanceCriterion, ErrorCategory, ExecutionError, Record, Requirement, Status, TERMINAL,
+    TERMINAL,
+    AcceptanceCriterion,
+    ErrorCategory,
+    ExecutionError,
+    Record,
+    Requirement,
+    Status,
 )
 from navora.graph.agent import AgentGraph
 from navora.graph.master import MasterGraph
@@ -31,7 +37,6 @@ from navora.tools.contracts import ToolRegistry, load_revocations
 from navora.tools.engine import ToolEngine, ToolHold
 from navora.tools.git_tags import fetch_git_tags
 from navora.tools.retrieval import retrieval_tools
-
 
 logger = logging.getLogger(__name__)
 
@@ -57,21 +62,44 @@ class RunOutcome(Record):
 
 class Runtime:
     def __init__(
-        self, *, database: Path, repository: Path, workspaces: Path, policy: Policy, model: ModelAdapter,
-        backend: Backend, transport: Transport, protected_paths: tuple[Path, ...] = (),
-        clock: Callable[[], datetime] = lambda: datetime.now(UTC), monotonic: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep, crash: Callable[[str], None] = lambda point: None,
-        repository_ref: str = "repository:assigned", revocations: Path = OWNER_REVOCATIONS,
+        self,
+        *,
+        database: Path,
+        repository: Path,
+        workspaces: Path,
+        policy: Policy,
+        model: ModelAdapter,
+        backend: Backend,
+        transport: Transport,
+        protected_paths: tuple[Path, ...] = (),
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        crash: Callable[[str], None] = lambda point: None,
+        repository_ref: str = "repository:assigned",
+        revocations: Path = OWNER_REVOCATIONS,
     ):
         self.repository_ref = repository_ref
         if not Path(revocations).is_absolute():
             raise ConfigurationError("The revocation source must be an absolute path")
-        self.revocations = Path(revocations)  # read through any symlink at every dispatch
+        self.revocations = Path(
+            revocations
+        )  # read through any symlink at every dispatch
         self.ledger = Ledger(database, clock=clock)
         self.repository, self.workspaces = Path(repository), Path(workspaces)
-        self.policy, self.model, self.backend, self.transport = policy, model, backend, transport
+        self.policy, self.model, self.backend, self.transport = (
+            policy,
+            model,
+            backend,
+            transport,
+        )
         self.checkpointer = self._saver(self.ledger.path)
-        self.protected_paths, self.monotonic, self.sleep, self.crash = protected_paths, monotonic, sleep, crash
+        self.protected_paths, self.monotonic, self.sleep, self.crash = (
+            protected_paths,
+            monotonic,
+            sleep,
+            crash,
+        )
 
     @staticmethod
     def _saver(database: Path) -> SqliteSaver:
@@ -85,26 +113,51 @@ class Runtime:
     def services(self, policy: Policy, pins: dict | None = None) -> Services:
         notifier = Notifier(self.ledger, self.transport)
         limits = policy.tools.timeouts.read_only
-        registry = ToolRegistry((
-            # `git tag` reports no progress, so the quiet limit is the deadline.
-            fetch_git_tags(limits.inactivity_seconds or limits.absolute_seconds), *retrieval_tools(self.ledger),
-            *workflow_tools(self.backend),
-        ))
+        registry = ToolRegistry(
+            (
+                # `git tag` reports no progress, so the quiet limit is the deadline.
+                fetch_git_tags(limits.inactivity_seconds or limits.absolute_seconds),
+                *retrieval_tools(self.ledger),
+                *workflow_tools(self.backend),
+            )
+        )
         engine = ToolEngine(
-            self.ledger, registry, policy, protected_paths=(*self.protected_paths, self.revocations),
-            sleep=self.sleep, crash=self.crash, monotonic=self.monotonic, alert=notifier, pins=pins,
-            revocations=lambda: load_revocations(self.revocations), repository=self.repository,
+            self.ledger,
+            registry,
+            policy,
+            protected_paths=(*self.protected_paths, self.revocations),
+            sleep=self.sleep,
+            crash=self.crash,
+            monotonic=self.monotonic,
+            alert=notifier,
+            pins=pins,
+            revocations=lambda: load_revocations(self.revocations),
+            repository=self.repository,
             workspaces=self.workspaces,
             sandbox=True,  # simulated: every controlled-execution binding is a mock
         )
         agents = AgentGraph(
-            self.ledger, engine, self.model, policy, repository=self.repository, alert=notifier, sleep=self.sleep,
-            crash=self.crash, monotonic=self.monotonic,
+            self.ledger,
+            engine,
+            self.model,
+            policy,
+            repository=self.repository,
+            alert=notifier,
+            sleep=self.sleep,
+            crash=self.crash,
+            monotonic=self.monotonic,
         )
         return Services(
-            ledger=self.ledger, policy=policy, engine=engine, agents=agents,
-            retries=RetryEngine(self.ledger, policy), gate=HumanGate(self.ledger, policy, notifier),
-            notifier=notifier, repository=self.repository, workspaces=self.workspaces, crash=self.crash,
+            ledger=self.ledger,
+            policy=policy,
+            engine=engine,
+            agents=agents,
+            retries=RetryEngine(self.ledger, policy),
+            gate=HumanGate(self.ledger, policy, notifier),
+            notifier=notifier,
+            repository=self.repository,
+            workspaces=self.workspaces,
+            crash=self.crash,
         )
 
     def pinned_policy(self, run_id: UUID) -> Policy:
@@ -112,43 +165,70 @@ class Runtime:
         state = self.ledger.state(run_id)
         policy = Policy.model_validate(state.config)
         if policy.version != state.config_version:
-            raise ConfigurationError("Pinned configuration does not match its recorded version")
+            raise ConfigurationError(
+                "Pinned configuration does not match its recorded version"
+            )
         return policy
 
     def run_services(self, run_id: UUID) -> Services:
         """Services bound to what the run pinned: its configuration and its tool versions."""
         policy = self.pinned_policy(run_id)
         # Runs created before T14 recorded no tool pins and bind by their configuration.
-        return self.services(policy, self.ledger.find(run_id, "config.pinned", "config").data.get("tools"))
+        return self.services(
+            policy,
+            self.ledger.find(run_id, "config.pinned", "config").data.get("tools"),
+        )
 
     def intake(
-        self, *, project_id: UUID, spec_name: str, objective: str, requirements: tuple[Requirement, ...],
-        acceptance_criteria: tuple[AcceptanceCriterion, ...], constraints: tuple[str, ...] = (),
+        self,
+        *,
+        project_id: UUID,
+        spec_name: str,
+        objective: str,
+        requirements: tuple[Requirement, ...],
+        acceptance_criteria: tuple[AcceptanceCriterion, ...],
+        constraints: tuple[str, ...] = (),
         project_context: tuple[ContextRef, ...] = (),
     ) -> SpecIntake:
         """Issue identity, repository and policy references before anything is classified."""
         run = RunIdentity.start(ProjectIdentity(project_id=project_id))
         return SpecIntake(
-            identity=SpecIdentity.root(run), spec_name=spec_name, objective=objective, requirements=requirements,
-            acceptance_criteria=acceptance_criteria, constraints=constraints, project_context=project_context,
-            repository_ref=self.repository_ref, config_ref=self.policy.version, created_at=self.ledger.clock(),
+            identity=SpecIdentity.root(run),
+            spec_name=spec_name,
+            objective=objective,
+            requirements=requirements,
+            acceptance_criteria=acceptance_criteria,
+            constraints=constraints,
+            project_context=project_context,
+            repository_ref=self.repository_ref,
+            config_ref=self.policy.version,
+            created_at=self.ledger.clock(),
         )
 
     def create(self, intake: SpecIntake) -> UUID:
         intake = authorize_intake(
-            intake, repository_refs=frozenset({self.repository_ref}), config_ref=self.policy.version,
+            intake,
+            repository_refs=frozenset({self.repository_ref}),
+            config_ref=self.policy.version,
         )
         run_id = intake.identity.run_id
         # Building the registry first makes a bad tool selection fail before the run exists.
         registry = self.services(self.policy).engine.registry
         self.ledger.record(
-            run_id, "run.created", "run", {"project_id": intake.identity.project_id, "intake": intake},
+            run_id,
+            "run.created",
+            "run",
+            {"project_id": intake.identity.project_id, "intake": intake},
         )
         self.ledger.record(
-            run_id, "config.pinned", "config",
+            run_id,
+            "config.pinned",
+            "config",
             {
-                "version": self.policy.version, "config": self.policy.model_dump(mode="json"),
-                "registry": registry.digest, "tools": registry.pins,
+                "version": self.policy.version,
+                "config": self.policy.model_dump(mode="json"),
+                "registry": registry.digest,
+                "tools": registry.pins,
             },
         )
         return run_id
@@ -171,8 +251,11 @@ class Runtime:
             self.graph(run_id).graph.invoke(value, self._config(run_id))
         except ToolHold as held:
             self.run_services(run_id).notifier(
-                run_id=run_id, spec_id=self.ledger.state(run_id).run.root_spec_id, kind="run.held",
-                dedup_key=f"held:{held.error.code}:{held.operation_id}", message=held.error.message,
+                run_id=run_id,
+                spec_id=self.ledger.state(run_id).run.root_spec_id,
+                kind="run.held",
+                dedup_key=f"held:{held.error.code}:{held.operation_id}",
+                message=held.error.message,
             )
             return RunOutcome(run_id=run_id, status=Status.BLOCKED, error=held.error)
         return self.outcome(run_id)
@@ -182,11 +265,15 @@ class Runtime:
         pending = None
         if snapshot.interrupts:
             pending = PendingDecision.model_validate(snapshot.interrupts[0].value)
-        return RunOutcome(run_id=run_id, status=self.ledger.state(run_id).run.status, pending=pending)
+        return RunOutcome(
+            run_id=run_id, status=self.ledger.state(run_id).run.status, pending=pending
+        )
 
     def reconcile(self, run_id: UUID) -> ReconciliationReport:
         return reconcile(
-            self.ledger, self.checkpointer, run_id,
+            self.ledger,
+            self.checkpointer,
+            run_id,
             lambda: self.run_services(run_id).engine,
         )
 
@@ -203,15 +290,26 @@ class Runtime:
             key = f"unresolved:{report.unresolved[0]}"
             # A cancelled run stays cancelled. Each pause of an operation is announced once.
             if state.run.status not in TERMINAL and state.run.status != Status.PAUSED:
-                services.run_status(run_id, Status.PAUSED, f"{key}:{self.ledger.head(run_id)}", "Uncertain side effect")
+                services.run_status(
+                    run_id,
+                    Status.PAUSED,
+                    f"{key}:{self.ledger.head(run_id)}",
+                    "Uncertain side effect",
+                )
             pauses = sum(
-                item.type == "run.transitioned" and item.key.startswith(f"{key}:") for item in self.ledger.events(run_id)
+                item.type == "run.transitioned" and item.key.startswith(f"{key}:")
+                for item in self.ledger.events(run_id)
             )
             services.notifier(
-                run_id=run_id, spec_id=state.run.root_spec_id, kind="run.halted", dedup_key=f"{key}:{pauses}",
+                run_id=run_id,
+                spec_id=state.run.root_spec_id,
+                kind="run.halted",
+                dedup_key=f"{key}:{pauses}",
                 message="An external effect could not be verified",
             )
-            return RunOutcome(run_id=run_id, status=self.ledger.state(run_id).run.status)
+            return RunOutcome(
+                run_id=run_id, status=self.ledger.state(run_id).run.status
+            )
         snapshot = self.graph(run_id).graph.get_state(self._config(run_id))
         if state.run.status in TERMINAL:
             return self.outcome(run_id)
@@ -228,9 +326,15 @@ class Runtime:
         """Every effect is verified now. A pause with any other cause is left alone."""
         if self.ledger.state(run_id).run.status != Status.PAUSED:
             return
-        moves = [item for item in self.ledger.events(run_id) if item.type == "run.transitioned"]
+        moves = [
+            item
+            for item in self.ledger.events(run_id)
+            if item.type == "run.transitioned"
+        ]
         if moves[-1].key.startswith("unresolved:"):
-            self.run_services(run_id).run_status(run_id, Status.RUNNING, f"verified:{self.ledger.head(run_id)}")
+            self.run_services(run_id).run_status(
+                run_id, Status.RUNNING, f"verified:{self.ledger.head(run_id)}"
+            )
 
     def reply(self, reply: HumanReply) -> RunOutcome:
         """Validate and persist the decision first, then wake the graph."""
@@ -246,9 +350,14 @@ class Runtime:
             try:
                 state = self.ledger.state(run_id)
                 # A finished run can still owe the verification of a dispatched effect.
-                if state.run is None or state.run.status not in TERMINAL or any(map(unsettled, state.operations.values())):
+                if (
+                    state.run is None
+                    or state.run.status not in TERMINAL
+                    or any(map(unsettled, state.operations.values()))
+                ):
                     outcomes.append(self.resume(run_id))
-            except Exception as failure:
+            # A failed resume is isolated to this run.
+            except Exception as failure:  # noqa: BLE001
                 outcomes.append(self._unrecovered(run_id, failure))
         return tuple(outcomes)
 
@@ -257,9 +366,13 @@ class Runtime:
         # Only our own messages are known to be free of stored values.
         known = isinstance(failure, PersistenceFailure | ConfigurationError)
         error = ExecutionError(
-            code="recovery_failed", message=str(failure) if known else type(failure).__name__,
-            kind=ErrorCategory.PERSISTENCE_FAILURE if isinstance(failure, PersistenceFailure)
-            else ErrorCategory.UNEXPECTED_FAILURE,
+            code="recovery_failed",
+            message=str(failure) if known else type(failure).__name__,
+            kind=(
+                ErrorCategory.PERSISTENCE_FAILURE
+                if isinstance(failure, PersistenceFailure)
+                else ErrorCategory.UNEXPECTED_FAILURE
+            ),
         )
         logger.error("Run %s was not recovered: %s", run_id, error.message)
         return RunOutcome(run_id=run_id, status=Status.BLOCKED, error=error)

@@ -9,7 +9,13 @@ from navora.config import NonEmptyString
 from navora.contracts.execution import SpecReadinessState
 from navora.contracts.identity import AttemptIdentity, ExecutionIdentity
 from navora.contracts.state import (
-    AcceptanceCriterion, Complexity, ExecutionError, Record, Role, SpecState, Status,
+    AcceptanceCriterion,
+    Complexity,
+    ExecutionError,
+    Record,
+    Role,
+    SpecState,
+    Status,
 )
 
 type Texts = tuple[NonEmptyString, ...]
@@ -34,12 +40,22 @@ class SpecExecutionRequest(Record):
 
     @model_validator(mode="after")
     def validate_request(self) -> Self:
-        if (self.identity.spec_id, self.identity.parent_spec_id) != (self.spec.spec_id, self.spec.parent_spec_id):
+        if (self.identity.spec_id, self.identity.parent_spec_id) != (
+            self.spec.spec_id,
+            self.spec.parent_spec_id,
+        ):
             raise ValueError("Identity does not match the specification")
-        if (self.entry_mode == EntryMode.REWORK) != (self.authorization_ref is not None):
+        if (self.entry_mode == EntryMode.REWORK) != (
+            self.authorization_ref is not None
+        ):
             raise ValueError("Rework, and only rework, carries an authorization")
-        if self.entry_mode == EntryMode.INITIAL and self.spec.complexity == Complexity.L3:
-            raise ValueError("An L3 specification is decomposed, not executed as a leaf")
+        if (
+            self.entry_mode == EntryMode.INITIAL
+            and self.spec.complexity == Complexity.L3
+        ):
+            raise ValueError(
+                "An L3 specification is decomposed, not executed as a leaf"
+            )
         return self
 
 
@@ -60,17 +76,27 @@ class SpecExecutionResult(Record):
         if self.status in {Status.PENDING, Status.RUNNING, Status.RETRYING}:
             raise ValueError("A result reports a settled or held outcome")
         if self.status == Status.COMPLETED:
-            if self.error is not None or not self.test_evidence_refs or self.commit_sha is None:
-                raise ValueError("Success requires a commit, test evidence and no error")
+            if (
+                self.error is not None
+                or not self.test_evidence_refs
+                or self.commit_sha is None
+            ):
+                raise ValueError(
+                    "Success requires a commit, test evidence and no error"
+                )
         else:
             if self.readiness is not None:
                 raise ValueError("Unsuccessful work cannot advertise readiness")
             if self.error is None and self.decision_ref is None:
                 raise ValueError("An unsuccessful result explains itself")
         if self.readiness is not None and (
-            not self.readiness.ready or (
-                self.readiness.spec_id, self.readiness.attempt_id, self.readiness.commit_sha,
-            ) != (self.identity.spec_id, self.identity.attempt_id, self.commit_sha)
+            not self.readiness.ready
+            or (
+                self.readiness.spec_id,
+                self.readiness.attempt_id,
+                self.readiness.commit_sha,
+            )
+            != (self.identity.spec_id, self.identity.attempt_id, self.commit_sha)
         ):
             raise ValueError("Readiness does not describe this attempt")
         return self
@@ -78,7 +104,10 @@ class SpecExecutionResult(Record):
 
 class InvocationBinding(Record):
     """Trusted context for one `AgentInput`, which itself carries no attempt."""
+
     identity: ExecutionIdentity
     role: Role
     config_ref: NonEmptyString
-    attempt_id: UUID4 | None = None  # absent before classification and for parent-level work
+    attempt_id: UUID4 | None = (
+        None  # absent before classification and for parent-level work
+    )

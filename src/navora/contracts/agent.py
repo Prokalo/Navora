@@ -9,7 +9,15 @@ from pydantic import UUID4, Field, model_validator
 from navora.config import AgentConfig, NonEmptyString
 from navora.contracts.identity import ExecutionIdentity
 from navora.contracts.state import (
-    AcceptanceCriterion, Complexity, ExecutionError, Metrics, Record, Requirement, Role, Status, TaskStep,
+    AcceptanceCriterion,
+    Complexity,
+    ExecutionError,
+    Metrics,
+    Record,
+    Requirement,
+    Role,
+    Status,
+    TaskStep,
     stable_order,
 )
 
@@ -26,7 +34,9 @@ class OrchestratorInput(Record):
 
 class OrchestratorOutput(Record):
     complexity_level: Complexity
-    complexity_score: Annotated[float, Field(strict=True, ge=0, le=100, allow_inf_nan=False)]
+    complexity_score: Annotated[
+        float, Field(strict=True, ge=0, le=100, allow_inf_nan=False)
+    ]
     risk_assessment: NonEmptyString
     execution_strategy: NonEmptyString
 
@@ -51,6 +61,7 @@ class FailureOrigin(StrEnum):
 
 class Hypothesis(Record):
     """A proposed failure attribution. Python verifies it before anything acts on it."""
+
     origin: FailureOrigin
     root_cause: NonEmptyString
     affected_spec_ids: tuple[UUID4, ...] = ()
@@ -84,6 +95,7 @@ class TaskDependency(Record):
 
 class ChildProposal(Record):
     """An L3 decomposition entry. Python assigns the specification identity."""
+
     key: NonEmptyString
     spec_name: NonEmptyString
     specification: NonEmptyString
@@ -108,8 +120,10 @@ class PlannerOutput(Record):
         if any(not set(step.dependency_ids) <= ids for step in self.steps):
             raise ValueError("Task step dependency references an unknown step")
         if any(
-            edge.task_id not in ids or edge.prerequisite_id not in ids
-            or edge.task_id == edge.prerequisite_id for edge in self.dependencies
+            edge.task_id not in ids
+            or edge.prerequisite_id not in ids
+            or edge.task_id == edge.prerequisite_id
+            for edge in self.dependencies
         ):
             raise ValueError("Invalid task dependency")
         stable_order((step.task_id for step in self.steps), self.prerequisites())
@@ -121,14 +135,21 @@ class PlannerOutput(Record):
         An entirely empty representation counts as omitted, which survives JSON
         round trips. When both are supplied they must describe the same edges.
         """
-        inline = [(step.task_id, item) for step in self.steps for item in step.dependency_ids]
+        inline = [
+            (step.task_id, item) for step in self.steps for item in step.dependency_ids
+        ]
         listed = [(edge.task_id, edge.prerequisite_id) for edge in self.dependencies]
         if any(len(set(edges)) != len(edges) for edges in (inline, listed)):
             raise ValueError("Duplicate task dependency")
         if inline and listed and set(inline) != set(listed):
             raise ValueError("Step dependencies contradict the dependency list")
         edges = inline or listed
-        return {step.task_id: tuple(required for task, required in edges if task == step.task_id) for step in self.steps}
+        return {
+            step.task_id: tuple(
+                required for task, required in edges if task == step.task_id
+            )
+            for step in self.steps
+        }
 
 
 class Severity(StrEnum):
@@ -168,7 +189,9 @@ class ReviewerOutput(Record):
     @property
     def passed(self) -> bool:
         """A claimed approval cannot override its own blocker."""
-        return self.approved and not any(item.severity == Severity.BLOCKER for item in self.critique)
+        return self.approved and not any(
+            item.severity == Severity.BLOCKER for item in self.critique
+        )
 
 
 type RoleInput = OrchestratorInput | ResearcherInput | PlannerInput | BuilderInput | ReviewerInput
@@ -198,7 +221,8 @@ class AgentInput(Record):
     @model_validator(mode="after")
     def validate_role(self) -> Self:
         if not isinstance(self.payload, ROLE_SCHEMAS[self.role][0]):
-            raise ValueError("Input payload must match agent role")
+            # Pydantic wraps ValueError in ValidationError for callers.
+            raise ValueError("Input payload must match agent role")  # noqa: TRY004
         return self
 
 
@@ -213,15 +237,21 @@ class AgentResult(Record):
     @model_validator(mode="after")
     def validate_outcome(self) -> Self:
         if self.status == Status.COMPLETED:
-            if self.error is not None or not isinstance(self.output, ROLE_SCHEMAS[self.role][1]):
-                raise ValueError("Completed invocation requires matching output and no error")
+            if self.error is not None or not isinstance(
+                self.output, ROLE_SCHEMAS[self.role][1]
+            ):
+                raise ValueError(
+                    "Completed invocation requires matching output and no error"
+                )
         elif self.status in {Status.FAILED, Status.PAUSED, Status.CANCELLED}:
             if self.output is not None or self.error is None:
                 raise ValueError("Unsuccessful invocation requires a structured error")
             if self.status == Status.PAUSED and self.error.kind != "interrupted":
                 raise ValueError("Paused invocation requires an interruption")
         else:
-            raise ValueError("Invocation result requires a final or interrupted outcome")
+            raise ValueError(
+                "Invocation result requires a final or interrupted outcome"
+            )
         return self
 
     def validate_for(self, request: AgentInput) -> Self:

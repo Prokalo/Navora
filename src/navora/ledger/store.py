@@ -88,36 +88,59 @@ class Ledger:
             finally:
                 db.close()
         except sqlite3.Error as error:
-            raise PersistenceFailure(f"Ledger storage failed: {type(error).__name__}") from error
+            raise PersistenceFailure(
+                f"Ledger storage failed: {type(error).__name__}"
+            ) from error
 
     def record(
-        self, run_id: UUID, event_type: str, key: str, data: Mapping | None = None, *,
-        spec_id: UUID | None = None, operation_id: UUID | None = None, causation_id: UUID | None = None,
+        self,
+        run_id: UUID,
+        event_type: str,
+        key: str,
+        data: Mapping | None = None,
+        *,
+        spec_id: UUID | None = None,
+        operation_id: UUID | None = None,
+        causation_id: UUID | None = None,
         evidence: tuple = (),
     ) -> LedgerEvent:
         """Append a fact once. `(run, type, key)` names the fact, so replay is a no-op."""
         event_id = derive(run_id, event_type, key)
         data = redact(plain(data or {}))
         with self._connect(write=True) as db:
-            row = db.execute("SELECT event FROM event_log WHERE event_id=?", (str(event_id),)).fetchone()
+            row = db.execute(
+                "SELECT event FROM event_log WHERE event_id=?", (str(event_id),)
+            ).fetchone()
             if row:
                 existing = LedgerEvent.model_validate_json(row[0])
                 if canonical(existing.data) != canonical(data):
-                    raise LedgerConflict(f"{event_type} {key} already recorded with different content")
+                    raise LedgerConflict(
+                        f"{event_type} {key} already recorded with different content"
+                    )
                 return existing
             state = self._projection(db, run_id)
             head = db.execute(
-                "SELECT event FROM event_log WHERE run_id=? ORDER BY sequence DESC LIMIT 1", (str(run_id),),
+                "SELECT event FROM event_log WHERE run_id=? ORDER BY sequence DESC LIMIT 1",
+                (str(run_id),),
             ).fetchone()
             previous = LedgerEvent.model_validate_json(head[0]) if head else None
             if state.cursor != (previous.sequence if previous else 0):
-                raise IntegrityFailure("Projection is out of step with the event log; reconcile first")
+                raise IntegrityFailure(
+                    "Projection is out of step with the event log; reconcile first"
+                )
             body = {
-                "event_id": str(event_id), "run_id": str(run_id), "sequence": state.cursor + 1,
-                "type": event_type, "schema_version": RULES_VERSION,
+                "event_id": str(event_id),
+                "run_id": str(run_id),
+                "sequence": state.cursor + 1,
+                "type": event_type,
+                "schema_version": RULES_VERSION,
                 "timestamp": self.clock().astimezone(UTC).isoformat(),
-                "key": key, "spec_id": plain(spec_id), "operation_id": plain(operation_id),
-                "causation_id": plain(causation_id), "config_version": state.config_version, "data": data,
+                "key": key,
+                "spec_id": plain(spec_id),
+                "operation_id": plain(operation_id),
+                "causation_id": plain(causation_id),
+                "config_version": state.config_version,
+                "data": data,
                 "previous_hash": previous.hash if previous else "",
                 "evidence_refs": [evidence_ref(value) for value in evidence],
             }
@@ -138,21 +161,31 @@ class Ledger:
 
     @staticmethod
     def _hash(body: dict) -> str:
-        payload = {key: value for key, value in body.items() if key not in {"hash", "timestamp"}}
+        payload = {
+            key: value
+            for key, value in body.items()
+            if key not in {"hash", "timestamp"}
+        }
         payload["timestamp"] = datetime.fromisoformat(body["timestamp"]).timestamp()
         return sha256(canonical(payload).encode()).hexdigest()
 
     @staticmethod
     def _projection(db: sqlite3.Connection, run_id: UUID) -> RunProjection:
-        row = db.execute("SELECT state FROM projections WHERE run_id=?", (str(run_id),)).fetchone()
+        row = db.execute(
+            "SELECT state FROM projections WHERE run_id=?", (str(run_id),)
+        ).fetchone()
         try:
             return RunProjection.model_validate_json(row[0]) if row else RunProjection()
         except ValidationError:
             # Written by another schema, or damaged. The log is the truth; `rebuild` is explicit.
-            raise IntegrityFailure("Stored projection does not match this schema; rebuild it from the log") from None
+            raise IntegrityFailure(
+                "Stored projection does not match this schema; rebuild it from the log"
+            ) from None
 
     @staticmethod
-    def _store_projection(db: sqlite3.Connection, run_id: UUID, state: RunProjection) -> None:
+    def _store_projection(
+        db: sqlite3.Connection, run_id: UUID, state: RunProjection
+    ) -> None:
         db.execute(
             "INSERT INTO projections VALUES (?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET "
             "cursor=excluded.cursor, state=excluded.state",
@@ -166,37 +199,46 @@ class Ledger:
     def projected_cursor(self, run_id: UUID) -> int:
         """How far the stored state claims to have read, even if it can no longer be decoded."""
         with self._connect() as db:
-            row = db.execute("SELECT cursor FROM projections WHERE run_id=?", (str(run_id),)).fetchone()
+            row = db.execute(
+                "SELECT cursor FROM projections WHERE run_id=?", (str(run_id),)
+            ).fetchone()
         return row[0] if row else 0
 
     def head(self, run_id: UUID) -> int:
         with self._connect() as db:
             return db.execute(
-                "SELECT COALESCE(MAX(sequence), 0) FROM event_log WHERE run_id=?", (str(run_id),),
+                "SELECT COALESCE(MAX(sequence), 0) FROM event_log WHERE run_id=?",
+                (str(run_id),),
             ).fetchone()[0]
 
     def events(self, run_id: UUID, *, after: int = 0) -> tuple[LedgerEvent, ...]:
         with self._connect() as db:
             rows = db.execute(
-                "SELECT event FROM event_log WHERE run_id=? AND sequence>? ORDER BY sequence", (str(run_id), after),
+                "SELECT event FROM event_log WHERE run_id=? AND sequence>? ORDER BY sequence",
+                (str(run_id), after),
             ).fetchall()
         return tuple(LedgerEvent.model_validate_json(row[0]) for row in rows)
 
     def find(self, run_id: UUID, event_type: str, key: str) -> LedgerEvent | None:
         with self._connect() as db:
             row = db.execute(
-                "SELECT event FROM event_log WHERE event_id=?", (str(derive(run_id, event_type, key)),),
+                "SELECT event FROM event_log WHERE event_id=?",
+                (str(derive(run_id, event_type, key)),),
             ).fetchone()
         return LedgerEvent.model_validate_json(row[0]) if row else None
 
     def run_ids(self) -> tuple[UUID, ...]:
         with self._connect() as db:
-            rows = db.execute("SELECT DISTINCT run_id FROM event_log ORDER BY run_id").fetchall()
+            rows = db.execute(
+                "SELECT DISTINCT run_id FROM event_log ORDER BY run_id"
+            ).fetchall()
         return tuple(UUID(row[0]) for row in rows)
 
     def evidence(self, ref: str) -> JsonValue:
         with self._connect() as db:
-            row = db.execute("SELECT content FROM evidence WHERE ref=?", (ref,)).fetchone()
+            row = db.execute(
+                "SELECT content FROM evidence WHERE ref=?", (ref,)
+            ).fetchone()
         if row is None:
             raise IntegrityFailure("Referenced evidence is missing")
         content = json.loads(row[0])
@@ -222,4 +264,3 @@ class Ledger:
         with self._connect(write=True) as db:
             self._store_projection(db, run_id, state)
         return state
-

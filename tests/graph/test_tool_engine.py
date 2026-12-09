@@ -2,17 +2,29 @@ import subprocess
 from dataclasses import replace
 
 import pytest
-
 from helpers import initialize_root
+
 from navora.contracts.execution import ToolStatus
 from navora.contracts.state import ErrorCategory, Record
 from navora.policy import Policy
 from navora.tools.contracts import (
-    AGENTS, NOT_EXECUTED, Actor, Isolation, Risk, Scope, SideEffect, ToolCall, ToolContext, ToolDefinition, ToolRegistry,
-    TransientFailure, UncertainEffect,
+    AGENTS,
+    NOT_EXECUTED,
+    Actor,
+    Isolation,
+    Risk,
+    Scope,
+    SideEffect,
+    ToolCall,
+    ToolContext,
+    ToolDefinition,
+    ToolRegistry,
+    TransientFailure,
+    UncertainEffect,
 )
 from navora.tools.engine import ToolEngine
 from navora.tools.git_tags import fetch_git_tags
+from navora.watchdog import OperationTimeout
 
 
 class Crash(BaseException):
@@ -34,10 +46,24 @@ def repository(tmp_path):
 
     def git(*arguments):
         subprocess.run(
-            ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
-             "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *arguments],
-            check=True, capture_output=True,
+            [
+                "git",
+                "-C",
+                str(path),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                *arguments,
+            ],
+            check=True,
+            capture_output=True,
         )
+
     git("init", "-q")
     git("commit", "-q", "--allow-empty", "-m", "x")
     for tag in ("v2", "v1", "v10"):
@@ -62,16 +88,32 @@ def mutation(effects):
         return effects["reconcile"]
 
     return ToolDefinition(
-        name="apply_patch", version="1.0.0", description="mock write", risk=Risk.T2,
-        side_effect=SideEffect.WORKSPACE_MUTATION, allowed_actors=frozenset({Actor.BUILDER}), input_model=PathInput,
-        output_model=Done, handler=handler, replay_policy="reconcile", mock=True, path_arguments=("path",),
-        reconcile=reconcile, scopes={Scope.WORKSPACE}, isolation=Isolation.WORKSPACE,
+        name="apply_patch",
+        version="1.0.0",
+        description="mock write",
+        risk=Risk.T2,
+        side_effect=SideEffect.WORKSPACE_MUTATION,
+        allowed_actors=frozenset({Actor.BUILDER}),
+        input_model=PathInput,
+        output_model=Done,
+        handler=handler,
+        replay_policy="reconcile",
+        mock=True,
+        path_arguments=("path",),
+        reconcile=reconcile,
+        scopes={Scope.WORKSPACE},
+        isolation=Isolation.WORKSPACE,
     )
 
 
 @pytest.fixture
 def engine(ledger, effects):
-    return ToolEngine(ledger, ToolRegistry((fetch_git_tags(), mutation(effects))), Policy(), sleep=lambda _: None)
+    return ToolEngine(
+        ledger,
+        ToolRegistry((fetch_git_tags(), mutation(effects))),
+        Policy(),
+        sleep=lambda _: None,
+    )
 
 
 @pytest.fixture
@@ -81,7 +123,14 @@ def context(ledger, run_id, intake, repository, tmp_path):
     workspace.mkdir()
 
     def build(actor=Actor.BUILDER):
-        return ToolContext(run_id=run_id, spec_id=spec_id, actor=actor, repository=repository, workspace=workspace)
+        return ToolContext(
+            run_id=run_id,
+            spec_id=spec_id,
+            actor=actor,
+            repository=repository,
+            workspace=workspace,
+        )
+
     return build
 
 
@@ -90,43 +139,66 @@ def call(name="fetch_git_tags", **arguments):
 
 
 def event_types(ledger, run_id):
-    return [event.type for event in ledger.events(run_id) if event.type.startswith("tool.")]
-
-
-@pytest.mark.parametrize("actor", sorted(AGENTS))
-def test_local_tags_are_sorted_correlated_and_audited(engine, context, ledger, run_id, actor):
-    result = engine.execute(context(actor), call(), operation_key="k")
-    assert result.status == ToolStatus.COMPLETED and result.output == {"tags": ["v1", "v10", "v2"]}
-    assert ledger.evidence(result.result_ref) == result.output
-    assert event_types(ledger, run_id) == [
-        "tool.requested", "tool.authorized", "tool.started", "tool.validating", "tool.completed",
+    return [
+        event.type for event in ledger.events(run_id) if event.type.startswith("tool.")
     ]
 
 
-@pytest.mark.parametrize(("name", "actor", "arguments", "code"), [
-    ("rm_rf", Actor.BUILDER, {}, "unknown_tool"),
-    ("fetch_git_tags", Actor.CONTROLLER, {}, "actor_not_permitted"),
-    ("apply_patch", Actor.REVIEWER, {"path": "a.py"}, "actor_not_permitted"),
-    ("apply_patch", Actor.BUILDER, {"path": "../outside"}, "path_violation"),
-    ("apply_patch", Actor.BUILDER, {"path": "/etc/passwd"}, "path_violation"),
-    ("apply_patch", Actor.BUILDER, {"path": ".env"}, "path_violation"),
-    ("apply_patch", Actor.BUILDER, {"path": ".git/config"}, "path_violation"),
-])
-def test_denials_are_audited_without_executing(engine, context, effects, name, actor, arguments, code):
+@pytest.mark.parametrize("actor", sorted(AGENTS))
+def test_local_tags_are_sorted_correlated_and_audited(
+    engine, context, ledger, run_id, actor
+):
+    result = engine.execute(context(actor), call(), operation_key="k")
+    assert result.status == ToolStatus.COMPLETED and result.output == {
+        "tags": ["v1", "v10", "v2"]
+    }
+    assert ledger.evidence(result.result_ref) == result.output
+    assert event_types(ledger, run_id) == [
+        "tool.requested",
+        "tool.authorized",
+        "tool.started",
+        "tool.validating",
+        "tool.completed",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "actor", "arguments", "code"),
+    [
+        ("rm_rf", Actor.BUILDER, {}, "unknown_tool"),
+        ("fetch_git_tags", Actor.CONTROLLER, {}, "actor_not_permitted"),
+        ("apply_patch", Actor.REVIEWER, {"path": "a.py"}, "actor_not_permitted"),
+        ("apply_patch", Actor.BUILDER, {"path": "../outside"}, "path_violation"),
+        ("apply_patch", Actor.BUILDER, {"path": "/etc/passwd"}, "path_violation"),
+        ("apply_patch", Actor.BUILDER, {"path": ".env"}, "path_violation"),
+        ("apply_patch", Actor.BUILDER, {"path": ".git/config"}, "path_violation"),
+    ],
+)
+def test_denials_are_audited_without_executing(
+    engine, context, effects, name, actor, arguments, code
+):
     result = engine.execute(context(actor), call(name, **arguments), operation_key="k")
     assert result.status == ToolStatus.DENIED and result.error.code == code
-    assert result.error.kind == ErrorCategory.AUTHORIZATION_DENIED and effects["calls"] == 0
+    assert (
+        result.error.kind == ErrorCategory.AUTHORIZATION_DENIED
+        and effects["calls"] == 0
+    )
 
 
 def test_symlink_escape_is_denied(engine, context, tmp_path, effects):
     (context().workspace / "link").symlink_to(tmp_path)
-    result = engine.execute(context(), call("apply_patch", path="link/secret"), operation_key="k")
+    result = engine.execute(
+        context(), call("apply_patch", path="link/secret"), operation_key="k"
+    )
     assert result.error.code == "path_violation" and effects["calls"] == 0
 
 
 def test_injected_arguments_are_rejected_not_executed(engine, context):
     result = engine.execute(context(), call(pattern="; rm -rf /"), operation_key="k")
-    assert result.status == ToolStatus.FAILED and result.error.kind == ErrorCategory.INVALID_OUTPUT
+    assert (
+        result.status == ToolStatus.FAILED
+        and result.error.kind == ErrorCategory.INVALID_OUTPUT
+    )
 
 
 def test_replaying_a_completed_operation_reuses_its_result(engine, context, effects):
@@ -137,10 +209,19 @@ def test_replaying_a_completed_operation_reuses_its_result(engine, context, effe
 
 def test_transient_failures_retry_three_times_then_stop(engine, context, effects):
     effects["fail"] = [TransientFailure()] * 3
-    assert engine.execute(context(), call("apply_patch", path="a"), operation_key="ok").status == ToolStatus.COMPLETED
+    assert (
+        engine.execute(
+            context(), call("apply_patch", path="a"), operation_key="ok"
+        ).status
+        == ToolStatus.COMPLETED
+    )
     effects.update(calls=0, fail=[TransientFailure()] * 9)
-    result = engine.execute(context(), call("apply_patch", path="a"), operation_key="exhausted")
-    assert result.error.kind == ErrorCategory.TRANSIENT_FAILURE and effects["calls"] == 4
+    result = engine.execute(
+        context(), call("apply_patch", path="a"), operation_key="exhausted"
+    )
+    assert (
+        result.error.kind == ErrorCategory.TRANSIENT_FAILURE and effects["calls"] == 4
+    )
 
 
 def test_unresolved_mutation_pauses_instead_of_replaying(engine, context, effects):
@@ -153,19 +234,24 @@ def test_unresolved_mutation_pauses_instead_of_replaying(engine, context, effect
 
 @pytest.mark.parametrize("point", ["before_execution", "after_effect", "after_result"])
 @pytest.mark.parametrize("verifiable", [True, False])
-def test_crash_never_repeats_a_mutation_blindly(ledger, context, effects, point, verifiable):
+def test_crash_never_repeats_a_mutation_blindly(
+    ledger, context, effects, point, verifiable
+):
     def crash(at):
         if at == point:
             raise Crash
+
     registry = ToolRegistry((mutation(effects),))
     with pytest.raises(Crash):
         ToolEngine(ledger, registry, Policy(), crash=crash).execute(
-            context(), call("apply_patch", path="a"), operation_key="k")
+            context(), call("apply_patch", path="a"), operation_key="k"
+        )
     applied = effects["applied"]
     if verifiable:
         effects["reconcile"] = Done() if applied else NOT_EXECUTED
     result = ToolEngine(ledger, registry, Policy()).execute(
-        context(), call("apply_patch", path="a"), operation_key="k")
+        context(), call("apply_patch", path="a"), operation_key="k"
+    )
     if verifiable or point == "after_result":
         assert result.status == ToolStatus.COMPLETED and effects["calls"] == 1
     else:
@@ -176,19 +262,33 @@ def test_crashed_safe_read_is_replayed(ledger, context):
     def crash(at):
         if at == "after_effect":
             raise Crash
+
     registry = ToolRegistry((fetch_git_tags(),))
     with pytest.raises(Crash):
-        ToolEngine(ledger, registry, Policy(), crash=crash).execute(context(), call(), operation_key="k")
-    assert ToolEngine(ledger, registry, Policy()).execute(
-        context(), call(), operation_key="k").status == ToolStatus.COMPLETED
+        ToolEngine(ledger, registry, Policy(), crash=crash).execute(
+            context(), call(), operation_key="k"
+        )
+    assert (
+        ToolEngine(ledger, registry, Policy())
+        .execute(context(), call(), operation_key="k")
+        .status
+        == ToolStatus.COMPLETED
+    )
 
 
 @pytest.mark.parametrize("alert_fails", [False, True])
-def test_overrunning_read_is_interrupted_even_when_notification_fails(ledger, context, alert_fails):
+def test_overrunning_read_is_interrupted_even_when_notification_fails(
+    ledger, context, alert_fails
+):
     now = [0.0]
     alerts = []
+    progress_callbacks = []
 
     def slow(tool_context, arguments):
+        if progress_callbacks:
+            with pytest.raises(OperationTimeout):
+                progress_callbacks[-1]("heartbeat")
+        progress_callbacks.append(tool_context.progress)
         now[0] += 500
         tool_context.progress("heartbeat")
         raise AssertionError("controlled interruption did not happen")
@@ -200,9 +300,16 @@ def test_overrunning_read_is_interrupted_even_when_notification_fails(ledger, co
 
     tool = replace(fetch_git_tags(), handler=slow)
     engine = ToolEngine(
-        ledger, ToolRegistry((tool,)), Policy(), sleep=lambda _: None, monotonic=lambda: now[0], alert=alert)
+        ledger,
+        ToolRegistry((tool,)),
+        Policy(),
+        sleep=lambda _: None,
+        monotonic=lambda: now[0],
+        alert=alert,
+    )
     result = engine.execute(context(), call(), operation_key="k")
     assert result.error.kind == ErrorCategory.TRANSIENT_FAILURE
+    assert len(progress_callbacks) > 1
     assert "execution.absolute_timeout" in alerts
 
 
@@ -210,14 +317,24 @@ def test_never_replay_tool_is_not_retried_or_replayed(ledger, context, effects):
     tool = replace(mutation(effects), replay_policy="never")
     engine = ToolEngine(ledger, ToolRegistry((tool,)), Policy(), sleep=lambda _: None)
     effects["fail"] = [TransientFailure()]
-    failed = engine.execute(context(), call("apply_patch", path="a"), operation_key="transient")
+    failed = engine.execute(
+        context(), call("apply_patch", path="a"), operation_key="transient"
+    )
     assert failed.status == ToolStatus.FAILED and effects["calls"] == 1
     effects.update(calls=0, fail=[UncertainEffect()], reconcile=NOT_EXECUTED)
-    paused = engine.execute(context(), call("apply_patch", path="a"), operation_key="uncertain")
-    assert paused.status == ToolStatus.PAUSED and effects["calls"] == 1 and paused.call_id == "call-1"
+    paused = engine.execute(
+        context(), call("apply_patch", path="a"), operation_key="uncertain"
+    )
+    assert (
+        paused.status == ToolStatus.PAUSED
+        and effects["calls"] == 1
+        and paused.call_id == "call-1"
+    )
 
 
-def test_handler_and_reconciliation_receive_the_operation_identity(ledger, context, effects):
+def test_handler_and_reconciliation_receive_the_operation_identity(
+    ledger, context, effects
+):
     seen = []
 
     def handler(tool_context, arguments):
@@ -230,14 +347,22 @@ def test_handler_and_reconciliation_receive_the_operation_identity(ledger, conte
 
     tool = replace(mutation(effects), handler=handler, reconcile=reconcile)
     result = ToolEngine(ledger, ToolRegistry((tool,)), Policy()).execute(
-        context(), call("apply_patch", path="a"), operation_key="k")
+        context(), call("apply_patch", path="a"), operation_key="k"
+    )
     assert result.status == ToolStatus.COMPLETED and seen == [result.operation_id] * 2
 
 
 def test_disabled_tool_is_denied_and_non_finite_arguments_fail(ledger, context):
-    policy = Policy.model_validate(Policy().model_dump() | {"tools": {"disabled": ["fetch_git_tags"]}})
+    policy = Policy.model_validate(
+        Policy().model_dump() | {"tools": {"disabled": ["fetch_git_tags"]}}
+    )
     engine = ToolEngine(ledger, ToolRegistry((fetch_git_tags(),)), policy)
-    assert engine.execute(context(), call(), operation_key="off").error.code == "unknown_tool"
+    assert (
+        engine.execute(context(), call(), operation_key="off").error.code
+        == "unknown_tool"
+    )
     engine = ToolEngine(ledger, ToolRegistry((fetch_git_tags(),)), Policy())
     result = engine.execute(context(), call(limit=float("nan")), operation_key="nan")
-    assert result.status == ToolStatus.FAILED and result.error.code == "invalid_arguments"
+    assert (
+        result.status == ToolStatus.FAILED and result.error.code == "invalid_arguments"
+    )

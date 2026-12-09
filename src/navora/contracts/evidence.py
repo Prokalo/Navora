@@ -13,10 +13,22 @@ from pydantic import UUID4, Field, model_validator
 from navora.config import NonEmptyString
 from navora.contracts.agent import ReviewerOutput, Severity
 from navora.contracts.execution import (
-    ChildCommit, IntegrationCheckpoint, SpecAttemptState, SpecReadinessState, dependency_order,
+    ChildCommit,
+    IntegrationCheckpoint,
+    SpecAttemptState,
+    SpecReadinessState,
+    dependency_order,
 )
 from navora.contracts.identity import AttemptIdentity
-from navora.contracts.state import ChildSpec, Complexity, Record, SpecState, Stage, Status, Timestamp
+from navora.contracts.state import (
+    ChildSpec,
+    Complexity,
+    Record,
+    SpecState,
+    Stage,
+    Status,
+    Timestamp,
+)
 
 
 class EvidenceKind(StrEnum):
@@ -33,6 +45,7 @@ class EvidenceError(ValueError):
 
 class EvidenceRecord(Record):
     """What the trusted index knows about one immutable reference."""
+
     ref: NonEmptyString
     kind: EvidenceKind
     project_id: UUID4
@@ -49,8 +62,14 @@ class EvidenceIndex(Protocol):
 
 
 def require_evidence(
-    index: EvidenceIndex, ref: str, *, kinds: frozenset[EvidenceKind], project_id: UUID4, run_id: UUID4,
-    spec_id: UUID4, **expected,
+    index: EvidenceIndex,
+    ref: str,
+    *,
+    kinds: frozenset[EvidenceKind],
+    project_id: UUID4,
+    run_id: UUID4,
+    spec_id: UUID4,
+    **expected,
 ) -> EvidenceRecord:
     """`expected` pins attempt_id, commit_sha, config_ref or version."""
     record = index.resolve(ref)
@@ -58,7 +77,11 @@ def require_evidence(
         raise EvidenceError("Evidence reference does not resolve")
     if record.kind not in kinds:
         raise EvidenceError("Evidence is of the wrong kind")
-    if (record.project_id, record.run_id, record.spec_id) != (project_id, run_id, spec_id):
+    if (record.project_id, record.run_id, record.spec_id) != (
+        project_id,
+        run_id,
+        spec_id,
+    ):
         raise EvidenceError("Evidence belongs to another scope")
     if any(getattr(record, name) != value for name, value in expected.items()):
         raise EvidenceError("Evidence is stale or describes another version")
@@ -81,7 +104,9 @@ class ReviewEvidence(_Evidence):
 
     @model_validator(mode="after")
     def validate_verdict(self) -> Self:
-        if self.result.approved and any(item.severity == Severity.BLOCKER for item in self.result.critique):
+        if self.result.approved and any(
+            item.severity == Severity.BLOCKER for item in self.result.critique
+        ):
             raise ValueError("A review with a blocker cannot claim approval")
         return self
 
@@ -104,6 +129,7 @@ class TestOutcome(Record):
 
 class TestEvidence(_Evidence):
     """`config_ref` names the test policy that decided which tests are required."""
+
     __test__: ClassVar[bool] = False
 
     suite: Literal["unit", "integration", "parent"]
@@ -113,19 +139,33 @@ class TestEvidence(_Evidence):
     @model_validator(mode="after")
     def validate_tests(self) -> Self:
         names = [item.test_id for item in self.outcomes]
-        if len(set(names)) != len(names) or len(set(self.required_tests)) != len(self.required_tests):
+        if len(set(names)) != len(names) or len(set(self.required_tests)) != len(
+            self.required_tests
+        ):
             raise ValueError("Each test is reported once")
         return self
 
     @property
     def passed(self) -> bool:
         results = {item.test_id: item.status for item in self.outcomes}
-        return all(results.get(name) == TestStatus.PASSED for name in self.required_tests)
+        return all(
+            results.get(name) == TestStatus.PASSED for name in self.required_tests
+        )
 
 
-def _check(evidence: _Evidence, identity: AttemptIdentity, commit_sha: str, config_ref: str) -> None:
-    if (evidence.project_id, evidence.run_id, evidence.spec_id, evidence.attempt_id) != (
-        identity.project_id, identity.run_id, identity.spec_id, identity.attempt_id,
+def _check(
+    evidence: _Evidence, identity: AttemptIdentity, commit_sha: str, config_ref: str
+) -> None:
+    if (
+        evidence.project_id,
+        evidence.run_id,
+        evidence.spec_id,
+        evidence.attempt_id,
+    ) != (
+        identity.project_id,
+        identity.run_id,
+        identity.spec_id,
+        identity.attempt_id,
     ):
         raise EvidenceError("Evidence belongs to another attempt")
     if evidence.commit_sha != commit_sha:
@@ -134,10 +174,18 @@ def _check(evidence: _Evidence, identity: AttemptIdentity, commit_sha: str, conf
         raise EvidenceError("Evidence was produced under another configuration")
 
 
-def _resolve(index: EvidenceIndex, ref: str, kind: EvidenceKind, evidence: _Evidence) -> None:
+def _resolve(
+    index: EvidenceIndex, ref: str, kind: EvidenceKind, evidence: _Evidence
+) -> None:
     require_evidence(
-        index, ref, kinds=frozenset({kind}), project_id=evidence.project_id, run_id=evidence.run_id,
-        spec_id=evidence.spec_id, attempt_id=evidence.attempt_id, commit_sha=evidence.commit_sha,
+        index,
+        ref,
+        kinds=frozenset({kind}),
+        project_id=evidence.project_id,
+        run_id=evidence.run_id,
+        spec_id=evidence.spec_id,
+        attempt_id=evidence.attempt_id,
+        commit_sha=evidence.commit_sha,
         config_ref=evidence.config_ref,
     )
 
@@ -160,39 +208,71 @@ def _check_tests(test, identity, commit_sha, config_ref, index) -> None:
 
 
 def check_integration(
-    checkpoint: IntegrationCheckpoint, *, parent: SpecState, children: tuple[ChildSpec, ...],
-    readiness: Mapping[UUID4, SpecReadinessState], predecessor: IntegrationCheckpoint | None = None,
+    checkpoint: IntegrationCheckpoint,
+    *,
+    parent: SpecState,
+    children: tuple[ChildSpec, ...],
+    readiness: Mapping[UUID4, SpecReadinessState],
+    predecessor: IntegrationCheckpoint | None = None,
 ) -> bool:
     """Validate membership and order. True only once every child is in the candidate."""
     checkpoint = IntegrationCheckpoint.model_validate(checkpoint)
-    if parent.complexity != Complexity.L3 or checkpoint.parent_spec_id != parent.spec_id:
+    if (
+        parent.complexity != Complexity.L3
+        or checkpoint.parent_spec_id != parent.spec_id
+    ):
         raise EvidenceError("Checkpoint belongs to another parent")
-    if {item.spec_id for item in children} != set(parent.child_spec_ids) or checkpoint.attempt_id is None:
-        raise EvidenceError("Integration requires the parent's known children and attempt")
+    if {item.spec_id for item in children} != set(
+        parent.child_spec_ids
+    ) or checkpoint.attempt_id is None:
+        raise EvidenceError(
+            "Integration requires the parent's known children and attempt"
+        )
     order = [item.spec_id for item in dependency_order(children)]
-    if [item.spec_id for item in checkpoint.children] != order[:len(checkpoint.children)]:
+    if [item.spec_id for item in checkpoint.children] != order[
+        : len(checkpoint.children)
+    ]:
         raise EvidenceError("Children were not integrated in dependency order")
     for entry in checkpoint.children:
         current = readiness.get(entry.spec_id)
-        if current is None or not current.ready or (current.attempt_id, current.commit_sha) != (
-            entry.attempt_id, entry.commit_sha,
+        if (
+            current is None
+            or not current.ready
+            or (current.attempt_id, current.commit_sha)
+            != (
+                entry.attempt_id,
+                entry.commit_sha,
+            )
         ):
-            raise EvidenceError("Checkpoint includes a child version that is not currently ready")
+            raise EvidenceError(
+                "Checkpoint includes a child version that is not currently ready"
+            )
     if (len(checkpoint.children) > 1) != (predecessor is not None):
         raise EvidenceError("An incremental checkpoint names its predecessor")
     if predecessor is not None and (
-        checkpoint.predecessor_ref is None or predecessor.parent_spec_id != checkpoint.parent_spec_id
-        or predecessor.base_commit != checkpoint.base_commit or predecessor.children != checkpoint.children[:-1]
+        checkpoint.predecessor_ref is None
+        or predecessor.parent_spec_id != checkpoint.parent_spec_id
+        or predecessor.base_commit != checkpoint.base_commit
+        or predecessor.children != checkpoint.children[:-1]
     ):
         raise EvidenceError("Checkpoint does not extend its predecessor")
     return len(checkpoint.children) == len(order)
 
 
 def validate_readiness(
-    *, identity: AttemptIdentity, spec: SpecState, attempt: SpecAttemptState, test: TestEvidence,
-    config_ref: str, workspace_ref: str, index: EvidenceIndex, validated_at: Timestamp,
-    review: ReviewEvidence | None = None, dependency_ids: tuple[UUID4, ...] = (),
-    dependencies: tuple[SpecReadinessState, ...] = (), built_on: tuple[ChildCommit, ...] = (),
+    *,
+    identity: AttemptIdentity,
+    spec: SpecState,
+    attempt: SpecAttemptState,
+    test: TestEvidence,
+    config_ref: str,
+    workspace_ref: str,
+    index: EvidenceIndex,
+    validated_at: Timestamp,
+    review: ReviewEvidence | None = None,
+    dependency_ids: tuple[UUID4, ...] = (),
+    dependencies: tuple[SpecReadinessState, ...] = (),
+    built_on: tuple[ChildCommit, ...] = (),
     revision: int = 1,
 ) -> SpecReadinessState:
     """The only way to build a ready record: every gate must hold for one exact commit.
@@ -200,12 +280,15 @@ def validate_readiness(
     L1/L2 need independent review and tests; a Builder self-check is not an input. An
     L3 parent needs full parent tests (check its integration with `check_delivery`).
     """
-    if (identity.spec_id, identity.parent_spec_id) != (spec.spec_id, spec.parent_spec_id) or (
-        attempt.spec_id, attempt.attempt_id,
-    ) != (spec.spec_id, identity.attempt_id):
+    if (identity.spec_id, identity.parent_spec_id) != (
+        spec.spec_id,
+        spec.parent_spec_id,
+    ) or (attempt.spec_id, attempt.attempt_id,) != (spec.spec_id, identity.attempt_id):
         raise EvidenceError("Attempt belongs to another specification")
     if attempt.status != Status.COMPLETED or attempt.commit_sha is None:
-        raise EvidenceError("Readiness requires a completed attempt with an exact commit")
+        raise EvidenceError(
+            "Readiness requires a completed attempt with an exact commit"
+        )
     if spec.branch_name is None or not workspace_ref.strip():
         raise EvidenceError("Readiness requires an assigned branch and workspace")
     if spec.parent_spec_id is not None and spec.current_stage != Stage.TEST:
@@ -219,38 +302,82 @@ def validate_readiness(
         raise EvidenceError("A parent requires its full test suite")
     _check_tests(test, identity, attempt.commit_sha, config_ref, index)
     current = {
-        item.spec_id: ChildCommit(spec_id=item.spec_id, attempt_id=item.attempt_id, commit_sha=item.commit_sha)
-        for item in dependencies if item.ready
+        item.spec_id: ChildCommit(
+            spec_id=item.spec_id, attempt_id=item.attempt_id, commit_sha=item.commit_sha
+        )
+        for item in dependencies
+        if item.ready
     }
-    if set(current) != set(dependency_ids) or {item.spec_id: item for item in built_on} != current:
+    if (
+        set(current) != set(dependency_ids)
+        or {item.spec_id: item for item in built_on} != current
+    ):
         raise EvidenceError("A dependency is not ready or has changed since validation")
-    refs = (*((review.result_ref,) if review else ()), *(item.result_ref for item in test.outcomes))
+    refs = (
+        *((review.result_ref,) if review else ()),
+        *(item.result_ref for item in test.outcomes),
+    )
     return SpecReadinessState(
-        spec_id=spec.spec_id, revision=revision, ready=True, attempt_id=attempt.attempt_id,
-        commit_sha=attempt.commit_sha, evidence_refs=refs, dependency_versions=built_on, validated_at=validated_at,
+        spec_id=spec.spec_id,
+        revision=revision,
+        ready=True,
+        attempt_id=attempt.attempt_id,
+        commit_sha=attempt.commit_sha,
+        evidence_refs=refs,
+        dependency_versions=built_on,
+        validated_at=validated_at,
     )
 
 
 def check_delivery(
-    *, identity: AttemptIdentity, spec: SpecState, readiness: SpecReadinessState, test: TestEvidence,
-    config_ref: str, index: EvidenceIndex, review: ReviewEvidence | None = None,
-    checkpoint: IntegrationCheckpoint | None = None, predecessor: IntegrationCheckpoint | None = None,
-    children: tuple[ChildSpec, ...] = (), child_readiness: Mapping[UUID4, SpecReadinessState] | None = None,
+    *,
+    identity: AttemptIdentity,
+    spec: SpecState,
+    readiness: SpecReadinessState,
+    test: TestEvidence,
+    config_ref: str,
+    index: EvidenceIndex,
+    review: ReviewEvidence | None = None,
+    checkpoint: IntegrationCheckpoint | None = None,
+    predecessor: IntegrationCheckpoint | None = None,
+    children: tuple[ChildSpec, ...] = (),
+    child_readiness: Mapping[UUID4, SpecReadinessState] | None = None,
 ) -> None:
     """Eligibility only. Passing this performs and authorizes no external effect."""
     if spec.parent_spec_id is not None:
         raise EvidenceError("Child specifications are never delivered")
-    if readiness.spec_id != spec.spec_id or not readiness.ready or (
-        readiness.attempt_id, identity.spec_id,
-    ) != (identity.attempt_id, spec.spec_id):
+    if (
+        readiness.spec_id != spec.spec_id
+        or not readiness.ready
+        or (
+            readiness.attempt_id,
+            identity.spec_id,
+        )
+        != (identity.attempt_id, spec.spec_id)
+    ):
         raise EvidenceError("Delivery requires current readiness")
     if spec.complexity == Complexity.L3:
-        if checkpoint is None or checkpoint.attempt_id != identity.attempt_id or not check_integration(
-            checkpoint, parent=spec, children=children, readiness=child_readiness or {}, predecessor=predecessor,
+        if (
+            checkpoint is None
+            or checkpoint.attempt_id != identity.attempt_id
+            or not check_integration(
+                checkpoint,
+                parent=spec,
+                children=children,
+                readiness=child_readiness or {},
+                predecessor=predecessor,
+            )
         ):
-            raise EvidenceError("Delivery requires every child in the integrated candidate")
-        if checkpoint.integrated_commit != readiness.commit_sha or test.suite != "parent":
-            raise EvidenceError("Parent tests must cover the actual integrated candidate")
+            raise EvidenceError(
+                "Delivery requires every child in the integrated candidate"
+            )
+        if (
+            checkpoint.integrated_commit != readiness.commit_sha
+            or test.suite != "parent"
+        ):
+            raise EvidenceError(
+                "Parent tests must cover the actual integrated candidate"
+            )
     elif review is None:
         raise EvidenceError("Independent review is required")
     if review is not None:

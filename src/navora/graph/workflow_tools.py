@@ -8,7 +8,14 @@ from typing import Literal, Protocol
 from navora.contracts.execution import ReplayPolicy
 from navora.contracts.state import Record
 from navora.tools.contracts import (
-    Actor, Approval, Isolation, Risk, Scope, SideEffect, ToolContext, ToolDefinition,
+    Actor,
+    Approval,
+    Isolation,
+    Risk,
+    Scope,
+    SideEffect,
+    ToolContext,
+    ToolDefinition,
 )
 
 
@@ -116,27 +123,79 @@ _CONTROLLER = frozenset({Actor.CONTROLLER})
 
 # name, risk, input, output, actors, extra definition fields
 _OPERATIONS = (
-    ("run_tests", Risk.T3, TestRequest, TestReport, _AGENT_TESTERS, {"timeout_class": "tests"}),
-    ("run_targeted_test", Risk.T3, TargetedRequest, TargetedResult, _CONTROLLER,
-     {"timeout_class": "tests", "requires_diagnosis": True}),
+    (
+        "run_tests",
+        Risk.T3,
+        TestRequest,
+        TestReport,
+        _AGENT_TESTERS,
+        {"timeout_class": "tests"},
+    ),
+    (
+        "run_targeted_test",
+        Risk.T3,
+        TargetedRequest,
+        TargetedResult,
+        _CONTROLLER,
+        {"timeout_class": "tests", "requires_diagnosis": True},
+    ),
     ("get_failed_tests", Risk.T1, Candidate, FailedTests, _CONTROLLER, {}),
     ("get_merge_conflicts", Risk.T1, Candidate, Conflicts, _CONTROLLER, {}),
     ("get_git_diff", Risk.T1, Candidate, Diff, _CONTROLLER, {}),
     ("get_dependency_graph", Risk.T1, Candidate, DependencyGraph, _CONTROLLER, {}),
     ("greptile_review", Risk.T1, Candidate, CheckResult, _CONTROLLER, {}),
     ("run_ci_checks", Risk.T1, Candidate, CheckResult, _CONTROLLER, {}),
-    ("merge_child", Risk.T4, MergeChildRequest, MergeChildResult, _CONTROLLER, {"approval": Approval.WORKFLOW}),
-    ("push_branch", Risk.T4, Candidate, Candidate, _CONTROLLER, {"approval": Approval.WORKFLOW}),
-    ("create_pull_request", Risk.T4, Candidate, PullRequestResult, _CONTROLLER, {"approval": Approval.WORKFLOW}),
-    ("merge_pull_request", Risk.T5, MergeRequest, MergeResult, _CONTROLLER,
-     {"approval": Approval.HUMAN, "approval_action": "merge"}),
-    ("deploy", Risk.T5, DeployRequest, DeployResult, _CONTROLLER,
-     {"approval": Approval.DEPLOYMENT_POLICY, "approval_action": "merge", "requires_merged": True}),
+    (
+        "merge_child",
+        Risk.T4,
+        MergeChildRequest,
+        MergeChildResult,
+        _CONTROLLER,
+        {"approval": Approval.WORKFLOW},
+    ),
+    (
+        "push_branch",
+        Risk.T4,
+        Candidate,
+        Candidate,
+        _CONTROLLER,
+        {"approval": Approval.WORKFLOW},
+    ),
+    (
+        "create_pull_request",
+        Risk.T4,
+        Candidate,
+        PullRequestResult,
+        _CONTROLLER,
+        {"approval": Approval.WORKFLOW},
+    ),
+    (
+        "merge_pull_request",
+        Risk.T5,
+        MergeRequest,
+        MergeResult,
+        _CONTROLLER,
+        {"approval": Approval.HUMAN, "approval_action": "merge"},
+    ),
+    (
+        "deploy",
+        Risk.T5,
+        DeployRequest,
+        DeployResult,
+        _CONTROLLER,
+        {
+            "approval": Approval.DEPLOYMENT_POLICY,
+            "approval_action": "merge",
+            "requires_merged": True,
+        },
+    ),
 )
 
 _EFFECTS = {
-    Risk.T1: SideEffect.READ_ONLY, Risk.T3: SideEffect.CONTROLLED_EXECUTION,
-    Risk.T4: SideEffect.EXTERNAL_MUTATION, Risk.T5: SideEffect.CRITICAL,
+    Risk.T1: SideEffect.READ_ONLY,
+    Risk.T3: SideEffect.CONTROLLED_EXECUTION,
+    Risk.T4: SideEffect.EXTERNAL_MUTATION,
+    Risk.T5: SideEffect.CRITICAL,
 }
 
 
@@ -151,12 +210,33 @@ def workflow_tools(backend: Backend) -> tuple[ToolDefinition, ...]:
     for name, risk, input_model, output_model, actors, extra in _OPERATIONS:
         handler, verify = bind(name)
         read = risk == Risk.T1
-        tools.append(ToolDefinition(
-            name=name, version="1.0.0", description=name.replace("_", " "), risk=risk, side_effect=_EFFECTS[risk],
-            allowed_actors=actors, input_model=input_model, output_model=output_model, handler=handler,
-            replay_policy=ReplayPolicy.SAFE_READ if read else ReplayPolicy.RECONCILE,
-            reconcile=None if read else verify, model_callable=False, mock=True, budget_ref="workflow",
-            scopes={Scope.DELIVERY_TARGET if risk in {Risk.T4, Risk.T5} else Scope.REPOSITORY},
-            isolation=Isolation.SANDBOX if risk == Risk.T3 else Isolation.NONE, **extra,
-        ))
+        tools.append(
+            ToolDefinition(
+                name=name,
+                version="1.0.0",
+                description=name.replace("_", " "),
+                risk=risk,
+                side_effect=_EFFECTS[risk],
+                allowed_actors=actors,
+                input_model=input_model,
+                output_model=output_model,
+                handler=handler,
+                replay_policy=(
+                    ReplayPolicy.SAFE_READ if read else ReplayPolicy.RECONCILE
+                ),
+                reconcile=None if read else verify,
+                model_callable=False,
+                mock=True,
+                budget_ref="workflow",
+                scopes={
+                    (
+                        Scope.DELIVERY_TARGET
+                        if risk in {Risk.T4, Risk.T5}
+                        else Scope.REPOSITORY
+                    )
+                },
+                isolation=Isolation.SANDBOX if risk == Risk.T3 else Isolation.NONE,
+                **extra,
+            )
+        )
     return tuple(tools)

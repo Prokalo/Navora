@@ -5,9 +5,17 @@ from datetime import datetime
 from pydantic import UUID4
 
 from navora.contracts.state import (
-    AgentExecutionState, Metrics, Role, RunState, SpecState, Stage, Status, TaskState, UsageStatus,
+    AgentExecutionState,
+    Metrics,
+    Record,
+    Role,
+    RunState,
+    SpecState,
+    Stage,
+    Status,
+    TaskState,
+    UsageStatus,
 )
-from navora.contracts.state import Record
 
 
 class TaskRow(Record):
@@ -31,7 +39,10 @@ class TaskRow(Record):
 def aggregate_usage(executions: tuple[AgentExecutionState, ...]) -> Metrics:
     snapshots = {}
     for execution in executions:
-        if execution.execution_id in snapshots and snapshots[execution.execution_id] != execution:
+        if (
+            execution.execution_id in snapshots
+            and snapshots[execution.execution_id] != execution
+        ):
             raise ValueError("Aggregate requires one current snapshot per invocation")
         snapshots[execution.execution_id] = execution
     metrics = [execution.metrics for execution in snapshots.values()]
@@ -43,7 +54,10 @@ def aggregate_usage(executions: tuple[AgentExecutionState, ...]) -> Metrics:
     status = UsageStatus.UNAVAILABLE
     if any(value is not None for value in fields.values()):
         status = UsageStatus.PARTIAL
-        if all(item is not None and item.usage_status == UsageStatus.FINAL for item in metrics):
+        if all(
+            item is not None and item.usage_status == UsageStatus.FINAL
+            for item in metrics
+        ):
             status = UsageStatus.FINAL
     return Metrics(**fields, usage_status=status)
 
@@ -63,23 +77,35 @@ def project_tasks(
     rows = []
     for task in tasks:
         spec = by_spec[task.spec_id]
-        history = tuple(by_execution[execution_id] for execution_id in task.execution_ids)
+        history = tuple(
+            by_execution[execution_id] for execution_id in task.execution_ids
+        )
         current = history[-1] if history else None
         interrupted = current is not None and current.execution_id in interrupted_ids
-        rows.append(TaskRow(
-            task_id=task.task_id,
-            execution_id=current.execution_id if current else None,
-            parent_spec_name=root.spec_name,
-            spec_name=spec.spec_name,
-            task_name=task.task_name,
-            branch=spec.branch_name,
-            role=current.agent_role if current else None,
-            stage=task.stage,
-            status=task.status,
-            execution_status=(Status.PAUSED if interrupted else current.status) if current else None,
-            interrupted=interrupted,
-            retries_used=spec.retries_used,
-            age_seconds=current.age_seconds(now, interrupted=interrupted) if current else None,
-            metrics=aggregate_usage(history),
-        ))
+        rows.append(
+            TaskRow(
+                task_id=task.task_id,
+                execution_id=current.execution_id if current else None,
+                parent_spec_name=root.spec_name,
+                spec_name=spec.spec_name,
+                task_name=task.task_name,
+                branch=spec.branch_name,
+                role=current.agent_role if current else None,
+                stage=task.stage,
+                status=task.status,
+                execution_status=(
+                    (Status.PAUSED if interrupted else current.status)
+                    if current
+                    else None
+                ),
+                interrupted=interrupted,
+                retries_used=spec.retries_used,
+                age_seconds=(
+                    current.age_seconds(now, interrupted=interrupted)
+                    if current
+                    else None
+                ),
+                metrics=aggregate_usage(history),
+            )
+        )
     return tuple(rows)

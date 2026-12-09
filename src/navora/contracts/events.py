@@ -15,13 +15,37 @@ from pydantic import UUID4, Field, model_serializer, model_validator
 
 from navora.config import NonEmptyString
 from navora.contracts.event_payloads import (
-    NEW_PAYLOAD_TYPES, AttemptRecorded, BudgetsExhausted, CheckpointRecorded, DiagnosisConcluded,
-    DiagnosisRequested, DiagnosisRoundRecorded, GrantChanged, IntakeAccepted, PlanAccepted, ReadinessChanged,
-    NewPayload, ReservationRecorded, ReviewRecorded, SpecClassified, StateChanged, TestRecorded,
+    NEW_PAYLOAD_TYPES,
+    AttemptRecorded,
+    BudgetsExhausted,
+    CheckpointRecorded,
+    DiagnosisConcluded,
+    DiagnosisRequested,
+    DiagnosisRoundRecorded,
+    GrantChanged,
+    IntakeAccepted,
+    NewPayload,
+    PlanAccepted,
+    ReadinessChanged,
+    ReservationRecorded,
+    ReviewRecorded,
+    SpecClassified,
+    StateChanged,
+    TestRecorded,
 )
 from navora.contracts.lifecycle import Entity
 from navora.contracts.state import (
-    Action, Budget, Count, DECISION_ACTIONS, DecisionType, Metrics, Record, Role, Status, TERMINAL, Timestamp,
+    DECISION_ACTIONS,
+    TERMINAL,
+    Action,
+    Budget,
+    Count,
+    DecisionType,
+    Metrics,
+    Record,
+    Role,
+    Status,
+    Timestamp,
     UsageStatus,
 )
 
@@ -167,8 +191,12 @@ class DecisionReceived(DecisionPayload):
 
     @model_validator(mode="after")
     def validate_budget(self) -> Self:
-        if (self.selected_action == Action.RETURN_TO_BUILDER) != (self.additional_retry_budget is not None):
-            raise ValueError("Additional authorization must accompany Return to Builder")
+        if (self.selected_action == Action.RETURN_TO_BUILDER) != (
+            self.additional_retry_budget is not None
+        ):
+            raise ValueError(
+                "Additional authorization must accompany Return to Builder"
+            )
         return self
 
 
@@ -196,67 +224,124 @@ class DeploymentFailed(Deployment):
 
 
 PAYLOAD_TYPES = {
-    EventType.RUN_STARTED: Lifecycle, EventType.RUN_COMPLETED: Lifecycle,
-    EventType.RUN_FAILED: Lifecycle, EventType.RUN_CANCELLED: Lifecycle,
-    EventType.SPEC_STARTED: Lifecycle, EventType.SPEC_COMPLETED: Lifecycle,
-    EventType.SPEC_FAILED: Lifecycle, EventType.SPEC_CANCELLED: Lifecycle,
-    EventType.TASK_STARTED: TaskEvent, EventType.TASK_COMPLETED: TaskEvent, EventType.TASK_FAILED: TaskEvent,
-    EventType.AGENT_STARTED: AgentStarted, EventType.AGENT_COMPLETED: AgentCompleted,
-    EventType.AGENT_FAILED: AgentFailed, EventType.AGENT_USAGE_UPDATED: UsageUpdated,
-    EventType.RETRY_TRIGGERED: Retry, EventType.RETRY_EXHAUSTED: Retry,
-    EventType.INTEGRATION_STARTED: Integration, EventType.INTEGRATION_COMPLETED: Integration,
+    EventType.RUN_STARTED: Lifecycle,
+    EventType.RUN_COMPLETED: Lifecycle,
+    EventType.RUN_FAILED: Lifecycle,
+    EventType.RUN_CANCELLED: Lifecycle,
+    EventType.SPEC_STARTED: Lifecycle,
+    EventType.SPEC_COMPLETED: Lifecycle,
+    EventType.SPEC_FAILED: Lifecycle,
+    EventType.SPEC_CANCELLED: Lifecycle,
+    EventType.TASK_STARTED: TaskEvent,
+    EventType.TASK_COMPLETED: TaskEvent,
+    EventType.TASK_FAILED: TaskEvent,
+    EventType.AGENT_STARTED: AgentStarted,
+    EventType.AGENT_COMPLETED: AgentCompleted,
+    EventType.AGENT_FAILED: AgentFailed,
+    EventType.AGENT_USAGE_UPDATED: UsageUpdated,
+    EventType.RETRY_TRIGGERED: Retry,
+    EventType.RETRY_EXHAUSTED: Retry,
+    EventType.INTEGRATION_STARTED: Integration,
+    EventType.INTEGRATION_COMPLETED: Integration,
     EventType.INTEGRATION_FAILED: IntegrationFailed,
-    EventType.APPROVAL_REQUIRED: ApprovalRequired, EventType.INTERVENTION_REQUIRED: InterventionRequired,
-    EventType.INPUT_REQUIRED: InputRequired, EventType.DECISION_RECEIVED: DecisionReceived,
-    EventType.PR_CREATED: PullRequest, EventType.PR_UPDATED: PullRequest,
-    EventType.CI_COMPLETED: CheckCompleted, EventType.MERGE_COMPLETED: PullRequest,
-    EventType.MERGE_FAILED: MergeFailed, EventType.DEPLOYMENT_STARTED: Deployment,
-    EventType.DEPLOYMENT_COMPLETED: Deployment, EventType.DEPLOYMENT_FAILED: DeploymentFailed,
+    EventType.APPROVAL_REQUIRED: ApprovalRequired,
+    EventType.INTERVENTION_REQUIRED: InterventionRequired,
+    EventType.INPUT_REQUIRED: InputRequired,
+    EventType.DECISION_RECEIVED: DecisionReceived,
+    EventType.PR_CREATED: PullRequest,
+    EventType.PR_UPDATED: PullRequest,
+    EventType.CI_COMPLETED: CheckCompleted,
+    EventType.MERGE_COMPLETED: PullRequest,
+    EventType.MERGE_FAILED: MergeFailed,
+    EventType.DEPLOYMENT_STARTED: Deployment,
+    EventType.DEPLOYMENT_COMPLETED: Deployment,
+    EventType.DEPLOYMENT_FAILED: DeploymentFailed,
 }
 LEGACY_TYPES = frozenset(PAYLOAD_TYPES)
 PAYLOAD_TYPES |= {EventType(name): schema for name, schema in NEW_PAYLOAD_TYPES.items()}
 
 type Payload = (
-    Lifecycle | TaskEvent | AgentStarted | AgentCompleted | AgentFailed | UsageUpdated | Retry
-    | Integration | IntegrationFailed | ApprovalRequired | InterventionRequired | InputRequired
-    | DecisionReceived | PullRequest | MergeFailed | CheckCompleted | Deployment | DeploymentFailed
+    Lifecycle
+    | TaskEvent
+    | AgentStarted
+    | AgentCompleted
+    | AgentFailed
+    | UsageUpdated
+    | Retry
+    | Integration
+    | IntegrationFailed
+    | ApprovalRequired
+    | InterventionRequired
+    | InputRequired
+    | DecisionReceived
+    | PullRequest
+    | MergeFailed
+    | CheckCompleted
+    | Deployment
+    | DeploymentFailed
     | NewPayload
 )
 
 V2_FIELDS = (
-    "project_id", "task_id", "agent_id", "operation_id", "operation_attempt_id", "attempt_id", "diagnosis_id",
-    "correlation_id", "causation_id", "config_ref",
+    "project_id",
+    "task_id",
+    "agent_id",
+    "operation_id",
+    "operation_attempt_id",
+    "attempt_id",
+    "diagnosis_id",
+    "correlation_id",
+    "causation_id",
+    "config_ref",
 )
 
 # Identities each version 2 event must carry, beyond project_id and correlation_id.
 REQUIRED = {
-    "intake.accepted": ("config_ref",), "intake.classified": ("spec_id", "config_ref"),
+    "intake.accepted": ("config_ref",),
+    "intake.classified": ("spec_id", "config_ref"),
     "intake.classification_failed": (),
-    "attempt.started": ("spec_id", "attempt_id"), "attempt.finished": ("spec_id", "attempt_id"),
-    "readiness.set": ("spec_id", "attempt_id"), "readiness.invalidated": ("spec_id", "attempt_id"),
+    "attempt.started": ("spec_id", "attempt_id"),
+    "attempt.finished": ("spec_id", "attempt_id"),
+    "readiness.set": ("spec_id", "attempt_id"),
+    "readiness.invalidated": ("spec_id", "attempt_id"),
     "plan.accepted": ("spec_id",),
     "validation.review_recorded": ("spec_id", "attempt_id", "config_ref"),
     "validation.test_recorded": ("spec_id", "attempt_id", "config_ref"),
-    "integration.checkpointed": ("spec_id", "attempt_id"), "integration.invalidated": ("spec_id",),
-    "operation.requested": ("operation_id",), "operation.denied": ("operation_id",),
+    "integration.checkpointed": ("spec_id", "attempt_id"),
+    "integration.invalidated": ("spec_id",),
+    "operation.requested": ("operation_id",),
+    "operation.denied": ("operation_id",),
     "operation.started": ("operation_id", "operation_attempt_id"),
     "operation.finished": ("operation_id", "operation_attempt_id"),
-    "retry.reserved": ("config_ref",), "retry.grant_changed": ("spec_id",), "retry.budget_exhausted": ("config_ref",),
+    "retry.reserved": ("config_ref",),
+    "retry.grant_changed": ("spec_id",),
+    "retry.budget_exhausted": ("config_ref",),
     "diagnosis.requested": ("spec_id", "attempt_id", "diagnosis_id", "config_ref"),
     "diagnosis.round_recorded": ("spec_id", "diagnosis_id"),
     "diagnosis.concluded": ("spec_id", "attempt_id", "diagnosis_id"),
-    "config.pinned": ("config_ref",), "context.built": ("execution_id", "config_ref"),
+    "config.pinned": ("config_ref",),
+    "context.built": ("execution_id", "config_ref"),
 }
 # These happen at run scope, so they have no specification.
 _NEVER_SPEC = {"intake.accepted", "intake.classification_failed", "config.pinned"}
 # These may happen before classification, or span several specifications.
 _SPEC_OPTIONAL_GROUPS = {"agent", "operation", "context", "state"}
 _SPEC_OPTIONAL = {
-    "human.input_required", "human.intervention_required", "human.decision_received",
-    "retry.reserved", "retry.budget_exhausted",
+    "human.input_required",
+    "human.intervention_required",
+    "human.decision_received",
+    "retry.reserved",
+    "retry.budget_exhausted",
 }
 # Non-agent events that may point back to the invocation that caused them.
-_EXECUTION_GROUPS = {"agent", "operation", "context", "state", "validation", "diagnosis"}
+_EXECUTION_GROUPS = {
+    "agent",
+    "operation",
+    "context",
+    "state",
+    "validation",
+    "diagnosis",
+}
 
 
 class Event(Record):
@@ -301,25 +386,42 @@ class Event(Record):
         else:
             self._validate_v2(group)
         if isinstance(self.payload, Lifecycle):
-            status = {"started": Status.RUNNING, "completed": Status.COMPLETED,
-                      "failed": Status.FAILED, "cancelled": Status.CANCELLED}[action]
-            if self.payload.status != status or (action == "failed" and not self.payload.reason):
-                raise ValueError("Lifecycle status and failure reason must match the event")
-        if self.event_type == EventType.RETRY_EXHAUSTED and self.payload.retries_used != self.payload.retry_limit:
-            raise ValueError("Exhausted retry event requires full automatic budget usage")
+            status = {
+                "started": Status.RUNNING,
+                "completed": Status.COMPLETED,
+                "failed": Status.FAILED,
+                "cancelled": Status.CANCELLED,
+            }[action]
+            if self.payload.status != status or (
+                action == "failed" and not self.payload.reason
+            ):
+                raise ValueError(
+                    "Lifecycle status and failure reason must match the event"
+                )
+        if (
+            self.event_type == EventType.RETRY_EXHAUSTED
+            and self.payload.retries_used != self.payload.retry_limit
+        ):
+            raise ValueError(
+                "Exhausted retry event requires full automatic budget usage"
+            )
         for schema, decision_type in (
             (ApprovalRequired, DecisionType.APPROVAL),
             (InterventionRequired, DecisionType.INTERVENTION),
         ):
             if isinstance(self.payload, schema) and (
-                frozenset(self.payload.available_actions) != DECISION_ACTIONS[decision_type]
-                or len(self.payload.available_actions) != len(DECISION_ACTIONS[decision_type])
+                frozenset(self.payload.available_actions)
+                != DECISION_ACTIONS[decision_type]
+                or len(self.payload.available_actions)
+                != len(DECISION_ACTIONS[decision_type])
             ):
                 raise ValueError("Event actions must match the decision type")
         return self
 
     def _validate_v1(self, group: str) -> None:
-        if self.event_type not in LEGACY_TYPES or any(getattr(self, name) is not None for name in V2_FIELDS):
+        if self.event_type not in LEGACY_TYPES or any(
+            getattr(self, name) is not None for name in V2_FIELDS
+        ):
             raise ValueError("Extended events and identities require schema version 2")
         if (group == "run") != (self.spec_id is None):
             raise ValueError("Only run events omit specification context")
@@ -335,7 +437,11 @@ class Event(Record):
         if group == "run" or self.event_type in _NEVER_SPEC:
             if self.spec_id is not None:
                 raise ValueError("Run and intake events have no specification")
-        elif self.spec_id is None and group not in _SPEC_OPTIONAL_GROUPS and self.event_type not in _SPEC_OPTIONAL:
+        elif (
+            self.spec_id is None
+            and group not in _SPEC_OPTIONAL_GROUPS
+            and self.event_type not in _SPEC_OPTIONAL
+        ):
             raise ValueError(f"{self.event_type} requires a specification")
         if self.execution_id is not None and group not in _EXECUTION_GROUPS:
             raise ValueError("This event has no invocation")
@@ -351,36 +457,55 @@ class Event(Record):
         pairs: list[tuple[object, object]] = []
         if isinstance(payload, IntakeAccepted):
             identity = payload.intake.identity
-            pairs = [(identity.project_id, self.project_id), (identity.run_id, self.run_id),
-                     (payload.intake.config_ref, self.config_ref)]
+            pairs = [
+                (identity.project_id, self.project_id),
+                (identity.run_id, self.run_id),
+                (payload.intake.config_ref, self.config_ref),
+            ]
         elif isinstance(payload, SpecClassified):
             pairs = [(payload.spec.spec_id, self.spec_id)]
         elif isinstance(payload, StateChanged):
             owner = {
-                Entity.RUN: self.run_id, Entity.SPEC: self.spec_id, Entity.TASK: self.task_id,
-                Entity.ATTEMPT: self.attempt_id, Entity.INVOCATION: self.execution_id,
+                Entity.RUN: self.run_id,
+                Entity.SPEC: self.spec_id,
+                Entity.TASK: self.task_id,
+                Entity.ATTEMPT: self.attempt_id,
+                Entity.INVOCATION: self.execution_id,
             }[payload.transition.entity]
             pairs = [(payload.transition.entity_id, owner)]
         elif isinstance(payload, AttemptRecorded):
             finished = self.event_type == EventType.ATTEMPT_FINISHED
             allowed = TERMINAL if finished else {Status.RUNNING}
-            pairs = [(payload.attempt.spec_id, self.spec_id), (payload.attempt.attempt_id, self.attempt_id),
-                     (payload.attempt.status in allowed, True)]
+            pairs = [
+                (payload.attempt.spec_id, self.spec_id),
+                (payload.attempt.attempt_id, self.attempt_id),
+                (payload.attempt.status in allowed, True),
+            ]
         elif isinstance(payload, ReadinessChanged):
             expected = self.event_type == EventType.READINESS_SET
-            pairs = [(payload.readiness.spec_id, self.spec_id), (payload.readiness.attempt_id, self.attempt_id),
-                     (payload.readiness.ready, expected)]
+            pairs = [
+                (payload.readiness.spec_id, self.spec_id),
+                (payload.readiness.attempt_id, self.attempt_id),
+                (payload.readiness.ready, expected),
+            ]
         elif isinstance(payload, PlanAccepted):
             pairs = [(payload.plan.spec_id, self.spec_id)]
         elif isinstance(payload, (ReviewRecorded, TestRecorded)):
             item = payload.evidence
-            pairs = [(item.project_id, self.project_id), (item.run_id, self.run_id), (item.spec_id, self.spec_id),
-                     (item.attempt_id, self.attempt_id), (item.config_ref, self.config_ref)]
+            pairs = [
+                (item.project_id, self.project_id),
+                (item.run_id, self.run_id),
+                (item.spec_id, self.spec_id),
+                (item.attempt_id, self.attempt_id),
+                (item.config_ref, self.config_ref),
+            ]
             if isinstance(payload, ReviewRecorded) and self.execution_id is not None:
                 pairs.append((item.execution_id, self.execution_id))
         elif isinstance(payload, CheckpointRecorded):
-            pairs = [(payload.checkpoint.parent_spec_id, self.spec_id),
-                     (payload.checkpoint.attempt_id, self.attempt_id)]
+            pairs = [
+                (payload.checkpoint.parent_spec_id, self.spec_id),
+                (payload.checkpoint.attempt_id, self.attempt_id),
+            ]
         elif isinstance(payload, ReservationRecorded):
             pairs = [(payload.reservation.complete, True)]
             if self.spec_id is not None:
@@ -389,19 +514,33 @@ class Event(Record):
             pairs = [(payload.grant.spec_id, self.spec_id)]
         elif isinstance(payload, BudgetsExhausted):
             if self.spec_id is not None:
-                pairs = [(any(item.scope_id == self.spec_id for item in payload.budgets), True)]
+                pairs = [
+                    (
+                        any(item.scope_id == self.spec_id for item in payload.budgets),
+                        True,
+                    )
+                ]
         elif isinstance(payload, DiagnosisRequested):
             request = payload.request
-            pairs = [(request.diagnosis_id, self.diagnosis_id), (request.parent.project_id, self.project_id),
-                     (request.parent.run_id, self.run_id), (request.parent.spec_id, self.spec_id),
-                     (request.parent.attempt_id, self.attempt_id), (request.config_ref, self.config_ref)]
+            pairs = [
+                (request.diagnosis_id, self.diagnosis_id),
+                (request.parent.project_id, self.project_id),
+                (request.parent.run_id, self.run_id),
+                (request.parent.spec_id, self.spec_id),
+                (request.parent.attempt_id, self.attempt_id),
+                (request.config_ref, self.config_ref),
+            ]
         elif isinstance(payload, DiagnosisRoundRecorded):
             pairs = [(payload.round.diagnosis_id, self.diagnosis_id)]
         elif isinstance(payload, DiagnosisConcluded):
             result = payload.result
-            pairs = [(result.diagnosis_id, self.diagnosis_id), (result.project_id, self.project_id),
-                     (result.run_id, self.run_id), (result.parent_spec_id, self.spec_id),
-                     (result.parent_attempt_id, self.attempt_id)]
+            pairs = [
+                (result.diagnosis_id, self.diagnosis_id),
+                (result.project_id, self.project_id),
+                (result.run_id, self.run_id),
+                (result.parent_spec_id, self.spec_id),
+                (result.parent_attempt_id, self.attempt_id),
+            ]
         if any(inside != outside for inside, outside in pairs):
             raise ValueError("Payload contradicts the event scope")
 
@@ -426,7 +565,8 @@ def decode_event(data: str | bytes | dict) -> Event:
     """Read stored JSON. Only a missing version means legacy version 1; unknown versions are refused."""
     value = json.loads(data) if isinstance(data, str | bytes) else dict(data)
     if not isinstance(value, dict):
-        raise ValueError("An event is a JSON object")
+        # Treat non-object JSON as malformed event data.
+        raise ValueError("An event is a JSON object")  # noqa: TRY004
     version = value.get("schema_version", 1)
     if type(version) is not int or version not in {1, 2}:
         raise ValueError("Unsupported event schema version")
@@ -436,9 +576,14 @@ def decode_event(data: str | bytes | dict) -> Event:
 def validate_causation(event: Event, cause: Event) -> None:
     if event.causation_id != cause.event_id:
         raise ValueError("Event names a different cause")
-    if (event.run_id, event.project_id) != (cause.run_id, cause.project_id or event.project_id):
+    if (event.run_id, event.project_id) != (
+        cause.run_id,
+        cause.project_id or event.project_id,
+    ):
         raise ValueError("Cause belongs to another run or project")
-    if event.persisted and (not cause.persisted or cause.sequence_number >= event.sequence_number):
+    if event.persisted and (
+        not cause.persisted or cause.sequence_number >= event.sequence_number
+    ):
         raise ValueError("A cause is recorded before its effect")
 
 
@@ -465,7 +610,9 @@ class NotificationAdapter(Protocol):
 
 
 class Dispatcher:
-    def __init__(self, store: DeliveryStore, adapters: dict[Destination, NotificationAdapter]):
+    def __init__(
+        self, store: DeliveryStore, adapters: dict[Destination, NotificationAdapter]
+    ):
         self.store = store
         self.adapters = adapters
 
@@ -474,6 +621,7 @@ class Dispatcher:
             for delivery in self.store.pending_deliveries(destination):
                 try:
                     accepted = await adapter.send(delivery.event) is True
-                except Exception:
+                # Adapter failures leave the delivery pending for retry.
+                except Exception:  # noqa: BLE001
                     accepted = False
                 self.store.record_delivery(delivery, accepted=accepted)

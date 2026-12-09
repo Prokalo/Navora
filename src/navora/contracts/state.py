@@ -6,18 +6,33 @@ from enum import StrEnum
 from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Literal, Self
 
-from pydantic import UUID4, AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    UUID4,
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    model_validator,
+)
 
 from navora.config import NonEmptyString
 from navora.ledger.redaction import redact_text
 
-Timestamp = Annotated[AwareDatetime, AfterValidator(lambda value: value.astimezone(UTC))]
+Timestamp = Annotated[
+    AwareDatetime, AfterValidator(lambda value: value.astimezone(UTC))
+]
 Count = Annotated[int, Field(strict=True, ge=0)]
 Budget = Annotated[int, Field(strict=True, gt=0)]
 
 
 class Record(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True, revalidate_instances="always")
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        hide_input_in_errors=True,
+        revalidate_instances="always",
+    )
 
 
 class Status(StrEnum):
@@ -82,11 +97,14 @@ class Metrics(Record):
 
     @model_validator(mode="after")
     def validate_usage(self) -> Self:
-        measured = any(value is not None for value in (
-            self.input_tokens, self.output_tokens, self.total_tokens
-        ))
+        measured = any(
+            value is not None
+            for value in (self.input_tokens, self.output_tokens, self.total_tokens)
+        )
         if measured == (self.usage_status == UsageStatus.UNAVAILABLE):
-            raise ValueError("Usage status must reflect availability of reported counts")
+            raise ValueError(
+                "Usage status must reflect availability of reported counts"
+            )
         return self
 
 
@@ -146,23 +164,35 @@ class SpecState(Record):
     def validate_lineage(self) -> Self:
         if self.spec_id == self.parent_spec_id or self.spec_id in self.child_spec_ids:
             raise ValueError("Specification cannot be its own parent or child")
-        if self.parent_spec_id and (self.complexity == Complexity.L3 or self.child_spec_ids):
+        if self.parent_spec_id and (
+            self.complexity == Complexity.L3 or self.child_spec_ids
+        ):
             raise ValueError("Child specifications must be L1 or L2 leaves")
         if self.child_spec_ids and self.complexity != Complexity.L3:
             raise ValueError("Only L3 specifications can have children")
         if self.parent_spec_id and self.current_stage in {
-            Stage.INTEGRATE, Stage.DELIVER_PR, Stage.GREPTILE_REVIEW,
-            Stage.CI_CONFLICT_CHECK, Stage.HUMAN_APPROVAL, Stage.MERGE, Stage.DEPLOY, Stage.DONE,
+            Stage.INTEGRATE,
+            Stage.DELIVER_PR,
+            Stage.GREPTILE_REVIEW,
+            Stage.CI_CONFLICT_CHECK,
+            Stage.HUMAN_APPROVAL,
+            Stage.MERGE,
+            Stage.DEPLOY,
+            Stage.DONE,
         }:
-            raise ValueError("Child specifications belong to the pre-integration pipeline")
+            raise ValueError(
+                "Child specifications belong to the pre-integration pipeline"
+            )
         return self
 
     @property
     def ready_for_integration(self) -> bool:
         """Foundation display hint only. It never authorizes integration; SpecReadinessState does."""
         return (
-            self.parent_spec_id is not None and self.branch_name is not None
-            and self.status == Status.COMPLETED and self.current_stage == Stage.TEST
+            self.parent_spec_id is not None
+            and self.branch_name is not None
+            and self.status == Status.COMPLETED
+            and self.current_stage == Stage.TEST
         )
 
 
@@ -199,11 +229,16 @@ class AgentExecutionState(Record):
         if self.status == Status.RUNNING and self.started_at is None:
             raise ValueError("Running invocation requires a start time")
         if self.finished_at is not None and (
-            self.started_at is None or self.finished_at < self.started_at
+            self.started_at is None
+            or self.finished_at < self.started_at
             or self.status in {Status.RUNNING, Status.PENDING}
         ):
             raise ValueError("Invalid invocation finish time")
-        if self.status in TERMINAL and self.started_at is not None and self.finished_at is None:
+        if (
+            self.status in TERMINAL
+            and self.started_at is not None
+            and self.finished_at is None
+        ):
             raise ValueError("Terminal invocation with a start requires a finish time")
         return self
 
@@ -241,7 +276,9 @@ class Action(StrEnum):
 
 DECISION_ACTIONS = {
     DecisionType.APPROVAL: frozenset({Action.APPROVE, Action.REJECT}),
-    DecisionType.INTERVENTION: frozenset({Action.RETURN_TO_BUILDER, Action.REVISE_AND_REPLAN, Action.CANCEL}),
+    DecisionType.INTERVENTION: frozenset(
+        {Action.RETURN_TO_BUILDER, Action.REVISE_AND_REPLAN, Action.CANCEL}
+    ),
     DecisionType.INPUT: frozenset({Action.CLARIFY}),
 }
 
@@ -265,19 +302,39 @@ class HumanDecisionState(Record):
     @model_validator(mode="after")
     def validate_decision(self) -> Self:
         expected = DECISION_ACTIONS[self.decision_type]
-        if set(self.available_actions) != expected or len(self.available_actions) != len(expected):
+        if set(self.available_actions) != expected or len(
+            self.available_actions
+        ) != len(expected):
             raise ValueError("Actions must match the decision type")
-        if self.decision_type == DecisionType.APPROVAL and not (self.pr_url and self.commit_sha):
+        if self.decision_type == DecisionType.APPROVAL and not (
+            self.pr_url and self.commit_sha
+        ):
             raise ValueError("Approval requires a PR and commit")
         if self.status == DecisionStatus.PENDING:
-            if any(value is not None for value in (self.selected_action, self.resolved_at, self.instructions)):
+            if any(
+                value is not None
+                for value in (self.selected_action, self.resolved_at, self.instructions)
+            ):
                 raise ValueError("Pending decisions cannot contain a response")
-        elif (self.selected_action not in expected or self.resolved_at is None
-              or self.resolved_at < self.requested_at):
-            raise ValueError("Resolved decision requires a valid action and resolution time")
-        if (self.selected_action == Action.RETURN_TO_BUILDER) != (self.additional_retry_budget is not None):
-            raise ValueError("Return to Builder requires explicit additional retry authorization")
-        if self.selected_action in {Action.CLARIFY, Action.RETURN_TO_BUILDER, Action.REVISE_AND_REPLAN} and not self.instructions:
+        elif (
+            self.selected_action not in expected
+            or self.resolved_at is None
+            or self.resolved_at < self.requested_at
+        ):
+            raise ValueError(
+                "Resolved decision requires a valid action and resolution time"
+            )
+        if (self.selected_action == Action.RETURN_TO_BUILDER) != (
+            self.additional_retry_budget is not None
+        ):
+            raise ValueError(
+                "Return to Builder requires explicit additional retry authorization"
+            )
+        if (
+            self.selected_action
+            in {Action.CLARIFY, Action.RETURN_TO_BUILDER, Action.REVISE_AND_REPLAN}
+            and not self.instructions
+        ):
             raise ValueError("Selected action requires written instructions")
         return self
 
@@ -293,7 +350,9 @@ class AcceptanceCriterion(Record):
     requirement_keys: Annotated[tuple[NonEmptyString, ...], Field(min_length=1)]
 
 
-def stable_order[Key: Hashable](keys: Iterable[Key], dependencies: Mapping[Key, Iterable[Key]]) -> tuple[Key, ...]:
+def stable_order[Key: Hashable](
+    keys: Iterable[Key], dependencies: Mapping[Key, Iterable[Key]]
+) -> tuple[Key, ...]:
     """Topological order by readiness level; ties keep input order."""
     keys = tuple(keys)
     position = {key: index for index, key in enumerate(keys)}
@@ -301,8 +360,14 @@ def stable_order[Key: Hashable](keys: Iterable[Key], dependencies: Mapping[Key, 
         raise ValueError("Dependency graph has duplicate entries")
     graph = {key: tuple(dependencies.get(key, ())) for key in keys}
     for key, required in graph.items():
-        if key in required or len(set(required)) != len(required) or not set(required) <= position.keys():
-            raise ValueError("Dependencies must be distinct references to other known entries")
+        if (
+            key in required
+            or len(set(required)) != len(required)
+            or not set(required) <= position.keys()
+        ):
+            raise ValueError(
+                "Dependencies must be distinct references to other known entries"
+            )
     sorter = TopologicalSorter(graph)
     try:
         sorter.prepare()
@@ -353,7 +418,8 @@ class ChildSpec(Record):
 def validate_children(parent_id: UUID4, children: tuple[ChildSpec, ...]) -> None:
     identifiers = {child.spec_id for child in children}
     if len(identifiers) != len(children) or any(
-        child.parent_spec_id != parent_id or not set(child.dependency_ids) <= identifiers
+        child.parent_spec_id != parent_id
+        or not set(child.dependency_ids) <= identifiers
         for child in children
     ):
         raise ValueError("Invalid child lineage or dependency reference")

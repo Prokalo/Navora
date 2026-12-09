@@ -14,13 +14,25 @@ from navora.contracts.budgets import RetryBudgetState
 from navora.contracts.diagnosis import DiagnosticRequest, DiagnosticRound
 from navora.contracts.evidence import ReviewEvidence, TestEvidence
 from navora.contracts.execution import (
-    DiagnosticResult, HumanRetryGrant, IntegrationCheckpoint, RetryReservation, SpecAttemptState,
-    SpecReadinessState, classify,
+    DiagnosticResult,
+    HumanRetryGrant,
+    IntegrationCheckpoint,
+    RetryReservation,
+    SpecAttemptState,
+    SpecReadinessState,
+    classify,
 )
 from navora.contracts.intake import SpecIntake
 from navora.contracts.lifecycle import TransitionIntent
 from navora.contracts.planning import NormalizedPlan
-from navora.contracts.state import Budget, Count, ExecutionError, Metrics, Record, SpecState
+from navora.contracts.state import (
+    Budget,
+    Count,
+    ExecutionError,
+    Metrics,
+    Record,
+    SpecState,
+)
 
 type Texts = tuple[NonEmptyString, ...]
 
@@ -35,7 +47,9 @@ class SpecClassified(Record):
 
     @model_validator(mode="after")
     def validate_classification(self) -> Self:
-        if self.spec.parent_spec_id is not None or self.spec.complexity != classify(self.assessment):
+        if self.spec.parent_spec_id is not None or self.spec.complexity != classify(
+            self.assessment
+        ):
             raise ValueError("The classified root must follow its assessment")
         return self
 
@@ -113,7 +127,9 @@ class OperationFinished(Record):
 
     @model_validator(mode="after")
     def validate_outcome(self) -> Self:
-        if self.outcome == "completed" and (self.result_ref is None or self.error is not None):
+        if self.outcome == "completed" and (
+            self.result_ref is None or self.error is not None
+        ):
             raise ValueError("A completed operation has a result and no error")
         if self.outcome != "completed" and self.error is None:
             raise ValueError("An unsuccessful operation has an error")
@@ -152,7 +168,9 @@ class DiagnosisConcluded(Record):
 
 
 class ConfigPinned(Record):
-    previous_ref: NonEmptyString | None = None  # set when an explicit change replaced it
+    previous_ref: NonEmptyString | None = (
+        None  # set when an explicit change replaced it
+    )
 
 
 class ContextRecorded(Record):
@@ -161,24 +179,55 @@ class ContextRecorded(Record):
 
 
 NEW_PAYLOAD_TYPES = {
-    "intake.accepted": IntakeAccepted, "intake.classified": SpecClassified,
-    "intake.classification_failed": ClassificationFailed, "state.changed": StateChanged,
-    "attempt.started": AttemptRecorded, "attempt.finished": AttemptRecorded,
-    "readiness.set": ReadinessChanged, "readiness.invalidated": ReadinessChanged,
-    "plan.accepted": PlanAccepted, "validation.review_recorded": ReviewRecorded,
-    "validation.test_recorded": TestRecorded, "integration.checkpointed": CheckpointRecorded,
-    "integration.invalidated": IntegrationInvalidated, "operation.requested": OperationRequested,
-    "operation.denied": OperationDenied, "operation.started": OperationStarted,
-    "operation.finished": OperationFinished, "retry.reserved": ReservationRecorded,
-    "retry.grant_changed": GrantChanged, "retry.budget_exhausted": BudgetsExhausted,
-    "diagnosis.requested": DiagnosisRequested, "diagnosis.round_recorded": DiagnosisRoundRecorded,
-    "diagnosis.concluded": DiagnosisConcluded, "config.pinned": ConfigPinned, "context.built": ContextRecorded,
+    "intake.accepted": IntakeAccepted,
+    "intake.classified": SpecClassified,
+    "intake.classification_failed": ClassificationFailed,
+    "state.changed": StateChanged,
+    "attempt.started": AttemptRecorded,
+    "attempt.finished": AttemptRecorded,
+    "readiness.set": ReadinessChanged,
+    "readiness.invalidated": ReadinessChanged,
+    "plan.accepted": PlanAccepted,
+    "validation.review_recorded": ReviewRecorded,
+    "validation.test_recorded": TestRecorded,
+    "integration.checkpointed": CheckpointRecorded,
+    "integration.invalidated": IntegrationInvalidated,
+    "operation.requested": OperationRequested,
+    "operation.denied": OperationDenied,
+    "operation.started": OperationStarted,
+    "operation.finished": OperationFinished,
+    "retry.reserved": ReservationRecorded,
+    "retry.grant_changed": GrantChanged,
+    "retry.budget_exhausted": BudgetsExhausted,
+    "diagnosis.requested": DiagnosisRequested,
+    "diagnosis.round_recorded": DiagnosisRoundRecorded,
+    "diagnosis.concluded": DiagnosisConcluded,
+    "config.pinned": ConfigPinned,
+    "context.built": ContextRecorded,
 }
 
 type NewPayload = (
-    IntakeAccepted | SpecClassified | ClassificationFailed | StateChanged | AttemptRecorded | ReadinessChanged
-    | PlanAccepted | ReviewRecorded | TestRecorded | CheckpointRecorded | IntegrationInvalidated
-    | OperationRequested | OperationDenied | OperationStarted | OperationFinished | ReservationRecorded
-    | GrantChanged | BudgetsExhausted | DiagnosisRequested | DiagnosisRoundRecorded | DiagnosisConcluded
-    | ConfigPinned | ContextRecorded
+    IntakeAccepted
+    | SpecClassified
+    | ClassificationFailed
+    | StateChanged
+    | AttemptRecorded
+    | ReadinessChanged
+    | PlanAccepted
+    | ReviewRecorded
+    | TestRecorded
+    | CheckpointRecorded
+    | IntegrationInvalidated
+    | OperationRequested
+    | OperationDenied
+    | OperationStarted
+    | OperationFinished
+    | ReservationRecorded
+    | GrantChanged
+    | BudgetsExhausted
+    | DiagnosisRequested
+    | DiagnosisRoundRecorded
+    | DiagnosisConcluded
+    | ConfigPinned
+    | ContextRecorded
 )

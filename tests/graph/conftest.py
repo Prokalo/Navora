@@ -32,15 +32,26 @@ def ledger(tmp_path, clock):
 @pytest.fixture
 def intake():
     return SpecIntake(
-        identity=SpecIdentity.root(RunIdentity.start(ProjectIdentity.create())), spec_name="Billing",
-        objective="Add billing summary", requirements=(Requirement(key="R1", text="Summarize billing"),),
-        acceptance_criteria=(AcceptanceCriterion(key="A1", text="It works", requirement_keys=("R1",)),),
-        repository_ref="repository:assigned", config_ref="cfg-fixture", created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        identity=SpecIdentity.root(RunIdentity.start(ProjectIdentity.create())),
+        spec_name="Billing",
+        objective="Add billing summary",
+        requirements=(Requirement(key="R1", text="Summarize billing"),),
+        acceptance_criteria=(
+            AcceptanceCriterion(key="A1", text="It works", requirement_keys=("R1",)),
+        ),
+        repository_ref="repository:assigned",
+        config_ref="cfg-fixture",
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
 
 
 @pytest.fixture
 def run_id(ledger, intake):
     run_id = intake.identity.run_id
-    ledger.record(run_id, "run.created", "run", {"project_id": intake.identity.project_id, "intake": intake})
+    ledger.record(
+        run_id,
+        "run.created",
+        "run",
+        {"project_id": intake.identity.project_id, "intake": intake},
+    )
     return run_id

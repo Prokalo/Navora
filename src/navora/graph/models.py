@@ -5,8 +5,8 @@ from uuid import UUID
 
 from pydantic import Field, JsonValue
 
-from navora.contracts.state import Count, Record, Role
 from navora.context.builder import ContextItem
+from navora.contracts.state import Count, Record, Role
 from navora.tools.contracts import ToolCall
 
 
@@ -28,6 +28,7 @@ class ModelRequest(Record):
 
 class ModelResponse(Record):
     """Either tool calls or a final answer. There is deliberately no reasoning field."""
+
     tool_calls: tuple[ToolCall, ...] = ()
     final: dict[str, JsonValue] | None = None
     needs_input: str | None = None  # a question only a human can answer

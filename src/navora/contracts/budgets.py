@@ -52,7 +52,10 @@ class RetryBudgetState(Record):
 def specification_budget(spec: SpecState, limit: int = 2) -> RetryBudgetState:
     """A view of `SpecState.retries_used`, the only automatic specification counter."""
     return RetryBudgetState(
-        kind=BudgetKind.SPECIFICATION, scope_kind=ScopeKind.SPECIFICATION, scope_id=spec.spec_id, limit=limit,
+        kind=BudgetKind.SPECIFICATION,
+        scope_kind=ScopeKind.SPECIFICATION,
+        scope_id=spec.spec_id,
+        limit=limit,
         consumed=min(spec.retries_used, limit),
     )
 
@@ -64,10 +67,17 @@ class ReworkOrigin(StrEnum):
     DIAGNOSIS_OR_INFRASTRUCTURE = "diagnosis_or_infrastructure"
 
 
-def rework_scopes(origin: ReworkOrigin, *, parent_id: UUID4 | None = None, children: tuple[UUID4, ...] = ()):
+def rework_scopes(
+    origin: ReworkOrigin,
+    *,
+    parent_id: UUID4 | None = None,
+    children: tuple[UUID4, ...] = (),
+):
     """Which specifications each rework round charges one automatic retry."""
     if len(set(children)) != len(children) or parent_id in children:
-        raise ValueError("Affected children must be distinct from each other and the parent")
+        raise ValueError(
+            "Affected children must be distinct from each other and the parent"
+        )
     if origin == ReworkOrigin.CHILD_GATE and len(children) == 1:
         return children
     if origin == ReworkOrigin.INTEGRATION_CHILD and parent_id and children:
@@ -81,7 +91,9 @@ def rework_scopes(origin: ReworkOrigin, *, parent_id: UUID4 | None = None, child
 
 class BudgetExhausted(ValueError):
     def __init__(self, scope_ids: tuple[UUID4, ...]):
-        super().__init__("A required scope has no authorized retry; nothing is consumed")
+        super().__init__(
+            "A required scope has no authorized retry; nothing is consumed"
+        )
         self.scope_ids = scope_ids
 
 
@@ -91,8 +103,11 @@ class ReservationPreview(Record):
 
 
 def preview_reservation(
-    reservation: RetryReservation, *, budgets: tuple[RetryBudgetState, ...],
-    grants: tuple[HumanRetryGrant, ...] = (), recorded: tuple[RetryReservation, ...] = (),
+    reservation: RetryReservation,
+    *,
+    budgets: tuple[RetryBudgetState, ...],
+    grants: tuple[HumanRetryGrant, ...] = (),
+    recorded: tuple[RetryReservation, ...] = (),
 ) -> ReservationPreview:
     """The counters as they would be afterwards, or an error with nothing consumed.
 
@@ -100,10 +115,15 @@ def preview_reservation(
     """
     reservation = RetryReservation.model_validate(reservation)
     if not reservation.complete:
-        raise ValueError("A new reservation records its identity, trigger, authorization and time")
+        raise ValueError(
+            "A new reservation records its identity, trigger, authorization and time"
+        )
     unchanged = ReservationPreview(budgets=budgets, grants=grants)
     for previous in recorded:
-        if previous.reservation_id == reservation.reservation_id or previous.round_key == reservation.round_key:
+        if (
+            previous.reservation_id == reservation.reservation_id
+            or previous.round_key == reservation.round_key
+        ):
             if previous != reservation:
                 raise ValueError("Reservation identity reused with different facts")
             return unchanged
@@ -127,7 +147,11 @@ def preview_reservation(
             )
         else:
             grant = allowances.get(charge.grant_id)
-            if grant is None or grant.spec_id != charge.scope_id or grant.revoked_at is not None:
+            if (
+                grant is None
+                or grant.spec_id != charge.scope_id
+                or grant.revoked_at is not None
+            ):
                 raise ValueError("Grant does not authorize this scope")
             if budget.remaining >= charge.amount:
                 raise ValueError("A grant covers only an exhausted automatic budget")
@@ -141,4 +165,6 @@ def preview_reservation(
             )
     if exhausted:
         raise BudgetExhausted(tuple(exhausted))
-    return ReservationPreview(budgets=tuple(counters.values()), grants=tuple(allowances.values()))
+    return ReservationPreview(
+        budgets=tuple(counters.values()), grants=tuple(allowances.values())
+    )

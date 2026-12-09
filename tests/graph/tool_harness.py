@@ -11,15 +11,23 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-
 from helpers import initialize_root
+
 from navora.contracts.execution import ToolStatus
 from navora.contracts.state import Record, SpecState, Stage, Status
 from navora.identifiers import derive
 from navora.ledger.store import PersistenceFailure
 from navora.policy import Policy
 from navora.tools.contracts import (
-    Actor, Isolation, Risk, Scope, SideEffect, ToolCall, ToolContext, ToolDefinition, ToolRegistry,
+    Actor,
+    Isolation,
+    Risk,
+    Scope,
+    SideEffect,
+    ToolCall,
+    ToolContext,
+    ToolDefinition,
+    ToolRegistry,
 )
 from navora.tools.engine import ToolEngine
 
@@ -62,27 +70,53 @@ class Spy:
 
 
 def write_tool(spy, **changes) -> ToolDefinition:
-    return ToolDefinition(**{
-        "name": "apply_patch", "version": "1.0.0", "description": "mock write", "risk": Risk.T2,
-        "side_effect": SideEffect.WORKSPACE_MUTATION, "allowed_actors": {Actor.BUILDER}, "input_model": PathInput,
-        "output_model": Done, "handler": spy.handler, "reconcile": spy.reconcile, "replay_policy": "reconcile",
-        "mock": True, "path_arguments": ("path",), "scopes": {Scope.WORKSPACE}, "isolation": Isolation.WORKSPACE,
-        **changes,
-    })
+    return ToolDefinition(
+        **{
+            "name": "apply_patch",
+            "version": "1.0.0",
+            "description": "mock write",
+            "risk": Risk.T2,
+            "side_effect": SideEffect.WORKSPACE_MUTATION,
+            "allowed_actors": {Actor.BUILDER},
+            "input_model": PathInput,
+            "output_model": Done,
+            "handler": spy.handler,
+            "reconcile": spy.reconcile,
+            "replay_policy": "reconcile",
+            "mock": True,
+            "path_arguments": ("path",),
+            "scopes": {Scope.WORKSPACE},
+            "isolation": Isolation.WORKSPACE,
+            **changes,
+        }
+    )
 
 
 def read_tool(spy, **changes) -> ToolDefinition:
-    return ToolDefinition(**{
-        "name": "read_thing", "version": "1.0.0", "description": "mock read", "risk": Risk.T1,
-        "side_effect": SideEffect.READ_ONLY, "allowed_actors": {Actor.BUILDER, Actor.REVIEWER},
-        "input_model": Empty, "output_model": Done, "handler": spy.handler, "replay_policy": "safe_read",
-        "scopes": {Scope.REPOSITORY}, **changes,
-    })
+    return ToolDefinition(
+        **{
+            "name": "read_thing",
+            "version": "1.0.0",
+            "description": "mock read",
+            "risk": Risk.T1,
+            "side_effect": SideEffect.READ_ONLY,
+            "allowed_actors": {Actor.BUILDER, Actor.REVIEWER},
+            "input_model": Empty,
+            "output_model": Done,
+            "handler": spy.handler,
+            "replay_policy": "safe_read",
+            "scopes": {Scope.REPOSITORY},
+            **changes,
+        }
+    )
 
 
 def policy(*, max_tool_calls=None, runtime_retries=None) -> Policy:
     data = Policy().model_dump()
-    data["security"]["human_approval"] |= {"allowed_actors": ["owner"], "allowed_chats": ["chat"]}
+    data["security"]["human_approval"] |= {
+        "allowed_actors": ["owner"],
+        "allowed_chats": ["chat"],
+    }
     if max_tool_calls is not None:
         data["factory"]["execution_defaults"]["max_tool_calls"] = max_tool_calls
     if runtime_retries is not None:
@@ -92,8 +126,22 @@ def policy(*, max_tool_calls=None, runtime_retries=None) -> Policy:
 
 def git(path: Path, *arguments: str) -> None:
     subprocess.run(
-        ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
-         "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *arguments], check=True, capture_output=True,
+        [
+            "git",
+            "-C",
+            str(path),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            *arguments,
+        ],
+        check=True,
+        capture_output=True,
     )
 
 
@@ -112,41 +160,79 @@ class Rig:
     def __init__(self, ledger, intake, root: Path):
         self.ledger, self.run_id = ledger, intake.identity.run_id
         if ledger.state(self.run_id).run is None:
-            ledger.record(self.run_id, "run.created", "run", {
-                "project_id": intake.identity.project_id, "intake": intake})
+            ledger.record(
+                self.run_id,
+                "run.created",
+                "run",
+                {"project_id": intake.identity.project_id, "intake": intake},
+            )
         self.spec_id = initialize_root(ledger, self.run_id, intake)
-        self.repository, self.workspace = root / "assigned-repo", root / "assigned-workspace"
+        self.repository, self.workspace = (
+            root / "assigned-repo",
+            root / "assigned-workspace",
+        )
         self.repository.mkdir(exist_ok=True)
         self.workspace.mkdir(exist_ok=True)
 
     def context(self, actor=Actor.BUILDER, **changes) -> ToolContext:
-        return ToolContext(**{
-            "run_id": self.run_id, "spec_id": self.spec_id, "actor": actor, "repository": self.repository,
-            "workspace": self.workspace, **changes,
-        })
+        return ToolContext(
+            **{
+                "run_id": self.run_id,
+                "spec_id": self.spec_id,
+                "actor": actor,
+                "repository": self.repository,
+                "workspace": self.workspace,
+                **changes,
+            }
+        )
 
     def engine(self, *tools, policy_=None, **options) -> ToolEngine:
         options.setdefault("sleep", lambda _: None)
-        return ToolEngine(self.ledger, ToolRegistry(tools), policy_ or policy(), **options)
+        return ToolEngine(
+            self.ledger, ToolRegistry(tools), policy_ or policy(), **options
+        )
 
     def child(self):
         spec = SpecState(
-            spec_id=uuid4(), parent_spec_id=self.spec_id, spec_name="child", complexity="L1",
-            current_stage=Stage.ORCHESTRATE, status=Status.RUNNING, branch_name="navora/child",
+            spec_id=uuid4(),
+            parent_spec_id=self.spec_id,
+            spec_name="child",
+            complexity="L1",
+            current_stage=Stage.ORCHESTRATE,
+            status=Status.RUNNING,
+            branch_name="navora/child",
         )
-        self.ledger.record(self.run_id, "spec.initialized", str(spec.spec_id), {"spec": spec}, spec_id=spec.spec_id)
+        self.ledger.record(
+            self.run_id,
+            "spec.initialized",
+            str(spec.spec_id),
+            {"spec": spec},
+            spec_id=spec.spec_id,
+        )
         return spec.spec_id
 
     def execution(self, role="builder"):
         execution_id = derive(self.run_id, "execution", role)
-        self.ledger.record(self.run_id, "agent.started", str(execution_id), {
-            "execution_id": execution_id, "agent_id": derive("agent", role), "task_id": derive("task", role),
-            "role": role, "task_name": role, "stage": Stage.ORCHESTRATE,
-        }, spec_id=self.spec_id)
+        self.ledger.record(
+            self.run_id,
+            "agent.started",
+            str(execution_id),
+            {
+                "execution_id": execution_id,
+                "agent_id": derive("agent", role),
+                "task_id": derive("task", role),
+                "role": role,
+                "task_name": role,
+                "stage": Stage.ORCHESTRATE,
+            },
+            spec_id=self.spec_id,
+        )
         return execution_id
 
     def cancel(self) -> None:
-        self.ledger.record(self.run_id, "run.transitioned", "cancel", {"status": Status.CANCELLED})
+        self.ledger.record(
+            self.run_id, "run.transitioned", "cancel", {"status": Status.CANCELLED}
+        )
 
     def events(self, *types):
         return [item for item in self.ledger.events(self.run_id) if item.type in types]
@@ -155,7 +241,11 @@ class Rig:
 def run(engine, context, name="apply_patch", key="k", **arguments):
     if name == "apply_patch":
         arguments.setdefault("path", "a.py")
-    return engine.execute(context, ToolCall(call_id="call-1", name=name, arguments=arguments), operation_key=key)
+    return engine.execute(
+        context,
+        ToolCall(call_id="call-1", name=name, arguments=arguments),
+        operation_key=key,
+    )
 
 
 def refused(attempt) -> bool:
@@ -168,6 +258,7 @@ def refused(attempt) -> bool:
 
 
 # Proposed interfaces ---------------------------------------------------------
+
 
 def need(present: bool, interface: str) -> None:
     if not present:

@@ -17,10 +17,14 @@ def item(ref, size, kind=Kind.ARTIFACT, **fields):
 
 def build(*items, capacity=1000, reserve=0):
     return ContextBuilder(ContextPolicy(), offload_above=50).build(
-        items, execution_id=EXECUTION, capacity=capacity, output_reserve=reserve)
+        items, execution_id=EXECUTION, capacity=capacity, output_reserve=reserve
+    )
 
 
-@pytest.mark.parametrize(("size", "warning", "alert"), [(340, False, False), (360, True, False), (450, True, True)])
+@pytest.mark.parametrize(
+    ("size", "warning", "alert"),
+    [(340, False, False), (360, True, False), (450, True, True)],
+)
 def test_thresholds_alert_without_stopping(size, warning, alert):
     manifest = build(item("spec", size, Kind.SPECIFICATION)).manifest
     assert (manifest.warning, manifest.quality_alert) == (warning, alert)
@@ -30,8 +34,10 @@ def test_thresholds_alert_without_stopping(size, warning, alert):
 def test_deterministic_pruning_keeps_protected_and_offloads_retrievably():
     items = (
         item("spec", 100, Kind.SPECIFICATION),
-        item("plan", 100, version=1), item("plan", 100, version=2, content="new plan " * 40),
-        item("dup-a", 10, content="same"), item("dup-b", 10, content="same"),
+        item("plan", 100, version=1),
+        item("plan", 100, version=2, content="new plan " * 40),
+        item("dup-a", 10, content="same"),
+        item("dup-b", 10, content="same"),
         item("noise", 100, relevant=False),
         item("log", 300),
     )
@@ -45,8 +51,10 @@ def test_deterministic_pruning_keeps_protected_and_offloads_retrievably():
 
 
 def test_tool_message_groups_stay_complete():
-    pair = (item("call", 100, Kind.TOOL_CALL, group="g", relevant=False),
-            item("result", 400, Kind.TOOL_RESULT, group="g", relevant=False))
+    pair = (
+        item("call", 100, Kind.TOOL_CALL, group="g", relevant=False),
+        item("result", 400, Kind.TOOL_RESULT, group="g", relevant=False),
+    )
     assert [entry.group for entry in build(*pair).items] == ["g", "g"]
     with pytest.raises(ValueError, match="unmatched"):
         build(pair[0])

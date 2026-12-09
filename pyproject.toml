@@ -15,8 +15,17 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=9"]
+dev = [
+    "black>=26.12.0",
+    "coverage>=7.18.0",
+    "pytest>=9",
+    "ruff>=0.17.6",
+    "ty>=1.3.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]
 build-backend = "uv_build"
+
+[tool.ruff.lint]
+extend-select = ["B008", "B023", "BLE001", "FURB192", "RUF012", "RUF059", "RUF100", "S110", "SIM102", "TRY004"]

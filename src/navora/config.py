@@ -48,8 +48,12 @@ class _StrictLoader(yaml.SafeLoader):
 
 def _mapping(loader: _StrictLoader, node: yaml.MappingNode):
     keys = [loader.construct_object(key, deep=True) for key, _ in node.value]
-    if any(not isinstance(key, Hashable) for key in keys) or len(set(keys)) != len(keys):
-        raise yaml.constructor.ConstructorError(None, None, "duplicate or invalid key", node.start_mark)
+    if any(not isinstance(key, Hashable) for key in keys) or len(set(keys)) != len(
+        keys
+    ):
+        raise yaml.constructor.ConstructorError(
+            None, None, "duplicate or invalid key", node.start_mark
+        )
     return loader.construct_mapping(node)
 
 
@@ -59,8 +63,10 @@ _StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _m
 def read_yaml(path: Path) -> dict:
     try:
         value = yaml.load(path.read_text(encoding="utf-8"), Loader=_StrictLoader)
-    except (OSError, UnicodeError, yaml.YAMLError):
-        raise ConfigurationError(f"Unable to read {path.name}; check presence and syntax") from None
+    except OSError, UnicodeError, yaml.YAMLError:
+        raise ConfigurationError(
+            f"Unable to read {path.name}; check presence and syntax"
+        ) from None
     if not isinstance(value, dict):
         raise ConfigurationError(f"{path.name} must contain a mapping")
     return value
@@ -101,7 +107,9 @@ class SecurityConfig(ConfigModel):
     human_approval_required: Literal[True] = True
     autonomous_production_changes: Literal[False] = False
 
-    @field_validator("human_approval_required", "autonomous_production_changes", mode="before")
+    @field_validator(
+        "human_approval_required", "autonomous_production_changes", mode="before"
+    )
     @classmethod
     def validate_flag_type(cls, value: Any) -> Any:
         if type(value) is not bool:
@@ -125,7 +133,9 @@ class NavoraConfig(ConfigModel):
     def require_project(self) -> ConfiguredProject:
         """Validate that a caller has supplied a target before using it."""
         try:
-            return ConfiguredProject.model_validate(self.project.model_dump(exclude_none=True))
+            return ConfiguredProject.model_validate(
+                self.project.model_dump(exclude_none=True)
+            )
         except ValidationError as error:
             raise _validation_error("project", error) from None
 
@@ -151,14 +161,21 @@ _FIXED_FIELDS = {
 }
 
 _CONFIG_MODELS = (
-    NavoraConfig, ProjectConfig, ExecutionConfig, AgentConfig, SecurityConfig, ObservabilityConfig
+    NavoraConfig,
+    ProjectConfig,
+    ExecutionConfig,
+    AgentConfig,
+    SecurityConfig,
+    ObservabilityConfig,
 )
 _KNOWN_FIELDS = {field for model in _CONFIG_MODELS for field in model.model_fields}
 
 
 def _validation_error(source: str, error: ValidationError) -> ConfigurationError:
     problems = []
-    for detail in error.errors(include_input=False, include_context=False, include_url=False):
+    for detail in error.errors(
+        include_input=False, include_context=False, include_url=False
+    ):
         location = ".".join(
             part if part in _KNOWN_FIELDS else "<key>" for part in detail["loc"]
         )
@@ -191,7 +208,9 @@ def _validate_fixed_fields(
             ):
                 value = expected
             if type(value) is not type(expected) or value != expected:
-                raise ConfigurationError(f"{source}: {category}.{field} must be {expected!r}")
+                raise ConfigurationError(
+                    f"{source}: {category}.{field} must be {expected!r}"
+                )
             values[field] = expected
         checked[category] = values
     return checked
@@ -217,7 +236,7 @@ def _read_toml(path: Path) -> dict[str, Any]:
         if path == Path("navora.toml"):
             return {}
         raise ConfigurationError("TOML configuration file does not exist") from None
-    except (OSError, UnicodeError, ValueError):
+    except OSError, UnicodeError, ValueError:
         raise ConfigurationError(
             "Unable to read TOML configuration; check file syntax and permissions"
         ) from None
@@ -235,7 +254,7 @@ def _read_environment(
             for category in _FIXED_FIELDS
             if (raw := settings_source.env_vars.get(f"navora_{category}"))
         }
-    except (SettingsError, ValueError):
+    except SettingsError, ValueError:
         raise ConfigurationError(
             f"{source}: Could not decode a NAVORA_ setting; check that structured values use JSON"
         ) from None
@@ -268,14 +287,23 @@ def load_config(
     toml_settings = _validate_fixed_fields("TOML", _read_toml(Path(toml_path)))
     try:
         dotenv_source = DotEnvSettingsSource(_EnvironmentSettings, env_file=env_file)
-    except (OSError, UnicodeError):
-        raise ConfigurationError("Unable to read .env; check encoding and permissions") from None
+    except OSError, UnicodeError:
+        raise ConfigurationError(
+            "Unable to read .env; check encoding and permissions"
+        ) from None
 
     dotenv_settings = _read_environment(".env", dotenv_source)
-    environment_settings = _read_environment("environment", EnvSettingsSource(_EnvironmentSettings))
+    environment_settings = _read_environment(
+        "environment", EnvSettingsSource(_EnvironmentSettings)
+    )
     runtime_settings = _validate_fixed_fields("runtime overrides", overrides or {})
     merged = {}
-    for settings in (toml_settings, dotenv_settings, environment_settings, runtime_settings):
+    for settings in (
+        toml_settings,
+        dotenv_settings,
+        environment_settings,
+        runtime_settings,
+    ):
         merged = _merge_settings(merged, settings)
     try:
         return NavoraConfig.model_validate(merged)
