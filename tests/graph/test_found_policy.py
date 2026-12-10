@@ -104,6 +104,9 @@ def test_the_caller_cannot_choose_the_required_tests(tmp_path):
 
 def test_a_run_without_a_test_policy_asks_for_no_tests(tmp_path):
     factory = Factory(tmp_path)
+    data = factory.runtime.policy.model_dump()
+    data["factory"].pop("tests")
+    factory.runtime.policy = type(factory.runtime.policy).model_validate(data)
     done = factory.finish(factory.start())
     [(request, report)] = recorded(factory, done, "run_tests")
     assert request["tests"] == [] and report["outcomes"] == []

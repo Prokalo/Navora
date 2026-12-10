@@ -15,6 +15,11 @@ def policy():
         "allowed_actors": ["owner"],
         "allowed_chats": ["chat"],
     }
+    data["factory"]["tests"] = {
+        "unit": ["tests/unit/a", "tests/unit/b"],
+        "integration": ["tests/interface"],
+        "parent": ["tests/acceptance", "tests/unit/a"],
+    }
     return Policy.model_validate(data)
 
 

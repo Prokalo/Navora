@@ -158,6 +158,9 @@ def test_tests_run_under_another_policy_are_not_this_policys_evidence(tmp_path):
 
 def test_a_run_that_pinned_no_test_policy_has_no_test_evidence(tmp_path):
     factory = Factory(tmp_path)
+    data = factory.runtime.policy.model_dump()
+    data["factory"].pop("tests")
+    factory.runtime.policy = type(factory.runtime.policy).model_validate(data)
     done = factory.finish(factory.start())
     index = LedgerEvidenceIndex(factory.runtime.ledger, done.run_id)
     attempt = factory.attempts(done, "root")[-1]
