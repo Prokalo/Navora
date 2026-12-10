@@ -16,14 +16,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Check for non-documentation changes
+        id: changes
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          # The PR merge commit's first parent is the base used for this run.
+          if git diff --quiet --no-renames HEAD^1 HEAD -- . \
+            ':(exclude,glob)docs/**' \
+            ':(exclude,icase,glob)**/*.md' \
+            ':(exclude,icase,glob)**/*.markdown'; then
+            echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+            echo 'Documentation-only change. Skipping make all.'
+          else
+            status=$?
+            if [ "$status" -ne 1 ]; then
+              exit "$status"
+            fi
+          fi
       - name: Install uv
+        if: steps.changes.outputs.docs_only != 'true'
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: latest-known
           require-checksums: true
       - name: Install Python
+        if: steps.changes.outputs.docs_only != 'true'
         run: uv python install
       - name: Install locked dependencies
+        if: steps.changes.outputs.docs_only != 'true'
         run: uv sync --locked
       - name: Run quality checks
+        if: steps.changes.outputs.docs_only != 'true'
         run: make all
