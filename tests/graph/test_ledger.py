@@ -341,6 +341,29 @@ def test_operation_cannot_start_early_or_reuse_its_identity(ledger, run_id, inta
     assert before.operations[str(op_id)].status == ToolStatus.REQUESTED
     assert before.operations[str(op_id)].attempts == 0
 
+    for event_type, status, revision, attempts in (
+        ("tool.authorized", ToolStatus.AUTHORIZED, 1, 0),
+        ("tool.started", ToolStatus.RUNNING, 2, 1),
+    ):
+        entry = ledger.record(
+            run_id, event_type, status.value, spec_id=spec_id, operation_id=op_id
+        )
+        assert (
+            ledger.record(
+                run_id, event_type, status.value, spec_id=spec_id, operation_id=op_id
+            )
+            == entry
+        )
+        state = ledger.replay(run_id)
+        operation = state.operations[str(op_id)]
+        assert (operation.status, operation.revision, operation.attempts) == (
+            status,
+            revision,
+            attempts,
+        )
+        assert state == ledger.state(run_id)
+        assert state.cursor == entry.sequence
+
 
 def test_retry_reservations_reject_wrong_scope_stale_counters_and_reused_rounds(
     ledger, run_id, intake
