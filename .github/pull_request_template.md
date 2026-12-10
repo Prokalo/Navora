@@ -1,17 +1,25 @@
+## Spec ID
+
+<!-- Enter the spec ID, for example SPEC-002.5. -->
+
 ## Context
 
-<!-- Why is this change needed? Link the relevant issue or spec if there is one. -->
+<!-- Why is this change needed? Link the relevant issue if there is one. -->
 
 ## Summary
 
 <!-- Describe what changed and any impact on workflow, configuration, or existing ledgers. -->
 
-## Alternatives
+## Alternatives (optional)
 
 <!-- If relevant, describe other approaches considered and why you chose this one. -->
+
+## Acceptance criteria
+
+<!-- List each acceptance criterion and its status: passed, failed, or blocked. -->
 
 ## Test plan
 
 - [ ] `make all` passed
 
-<!-- List any targeted checks and their results. Explain any skipped or failed checks. -->
+<!-- Include verification output or a link to the results. Explain any skipped or failed checks. -->

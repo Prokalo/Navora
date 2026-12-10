@@ -21,6 +21,9 @@ GitHub Actions reports **Quality checks** on every pull request and push to `mai
 On pull requests limited to `docs/` or Markdown files, the job passes without
 installing dependencies or running `make all`. Other changes run the full gate,
 including formatting, lint, type checks, and pytest with branch coverage.
+The test suite includes the BAML generated-client drift check.
+The PR description check uses the [pull request template](.github/pull_request_template.md)
+to require a spec ID, context, summary, acceptance criteria status, and verification results.
 
 ## Core graph
 

@@ -1,0 +1,72 @@
+name: PR description lint
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  description:
+    name: PR description
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/pull_request_template.md
+          sparse-checkout-cone-mode: false
+      - name: Validate the PR description
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          def sections(markdown):
+              markdown = re.sub(r"<!--.*?(?:-->|$)", "", markdown, flags=re.DOTALL)
+              result = {}
+              content = []
+              fence = ""
+              for line in markdown.splitlines():
+                  if fence:
+                      if re.fullmatch(rf" {{0,3}}{fence[0]}{{{len(fence)},}}[ \t]*", line):
+                          fence = ""
+                      else:
+                          content.append(line)
+                      continue
+                  opening = re.match(r" {0,3}(`{3,}|~{3,})", line)
+                  if opening:
+                      fence = opening[1]
+                      continue
+                  heading = re.fullmatch(r" {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*", line)
+                  if heading and len(heading[1]) <= 2:
+                      content = result.setdefault(heading[2].casefold(), [])
+                  elif not heading:
+                      content.append(line)
+              return {name: "\n".join(lines) for name, lines in result.items()}
+
+          template = Path(".github/pull_request_template.md").read_text(encoding="utf-8")
+          required = [name for name in sections(template) if not name.endswith(" (optional)")]
+          if not {"spec id", "acceptance criteria", "test plan"}.issubset(required):
+              raise SystemExit("The PR template must require Spec ID, Acceptance criteria, and Test plan.")
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          body = sections(event["pull_request"]["body"] or "")
+
+          errors = []
+          for name in required:
+              content = body.get(name, "")
+              if name == "test plan":
+                  content = re.sub(r"^[ \t]*- \[[ xX]\] `make all` passed[ \t]*$", "", content, flags=re.MULTILINE)
+              content = re.sub(r"^[ \t]*[-*+] \[[ xX]\]", "", content, flags=re.MULTILINE)
+              if not any(char.isalnum() for char in content):
+                  errors.append(f"Fill in the '{name}' section from the PR template.")
+              elif name == "spec id" and not re.search(r"\bSPEC-[0-9]+(?:\.[0-9]+)*\b", content):
+                  errors.append("Include a spec ID such as SPEC-002.5 in the 'spec id' section.")
+
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print("All required PR description sections are filled in.")
+          PY
