@@ -15,18 +15,20 @@ from navora.contracts.execution import (
     ChildCommit,
     ClassificationError,
     IntegrationCheckpoint,
+    Route,
     classify,
     decompose,
     dependency_order,
+    route,
 )
 from navora.contracts.intake import orchestrator_input
+from navora.contracts.lifecycle import validate_stage
 from navora.contracts.state import (
     Action,
     ChildSpec,
     Complexity,
     DecisionStatus,
     DecisionType,
-    ErrorCategory,
     Role,
     SpecState,
     Stage,
@@ -54,6 +56,16 @@ NODES = (
     "human",
     "halt",
 )
+
+
+class TransitionRejected(ValueError):
+    """A stage change the lifecycle does not authorize. The run fails closed."""
+
+
+def integration_order(children) -> tuple[ChildSpec, ...]:
+    """Dependency order whose ties break on name, then identity, whatever the proposal order."""
+    ordered = sorted(children, key=lambda child: (child.spec_name, str(child.spec_id)))
+    return dependency_order(ordered)
 
 
 class MasterState(TypedDict, total=False):
@@ -88,7 +100,10 @@ class MasterGraph:
 
         def node(state: MasterState) -> dict:
             run_id = UUID(state["run_id"])
-            update = method(run_id, state)
+            try:
+                update = method(run_id, state)
+            except TransitionRejected as error:
+                update = self._halted(str(error), Status.BLOCKED)
             self.s.crash(f"before_checkpoint:{name}")
             return {**update, "cursor": self.s.ledger.head(run_id)}
 
@@ -96,6 +111,18 @@ class MasterGraph:
 
     def _root(self, run_id: UUID) -> UUID:
         return self.s.state(run_id).run.root_spec_id
+
+    def _stage(self, run_id: UUID, state: MasterState, key: str, stage: Stage) -> None:
+        """Move the root one authorized stage. A replayed move was already checked."""
+        root = self._root(run_id)
+        if self.s.ledger.find(run_id, "spec.transitioned", f"{root}:{key}") is None:
+            ledger = self.s.state(run_id)
+            rework = state.get("recoveries", 0) > 0 or bool(ledger.reservations)
+            try:
+                validate_stage(ledger.spec(root), stage, authorized_rework=rework)
+            except ValueError as error:
+                raise TransitionRejected(str(error)) from None
+        self.s.move(run_id, root, key, stage=stage)
 
     # Assessment -----------------------------------------------------------
 
@@ -152,10 +179,12 @@ class MasterGraph:
         )
 
     def _stopped(self, spec_id: UUID, outcome: SpecOutcome, resume: str) -> dict:
-        """Route an unvalidated specification outcome."""
-        if outcome.kind == "halted":
+        """Route an unvalidated specification outcome. An unknown outcome is never retried."""
+        if outcome.kind not in {"needs_input", "exhausted"}:
             return {
-                **self._halted(outcome.reason, Status.PAUSED),
+                **self._halted(
+                    outcome.reason or f"unknown outcome: {outcome.kind}", Status.PAUSED
+                ),
                 "gate": {"spec_id": str(spec_id)},
             }
         return {
@@ -187,6 +216,14 @@ class MasterGraph:
         root, intake = run.run.root_spec_id, run.intake
         clarifications = tuple(state.get("clarifications", {}).get(str(root), ()))
         constraints = (*intake.requirement_texts, *intake.constraint_texts)
+        # An older ledger may hold a root that reached DECOMPOSE without these stages.
+        early = run.spec(root).current_stage in {
+            Stage.ORCHESTRATE,
+            Stage.RESEARCH,
+            Stage.PLAN,
+        }
+        if early:
+            self._stage(run_id, state, "parent:research", Stage.RESEARCH)
         research = self.s.agent(
             run_id,
             root,
@@ -200,6 +237,8 @@ class MasterGraph:
         )
         if research.error:
             return self._parent_failure(root, research, "research")
+        if early:
+            self._stage(run_id, state, "parent:plan", Stage.PLAN)
         plan = self.s.agent(
             run_id,
             root,
@@ -218,15 +257,18 @@ class MasterGraph:
             children = decompose(root, plan.output.children)
         except ValueError as error:
             return self._halted(f"invalid decomposition: {error}", Status.BLOCKED)
-        self.s.move(run_id, root, "decompose", stage=Stage.DECOMPOSE)
+        self._stage(run_id, state, "decompose", Stage.DECOMPOSE)
         for child in children:
             self._initialize_child(run_id, child)
         return {"next": "children"}
 
     def _parent_failure(self, root: UUID, result, activity: str) -> dict:
-        if result.error.kind != ErrorCategory.MISSING_INFORMATION:
+        outcome = route(result.error)
+        if outcome != Route.CLARIFY:
+            blocked = outcome in {Route.BLOCK, Route.DENY}
             return self._halted(
-                f"{activity} failed: {result.error.kind}", Status.PAUSED
+                f"{activity} failed: {result.error.kind}",
+                Status.BLOCKED if blocked else Status.PAUSED,
             )
         return self._stopped(
             root,
@@ -261,7 +303,7 @@ class MasterGraph:
     def _ordered_children(self, run_id: UUID) -> tuple[ChildSpec, ...]:
         run = self.s.state(run_id)
         parent = run.spec(run.run.root_spec_id)
-        return dependency_order(
+        return integration_order(
             run.child_specs[str(item)] for item in parent.child_spec_ids
         )
 
@@ -338,11 +380,11 @@ class MasterGraph:
                 spec_id=root,
             )
         head = run.integrations[keep - 1].integrated_commit if keep else base
-        self.s.move(
+        self._stage(
             run_id,
-            root,
+            state,
             f"integrate:{head}:{state.get('recoveries', 0)}",
-            stage=Stage.INTEGRATE,
+            Stage.INTEGRATE,
         )
         for index in range(keep, len(ordered)):
             child, position = ordered[index], current[index]
@@ -420,9 +462,7 @@ class MasterGraph:
     def _parent_tests(self, run_id: UUID, state: MasterState) -> dict:
         root, candidate = self._root(run_id), state["candidate"]
         recoveries = state.get("recoveries", 0)
-        self.s.move(
-            run_id, root, f"parent_tests:{candidate}:{recoveries}", stage=Stage.TEST
-        )
+        self._stage(run_id, state, f"parent_tests:{candidate}:{recoveries}", Stage.TEST)
         report = self.s.operation(
             run_id,
             root,
