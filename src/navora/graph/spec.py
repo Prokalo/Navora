@@ -14,9 +14,16 @@ from navora.contracts.agent import (
     PlannerInput,
     ResearcherInput,
     ReviewerInput,
+    ReviewerOutput,
 )
+from navora.contracts.evidence import EvidenceKind, EvidenceRecord
 from navora.contracts.execution import SpecAttemptState, Trigger
+from navora.contracts.handoffs import EntryMode, SpecExecutionRequest
+from navora.contracts.identity import AttemptIdentity
+from navora.contracts.intake import SpecIntake
+from navora.contracts.lifecycle import validate_stage
 from navora.contracts.state import (
+    AcceptanceCriterion,
     Action,
     Complexity,
     ErrorCategory,
@@ -25,8 +32,10 @@ from navora.contracts.state import (
     Stage,
     Status,
 )
+from navora.graph.handoffs import FailureIntent, accept_spec_result
 from navora.graph.services import Services
 from navora.identifiers import commit_id, derive
+from navora.ledger.store import evidence_ref
 
 
 class SpecOutcome(Record):
@@ -45,6 +54,13 @@ class SpecGraphState(TypedDict, total=False):
     artifacts: tuple[str, ...]
     review_ref: str
     outcome: SpecOutcome
+
+
+class _Evidence(dict[str, EvidenceRecord]):
+    """The trusted index: only references the ledger attributes to one attempt."""
+
+    def resolve(self, ref: str) -> EvidenceRecord | None:
+        return self.get(ref)
 
 
 def rework_key(attempt_id) -> str:
@@ -165,6 +181,16 @@ class SpecGraph:
                 break
         if attempt is None:
             reservation = run.reservations.get(authorization)
+            if (
+                authorization == "initial"
+                and run.spec(spec_id).complexity == Complexity.L3
+            ):
+                return {
+                    "outcome": SpecOutcome(
+                        kind="halted",
+                        reason="An L3 specification is decomposed, not executed as a leaf",
+                    )
+                }
             if authorization != "initial" and (
                 reservation is None or not reservation.covers(spec_id)
             ):
@@ -271,7 +297,8 @@ class SpecGraph:
         """Run a role; a technical or model failure never becomes specification rework."""
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
         attempt_id = state["attempt_id"]
-        self.s.move(run_id, spec_id, f"{attempt_id}:{stage}", stage=stage)
+        if halted := self._enter(state, stage):
+            return None, halted
         result = self.s.agent(
             run_id,
             spec_id,
@@ -296,6 +323,30 @@ class SpecGraph:
         return None, self._halt(
             state, f"{role.value}: {result.error.kind}: {result.error.message}"
         )
+
+    def _enter(self, state, stage: Stage) -> dict | None:
+        """Move to a stage only along the lifecycle path; only authorized rework may go back."""
+        run_id, spec_id, attempt_id = (
+            state["run_id"],
+            state["spec_id"],
+            state["attempt_id"],
+        )
+        run = self.s.state(run_id)
+        key = f"{attempt_id}:{stage}"
+        if (
+            self.s.ledger.find(UUID(run_id), "spec.transitioned", f"{spec_id}:{key}")
+            is None
+        ):
+            try:
+                validate_stage(
+                    run.spec(spec_id),
+                    stage,
+                    authorized_rework=run.attempts[attempt_id].permit != "initial",
+                )
+            except ValueError as error:
+                return self._halt(state, str(error))
+        self.s.move(UUID(run_id), UUID(spec_id), key, stage=stage)
+        return None
 
     def _halt(self, state, reason: str) -> dict:
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
@@ -396,7 +447,10 @@ class SpecGraph:
             *requirements,
             *(f"Accept when: {item}" for item in criteria),
         ], ()
-        if plan := self._output(state, Role.PLANNER):
+        plan = self._output(state, Role.PLANNER)
+        if plan is None and run.spec(state["spec_id"]).complexity == Complexity.L2:
+            return self._halt(state, "Builder requires this specification's plan")
+        if plan:
             context += [f"Step: {step.objective}" for step in plan.steps]
         earlier = [
             item
@@ -449,7 +503,8 @@ class SpecGraph:
     def _test(self, state: SpecGraphState) -> dict:
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
         attempt_id = state["attempt_id"]
-        self.s.move(run_id, spec_id, f"{attempt_id}:{Stage.TEST}", stage=Stage.TEST)
+        if halted := self._enter(state, Stage.TEST):
+            return halted
         spec = self.s.state(run_id).spec(spec_id)
         sha = commit_id(attempt_id)
         report = self.s.operation(
@@ -467,6 +522,9 @@ class SpecGraph:
             return self._halt(state, f"tests could not run: {report.error.message}")
         if not report.output["passed"]:
             return self._gate_failed(state, "tests", (report.result_ref,))
+        accepted = self._accept(state, sha, report.result_ref)
+        if isinstance(accepted, FailureIntent):
+            return self._halt(state, f"evidence rejected: {accepted.error.message}")
         self.s.record(
             run_id,
             "attempt.finished",
@@ -476,7 +534,10 @@ class SpecGraph:
                 "status": Status.COMPLETED,
                 "commit_sha": sha,
                 "artifact_refs": state["artifacts"],
-                "evidence_refs": [report.result_ref],
+                "evidence_refs": [
+                    *accepted.review_evidence_refs,
+                    *accepted.test_evidence_refs,
+                ],
             },
             spec_id=spec_id,
         )
@@ -490,6 +551,119 @@ class SpecGraph:
         if spec.parent_spec_id is not None:
             self.s.move(run_id, spec_id, f"{attempt_id}:ready", status=Status.COMPLETED)
         return {"outcome": SpecOutcome(kind="validated", attempt_id=attempt_id)}
+
+    def _accept(self, state, sha: str, test_ref: str | None):
+        """SG-N07: pass this attempt's results through `accept_spec_result`.
+
+        The index holds only what the ledger attributes to this attempt's own
+        Builder, an approving Reviewer and its tests, each pinned to the exact commit.
+        """
+        run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
+        attempt_id = UUID(state["attempt_id"])
+        run = self.s.state(run_id)
+        assert run.run is not None
+        project_id = run.run.project_id
+        spec, attempt = run.spec(spec_id), run.attempts[state["attempt_id"]]
+        config = run.config_version or "unpinned"
+
+        def agent_ref(role: Role) -> str | None:
+            task = derive(run_id, "task", f"{attempt_id}:{role.value}")
+            found = [
+                item
+                for item in run.results.values()
+                if item.identity.task_id == task
+                and item.error is None
+                and (
+                    role != Role.REVIEWER
+                    or isinstance(item.output, ReviewerOutput)
+                    and item.output.passed
+                )
+            ]
+            return (
+                run.executions[str(found[-1].identity.execution_id)].result_ref
+                if found
+                else None
+            )
+
+        operation = run.operations.get(
+            str(derive(run_id, "tool", f"run_tests:{attempt_id}"))
+        )
+        if operation is None or operation.result_ref != test_ref:
+            test_ref = None
+        refs = {
+            EvidenceKind.ARTIFACT: agent_ref(Role.BUILDER),
+            EvidenceKind.REVIEW: agent_ref(Role.REVIEWER),
+            EvidenceKind.TEST: test_ref,
+        }
+        index = _Evidence()
+        for kind, ref in refs.items():
+            if ref:
+                self.s.ledger.evidence(ref)  # present and unaltered
+                index[ref] = EvidenceRecord(
+                    ref=ref,
+                    kind=kind,
+                    project_id=project_id,
+                    run_id=run_id,
+                    spec_id=spec_id,
+                    version=ref,
+                    attempt_id=attempt_id,
+                    commit_sha=sha,
+                    config_ref=config,
+                )
+        identity = AttemptIdentity(
+            project_id=project_id,
+            run_id=run_id,
+            spec_id=spec_id,
+            parent_spec_id=spec.parent_spec_id,
+            attempt_id=attempt_id,
+        )
+        rework = attempt.permit != "initial"
+        request = SpecExecutionRequest(
+            identity=identity,
+            spec=spec,
+            spec_revision=evidence_ref(self._specification(state)),
+            entry_mode=EntryMode.REWORK if rework else EntryMode.INITIAL,
+            workspace_ref=str(self.s.workspaces / str(spec_id)),
+            acceptance_criteria=self._criteria(state),
+            config_ref=config,
+            authorization_ref=attempt.permit if rework else None,
+        )
+        return accept_spec_result(
+            {
+                "identity": identity,
+                "status": Status.COMPLETED,
+                "commit_sha": sha,
+                **{
+                    name: tuple(filter(None, (refs[kind],)))
+                    for name, kind in (
+                        ("artifact_refs", EvidenceKind.ARTIFACT),
+                        ("review_evidence_refs", EvidenceKind.REVIEW),
+                        ("test_evidence_refs", EvidenceKind.TEST),
+                    )
+                },
+            },
+            request=request,
+            current_attempt_id=run.attempts_for(spec_id)[-1].attempt_id,
+            index=index,
+        )
+
+    def _criteria(self, state) -> tuple[AcceptanceCriterion, ...]:
+        """Typed criteria for a root; children and legacy intakes only record their texts."""
+        run = self.s.state(state["run_id"])
+        if state["spec_id"] not in run.child_specs and isinstance(
+            run.intake, SpecIntake
+        ):
+            return run.intake.acceptance_criteria
+        child = run.child_specs.get(state["spec_id"])
+        return tuple(
+            AcceptanceCriterion(
+                key=f"A{number}",
+                text=text,
+                requirement_keys=(child.requirement_keys if child else ())
+                or ("unspecified",),
+            )
+            for number, text in enumerate(self._specification(state)[1], 1)
+        )
 
     def _gate_failed(self, state, stage: str, evidence: tuple[str, ...] = ()) -> dict:
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
