@@ -202,10 +202,10 @@ def apply(state: RunProjection, event: LedgerEvent) -> RunProjection:
         next_state.rules_version = event.schema_version
     REDUCERS[event.type](next_state, event, event.data)
     next_state.cursor = event.sequence
-    if next_state.run is not None:
-        next_state.run = evolve(
-            next_state.run, updated_at=max(next_state.run.updated_at, event.timestamp)
-        )
+    assert next_state.run is not None, "Every projected event requires a run"
+    next_state.run = evolve(
+        next_state.run, updated_at=max(next_state.run.updated_at, event.timestamp)
+    )
     return next_state
 
 
