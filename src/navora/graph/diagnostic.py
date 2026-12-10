@@ -15,7 +15,7 @@ from navora.contracts.agent import (
     ResearcherInput,
     ReviewerInput,
 )
-from navora.contracts.execution import ACTION_FOR_ORIGIN, DiagnosticResult
+from navora.contracts.execution import ACTION_FOR_ORIGIN, DiagnosticResult, Route, route
 from navora.contracts.state import Role, Stage
 from navora.graph.services import Services
 from navora.graph.workflow_tools import Conflicts, FailedTests
@@ -27,6 +27,16 @@ COLLECTORS = (
     "get_git_diff",
     "get_dependency_graph",
 )
+
+
+STAGES = frozenset({"integration", "parent_tests", "delivery"})
+# Owners are proven but no single recovery fits them; a model cannot add ownership facts.
+MIXED = (
+    "Failures belong to more than one kind of scope; no single recovery is supported"
+)
+UNRELATED = "Failures reference unrelated scopes"
+# An exhausted retry or correction may try the next round; any other error stops diagnosis.
+SOFT = frozenset({Route.RUNTIME_RETRY, Route.MODEL_CORRECTION})
 
 
 def analyze(
@@ -56,7 +66,9 @@ def analyze(
             tuple(sorted(implicated)),
             "Every failure is owned by an identified child",
         )
-    return FailureOrigin.UNKNOWN, (), "Failures reference unrelated scopes"
+    if implicated - {parent_id} <= child_ids:
+        return FailureOrigin.UNKNOWN, (), MIXED
+    return FailureOrigin.UNKNOWN, (), UNRELATED
 
 
 class DiagnosticState(TypedDict, total=False):
@@ -87,7 +99,11 @@ class DiagnosticGraph:
         graph.add_conditional_edges(
             "analyze", lambda state: done(state, "investigate"), [END, "investigate"]
         )
-        graph.add_edge("investigate", "validate")
+        graph.add_conditional_edges(
+            "investigate",
+            lambda state: done(state, "validate"),
+            [END, "validate"],
+        )
         graph.add_conditional_edges(
             "validate", lambda state: done(state, "round"), [END, "round"]
         )
@@ -103,6 +119,16 @@ class DiagnosticGraph:
         key: str,
     ) -> DiagnosticResult:
         """One investigation per failed candidate; its rounds survive restarts."""
+        parent = self.s.state(run_id).specs.get(str(parent_id))
+        if (
+            parent is None
+            or parent.parent_spec_id is not None
+            or not parent.child_spec_ids
+            or failure_stage not in STAGES
+            or not commit_sha.strip()
+            or not key.strip()
+        ):
+            raise ValueError("Diagnosis needs a failed parent candidate of this run")
         state = self.graph.invoke(
             {
                 "run_id": str(run_id),
@@ -156,6 +182,18 @@ class DiagnosticGraph:
             diagnosis_id=UUID(state["diagnosis_id"]),
         )
 
+    def _stopped(self, state, evidence, *results) -> dict | None:
+        """A denial, budget stop or unknown effect ends the investigation; it is never retried."""
+        for result in results:
+            if result.error is not None and route(result.error) not in SOFT:
+                cause = f"Diagnosis stopped: {result.error.kind}"
+                return {
+                    "report": self._conclude(
+                        state, FailureOrigin.UNKNOWN, (), cause, evidence
+                    )
+                }
+        return None
+
     def _children(self, state) -> tuple[str, ...]:
         run = self.s.state(state["run_id"])
         return tuple(str(item) for item in run.spec(state["parent_id"]).child_spec_ids)
@@ -169,7 +207,9 @@ class DiagnosticGraph:
             result.result_ref for result in results.values() if result.result_ref
         )
         if any(result.error for result in results.values()):
-            return {"evidence": evidence}
+            return self._stopped(state, evidence, *results.values()) or {
+                "evidence": evidence
+            }
         origin, affected, cause = analyze(
             state["parent_id"],
             set(self._children(state)),
@@ -177,6 +217,8 @@ class DiagnosticGraph:
             Conflicts.model_validate(results["get_merge_conflicts"].output),
         )
         if origin == FailureOrigin.UNKNOWN:
+            if cause in (MIXED, UNRELATED):
+                return {"report": self._conclude(state, origin, (), cause, evidence)}
             return {"evidence": evidence}
         return {
             "evidence": evidence,
@@ -207,6 +249,8 @@ class DiagnosticGraph:
             stage=Stage.INTEGRATE,
             diagnosis_id=UUID(state["diagnosis_id"]),
         )
+        if stopped := self._stopped(state, state["evidence"], result):
+            return stopped
         hypotheses = result.output.hypotheses if result.output else ()
         hypothesis = next(
             (item for item in hypotheses if self._supported(state, item)), None
@@ -221,6 +265,8 @@ class DiagnosticGraph:
                 "spec_ids": [str(item) for item in hypothesis.affected_spec_ids],
             },
         )
+        if stopped := self._stopped(state, state["evidence"], test):
+            return stopped
         return {
             "hypothesis": hypothesis,
             "targeted": (
@@ -266,6 +312,8 @@ class DiagnosticGraph:
                 stage=Stage.INTEGRATE,
                 diagnosis_id=UUID(state["diagnosis_id"]),
             )
+            if stopped := self._stopped(state, state["evidence"], review):
+                return stopped
             if review.output and review.output.passed:
                 affected = tuple(str(item) for item in hypothesis.affected_spec_ids)
                 return {
