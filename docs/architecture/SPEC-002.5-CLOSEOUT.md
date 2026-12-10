@@ -87,7 +87,7 @@ Changed source (all in scope): `graph/agent.py` (flow additions above; the only 
 generated-code exclusions). Existing tests changed: `test_agent_graph.py` (call IDs now unique per
 cycle, because a repeated ID is a replay), `test_context.py` (additions only). Mandatory gates, tool
 permissions and default-deny dispatch are untouched.
-CI workflow, pull-request template and the README CI paragraph are developed on `workflow/quality-checks-workflow` and are not part of this change.
+Repository CI and PR-description linting are tracked separately from SPEC-002.5.
 
 ## Deleted-test recovery
 A slicing mistake removed a block of tests from `test_agent_acceptance.py` (the file is untracked, so
