@@ -52,6 +52,7 @@ from navora.tools.contracts import (
     ToolCall,
     ToolContext,
     ToolDefinition,
+    ToolIdentity,
     ToolRegistry,
     ToolResult,
     TransientFailure,
@@ -224,12 +225,22 @@ class ToolEngine:
         repository: Path | None = None,
         workspaces: Path | None = None,
         sandbox: bool = False,
+        defaults: tuple[ToolIdentity, ...] = (),
     ):
-        """`repository` and `workspaces` are the assigned roots; without them the caller is trusted."""
+        """`repository` and `workspaces` are the assigned roots; without them the caller is trusted.
+
+        `defaults` choose a version for names the policy leaves open; the policy wins.
+        """
         self.monotonic, self.alert = monotonic, alert
         self.ledger, self.policy = ledger, policy
+        chosen = {item.name for item in policy.tools.versions}
         self.registry = registry.freeze(
-            disabled=policy.tools.disabled, selected=policy.tools.versions, pins=pins
+            disabled=policy.tools.disabled,
+            selected=(
+                *policy.tools.versions,
+                *(item for item in defaults if item.name not in chosen),
+            ),
+            pins=pins,
         )
         self.protected = tuple(
             Path(item).resolve() for item in (ledger.path, *protected_paths)

@@ -29,8 +29,9 @@ from navora.graph.models import ModelAdapter
 from navora.graph.recovery import ReconciliationReport, reconcile, run_lock, unsettled
 from navora.graph.retry import RetryEngine
 from navora.graph.services import Services
-from navora.graph.workflow_tools import Backend, workflow_tools
+from navora.graph.workflow_tools import CURRENT, Backend, workflow_tools
 from navora.human import HumanGate, HumanReply, Notifier, Transport
+from navora.ledger.projection import UnpinnedConfiguration
 from navora.ledger.store import Ledger, PersistenceFailure
 from navora.policy import Policy
 from navora.tools.contracts import ToolRegistry, load_revocations
@@ -135,6 +136,7 @@ class Runtime:
             repository=self.repository,
             workspaces=self.workspaces,
             sandbox=True,  # simulated: every controlled-execution binding is a mock
+            defaults=CURRENT,
         )
         agents = AgentGraph(
             self.ledger,
@@ -163,6 +165,7 @@ class Runtime:
     def pinned_policy(self, run_id: UUID) -> Policy:
         """A run keeps the configuration it started with, whatever the files say now."""
         state = self.ledger.state(run_id)
+        state.pinned_config_ref()
         policy = Policy.model_validate(state.config)
         if policy.version != state.config_version:
             raise ConfigurationError(
@@ -246,7 +249,30 @@ class Runtime:
     def graph(self, run_id: UUID) -> MasterGraph:
         return MasterGraph(self.run_services(run_id), self.checkpointer)
 
+    def _refused(self, run_id: UUID) -> RunOutcome | None:
+        """Decision 4: a run that never pinned its configuration is never executed."""
+        try:
+            self._require_pinned(run_id)
+        except UnpinnedConfiguration as error:
+            return RunOutcome(
+                run_id=run_id,
+                status=Status.BLOCKED,
+                error=ExecutionError(
+                    code="configuration_unpinned",
+                    message=str(error),
+                    kind=ErrorCategory.AUTHORIZATION_DENIED,
+                ),
+            )
+        return None
+
+    def _require_pinned(self, run_id: UUID) -> None:
+        """Asked of the log, so it holds before a projection is rebuilt."""
+        if self.ledger.find(run_id, "config.pinned", "config") is None:
+            raise UnpinnedConfiguration
+
     def _drive(self, run_id: UUID, value) -> RunOutcome:
+        if refused := self._refused(run_id):
+            return refused
         try:
             self.graph(run_id).graph.invoke(value, self._config(run_id))
         except ToolHold as held:
@@ -270,6 +296,7 @@ class Runtime:
         )
 
     def reconcile(self, run_id: UUID) -> ReconciliationReport:
+        self._require_pinned(run_id)  # reconciliation records events
         return reconcile(
             self.ledger,
             self.checkpointer,
@@ -280,7 +307,7 @@ class Runtime:
     def resume(self, run_id: UUID) -> RunOutcome:
         """Reconcile, then continue from the last checkpoint. Recorded operations are not repeated."""
         with run_lock(self.ledger.path, run_id):
-            return self._resume(run_id)
+            return self._refused(run_id) or self._resume(run_id)
 
     def _resume(self, run_id: UUID) -> RunOutcome:
         report = self.reconcile(run_id)
@@ -339,6 +366,8 @@ class Runtime:
     def reply(self, reply: HumanReply) -> RunOutcome:
         """Validate and persist the decision first, then wake the graph."""
         with run_lock(self.ledger.path, reply.run_id):
+            if refused := self._refused(reply.run_id):
+                return refused
             self.reconcile(reply.run_id)
             self.run_services(reply.run_id).gate.submit(reply)
             return self._resume(reply.run_id)

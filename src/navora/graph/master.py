@@ -100,6 +100,9 @@ class MasterGraph:
 
         def node(state: MasterState) -> dict:
             run_id = UUID(state["run_id"])
+            self.s.state(
+                run_id
+            ).pinned_config_ref()  # decision 4: refuse, record nothing
             try:
                 update = method(run_id, state)
             except TransitionRejected as error:
@@ -371,14 +374,12 @@ class MasterGraph:
             ):
                 break
             keep = index + 1
-        if keep < len(run.integrations):
-            self.s.record(
-                run_id,
-                "integration.invalidated",
-                f"{self.s.ledger.head(run_id)}",
-                {"keep": keep},
-                spec_id=root,
-            )
+        self.s.invalidate_integration(
+            run_id,
+            root,
+            keep,
+            "Checkpoint no longer matches the base, order or ready child versions",
+        )
         head = run.integrations[keep - 1].integrated_commit if keep else base
         self._stage(
             run_id,

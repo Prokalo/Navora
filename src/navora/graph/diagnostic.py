@@ -119,6 +119,7 @@ class DiagnosticGraph:
         key: str,
     ) -> DiagnosticResult:
         """One investigation per failed candidate; its rounds survive restarts."""
+        self.s.state(run_id).pinned_config_ref()  # decision 4: refuse, record nothing
         parent = self.s.state(run_id).specs.get(str(parent_id))
         if (
             parent is None

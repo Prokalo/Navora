@@ -7,6 +7,7 @@ specification names, e.g. `review:api`, `tests:ui`, `integration:db`, `ci`.
 from collections import defaultdict
 from uuid import uuid4
 
+from navora.contracts.evidence import TestStatus
 from navora.contracts.state import Role
 from navora.graph import workflow_tools as ops
 from navora.graph.models import ModelRequest, ModelResponse, Usage
@@ -67,8 +68,24 @@ class MockWorld:
             "parent": "parent_tests",
         }[arguments.suite]
         passed = self.take(key)
-        return ops.TestReport(
-            passed=passed, failures=() if passed else (f"{key} failed",)
+        failures = () if passed else (f"{key} failed",)
+        if not isinstance(arguments, ops.TestRun):  # run_tests 1.0.0
+            return ops.TestReport(passed=passed, failures=failures)
+        # The runner reports each requested test; a failing script fails the first one.
+        return ops.TestRunReport(
+            passed=passed,
+            failures=failures,
+            operation_id=context.operation_id,
+            commit_sha=arguments.commit_sha,
+            outcomes=tuple(
+                ops.TestCase(
+                    test_id=test_id,
+                    status=(
+                        TestStatus.PASSED if passed or index else TestStatus.FAILED
+                    ),
+                )
+                for index, test_id in enumerate(arguments.tests)
+            ),
         )
 
     def _merge_child(self, context, arguments, label):

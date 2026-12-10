@@ -171,3 +171,20 @@ These do not record which repository and workspace they were allowed to touch.
 | Completed, failed or denied | Preserved and replayed as before |
 | Interrupted read | Read again |
 | Interrupted mutation, or one not yet dispatched | Paused as `legacy_operation`; never re-executed or reconciled |
+
+# Configuration, test policy and integration attempts (SPEC-002.6)
+
+- A run with no `config.pinned` event can be read (`state`, `replay`, `rebuild`,
+  event listing) but never executed. `Runtime.resume`, `reply` and `recover` return
+  `BLOCKED` with error `configuration_unpinned` and record nothing; `reconcile` and
+  the Master, Spec and Diagnostic graph entries raise `UnpinnedConfiguration`.
+- `factory.tests` names the tests each suite must report. Configurations pinned
+  before it existed keep their digest (the field is left out of the dump) and run as
+  before, but cannot produce `TestEvidence`. `load_policy` requires it.
+- `run_tests` 1.1.0 records the attempt and the required tests in its request, and
+  the runner's per-test outcomes, operation and commit in its report. Runs pinned to
+  1.0.0 keep that contract.
+- `integration.attempt_started` / `integration.attempt_finished` record a parent's
+  integration attempts, separate from its rework attempts. Older ledgers have none
+  and replay unchanged. `integration.invalidated` now also records `reason` and
+  `affected_spec_ids`; events with only `keep` replay as before.

@@ -23,7 +23,13 @@ from navora.contracts.events import (
     decode_event,
     validate_causation,
 )
-from navora.contracts.execution import Charge, HumanRetryGrant, IntegrationCheckpoint
+from navora.contracts.execution import (
+    Charge,
+    HumanRetryGrant,
+    IntegrationAttemptState,
+    IntegrationCheckpoint,
+    integration_attempt_id,
+)
 from navora.contracts.persistence import Checkpoint, Publication, SQLiteStore
 from navora.contracts.planning import NormalizedPlan
 from navora.identifiers import derive
@@ -92,6 +98,15 @@ def samples(intake):
         "consumed": 2,
     }
     identity_of_intake = intake.identity
+    integration = {
+        "run_id": derive("run"),
+        "parent_spec_id": parent.spec_id,
+        "base_commit": "main",
+        "sequence": 1,
+        "attempt_id": integration_attempt_id(derive("run"), parent.spec_id, "main", 1),
+        "started_at": b.NOW,
+    }
+    integrating = {"spec_id": parent.spec_id, "attempt_id": integration["attempt_id"]}
     return {
         "intake.accepted": (
             {"intake": intake},
@@ -130,6 +145,21 @@ def samples(intake):
         "integration.invalidated": (
             {"reason": "defect", "affected_spec_ids": (derive("a"),)},
             {"spec_id": parent.spec_id},
+        ),
+        "integration.attempt_started": (
+            {"attempt": IntegrationAttemptState(**integration, status="RUNNING")},
+            integrating,
+        ),
+        "integration.attempt_finished": (
+            {
+                "attempt": IntegrationAttemptState(
+                    **integration,
+                    status="COMPLETED",
+                    finished_at=b.NOW,
+                    integrated_commit="m",
+                )
+            },
+            integrating,
         ),
         "operation.requested": (
             {"kind": "tool", "name": "fetch_git_tags"},

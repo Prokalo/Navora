@@ -16,6 +16,7 @@ from navora.contracts.evidence import ReviewEvidence, TestEvidence
 from navora.contracts.execution import (
     DiagnosticResult,
     HumanRetryGrant,
+    IntegrationAttemptState,
     IntegrationCheckpoint,
     RetryReservation,
     SpecAttemptState,
@@ -72,6 +73,10 @@ class StateChanged(Record):
 
 class AttemptRecorded(Record):
     attempt: SpecAttemptState
+
+
+class IntegrationAttemptRecorded(Record):
+    attempt: IntegrationAttemptState
 
 
 class ReadinessChanged(Record):
@@ -192,6 +197,8 @@ NEW_PAYLOAD_TYPES = {
     "validation.test_recorded": TestRecorded,
     "integration.checkpointed": CheckpointRecorded,
     "integration.invalidated": IntegrationInvalidated,
+    "integration.attempt_started": IntegrationAttemptRecorded,
+    "integration.attempt_finished": IntegrationAttemptRecorded,
     "operation.requested": OperationRequested,
     "operation.denied": OperationDenied,
     "operation.started": OperationStarted,
@@ -218,6 +225,7 @@ type NewPayload = (
     | TestRecorded
     | CheckpointRecorded
     | IntegrationInvalidated
+    | IntegrationAttemptRecorded
     | OperationRequested
     | OperationDenied
     | OperationStarted

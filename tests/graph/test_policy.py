@@ -147,7 +147,13 @@ def test_secrets_are_refused_and_never_echoed(config_dir, old, new):
 def test_pinned_snapshot_is_immutable_and_unchanged_by_new_configuration(config_dir):
     # Digests recorded before SPEC-002.3: runs pinned then must still resume.
     assert Policy().version == "cfg-9b636d31b28ed60850173a23"
-    assert load_policy(config_dir).version == "cfg-172d34d2967b9544c742c496"
+    current = load_policy(config_dir)
+    assert (
+        current.version == "cfg-2ce555317fe90037dc979b06"
+    )  # with the O-09 test policy
+    before = current.model_dump(mode="json")
+    del before["factory"]["tests"]  # as pinned before the test policy existed
+    assert Policy.model_validate(before).version == "cfg-172d34d2967b9544c742c496"
     pinned = load_policy(config_dir)
     with pytest.raises(TypeError):
         pinned.agents[Role.BUILDER] = pinned.agents[Role.PLANNER]

@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Literal, Self
+from typing import Annotated, ClassVar, Literal, Self
 
 from pydantic import (
     AfterValidator,
@@ -71,12 +71,42 @@ class PersistencePolicy(ConfigModel):
     startup_reconciliation: Literal[True] = True
 
 
+TestIds = Annotated[tuple[NonEmptyString, ...], Field(min_length=1)]
+
+
+class TestPolicy(ConfigModel):
+    """The tests each suite must report (O-09). The runner, never a model, reports their outcomes."""
+
+    __test__: ClassVar[bool] = False
+
+    unit: TestIds
+    integration: TestIds
+    parent: TestIds
+
+    @model_validator(mode="after")
+    def validate_ids(self) -> Self:
+        if any(
+            len(set(ids)) != len(ids)
+            for ids in (self.unit, self.integration, self.parent)
+        ):
+            raise ValueError("A suite names each required test once")
+        return self
+
+    def required(
+        self, suite: Literal["unit", "integration", "parent"]
+    ) -> tuple[str, ...]:
+        return getattr(self, suite)
+
+
 class FactoryPolicy(ConfigModel):
     retries: Retries = Field(default_factory=Retries)
     execution_defaults: Limits = Field(default_factory=Limits)
     concurrency: Concurrency = Field(default_factory=Concurrency)
     budgets: Budgets = Field(default_factory=Budgets)
     persistence: PersistencePolicy = Field(default_factory=PersistencePolicy)
+    # None only in configurations pinned before the test policy existed; left out of the
+    # dump then, so their pinned digests still match. `load_policy` requires it.
+    tests: TestPolicy | None = Field(None, exclude_if=lambda value: value is None)
 
 
 class ContextPolicy(ConfigModel):
@@ -303,6 +333,8 @@ def load_policy(directory: Path = Path("config")) -> Policy:
         policy = Policy.model_validate_json(text, strict=True)
         if _numeric_flag(json.loads(text), policy.model_dump(mode="json")):
             raise ConfigurationError("Flags must be true or false")
+        if policy.factory.tests is None:
+            raise ConfigurationError("factory.tests: the test policy is required")
         return policy
     except ValidationError as error:
         problems = "; ".join(

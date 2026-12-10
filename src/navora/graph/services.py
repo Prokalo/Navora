@@ -6,13 +6,14 @@ from pathlib import Path
 from uuid import UUID
 
 from navora.contracts.agent import AgentInput, AgentResult, RoleInput, Workspace
+from navora.contracts.execution import IntegrationAttemptState, integration_attempt_id
 from navora.contracts.identity import ExecutionIdentity
-from navora.contracts.state import ErrorCategory, Role, Stage, Status
+from navora.contracts.state import TERMINAL, ErrorCategory, Role, Stage, Status
 from navora.graph.agent import AgentGraph
 from navora.graph.retry import RetryEngine
 from navora.human import HumanGate, Notifier
 from navora.identifiers import derive
-from navora.ledger.projection import RunProjection
+from navora.ledger.projection import RunProjection, dropped_children
 from navora.ledger.store import Ledger
 from navora.policy import Policy
 from navora.tools.contracts import Actor, ToolCall, ToolContext, ToolResult
@@ -114,6 +115,8 @@ class Services:
         **context,
     ) -> ToolResult:
         """A mandatory, graph-driven operation. No model chooses whether it happens."""
+        if name == "run_tests":
+            arguments = self._test_arguments(arguments)
         return hold(
             self.engine.execute(
                 ToolContext(
@@ -127,6 +130,90 @@ class Services:
                 ToolCall(call_id=key, name=name, arguments=arguments),
                 operation_key=f"{name}:{key}",
             )
+        )
+
+    def _test_arguments(self, arguments: dict) -> dict:
+        """The pinned test policy, never the caller, names the tests a run must report (O-09)."""
+        arguments = {key: value for key, value in arguments.items() if key != "tests"}
+        tool = self.engine.registry.selected.get("run_tests")
+        if tool is None or "tests" not in tool.input_model.model_fields:
+            arguments.pop("attempt_id", None)  # a run pinned to run_tests 1.0.0
+            return arguments
+        policy = self.policy.factory.tests
+        return arguments | {
+            "tests": list(policy.required(arguments["suite"]) if policy else ())
+        }
+
+    def start_integration(
+        self, run_id: UUID, parent_spec_id: UUID, base_commit: str
+    ) -> IntegrationAttemptState:
+        """Open the parent's integration attempt on an explicit base, or resume the open one.
+
+        Integration attempts are their own lineage, separate from parent rework attempts.
+        """
+        current = self.state(run_id).current_integration(parent_spec_id)
+        if current is not None and current.status not in TERMINAL:
+            if current.base_commit != base_commit:
+                raise ValueError(
+                    "The open integration attempt is pinned to another base"
+                )
+            return current
+        sequence = current.sequence + 1 if current else 1
+        attempt_id = integration_attempt_id(
+            run_id, parent_spec_id, base_commit, sequence
+        )
+        self.record(
+            run_id,
+            "integration.attempt_started",
+            str(attempt_id),
+            {
+                "attempt_id": attempt_id,
+                "base_commit": base_commit,
+                "sequence": sequence,
+            },
+            spec_id=parent_spec_id,
+        )
+        return self.state(run_id).integration_attempts[str(attempt_id)]
+
+    def finish_integration(
+        self,
+        run_id: UUID,
+        attempt: IntegrationAttemptState,
+        status: Status,
+        integrated_commit: str | None = None,
+    ) -> IntegrationAttemptState:
+        self.record(
+            run_id,
+            "integration.attempt_finished",
+            str(attempt.attempt_id),
+            {
+                "attempt_id": attempt.attempt_id,
+                "status": status,
+                "integrated_commit": integrated_commit,
+            },
+            spec_id=attempt.parent_spec_id,
+        )
+        return self.state(run_id).integration_attempts[str(attempt.attempt_id)]
+
+    def invalidate_integration(
+        self, run_id: UUID, parent_spec_id: UUID, keep: int, reason: str
+    ) -> None:
+        """Drop persisted checkpoints past the compatible prefix, as a recorded fact, before re-integrating."""
+        integrations = self.state(run_id).integrations
+        if keep >= len(integrations):
+            return
+        self.record(
+            run_id,
+            "integration.invalidated",
+            f"{self.ledger.head(run_id)}",
+            {
+                "keep": keep,
+                "reason": reason,
+                "affected_spec_ids": dropped_children(
+                    integrations[:keep], integrations[keep:]
+                ),
+            },
+            spec_id=parent_spec_id,
         )
 
     def move(

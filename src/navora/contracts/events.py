@@ -24,6 +24,7 @@ from navora.contracts.event_payloads import (
     DiagnosisRoundRecorded,
     GrantChanged,
     IntakeAccepted,
+    IntegrationAttemptRecorded,
     NewPayload,
     PlanAccepted,
     ReadinessChanged,
@@ -97,6 +98,8 @@ class EventType(StrEnum):
     TEST_RECORDED = "validation.test_recorded"
     INTEGRATION_CHECKPOINTED = "integration.checkpointed"
     INTEGRATION_INVALIDATED = "integration.invalidated"
+    INTEGRATION_ATTEMPT_STARTED = "integration.attempt_started"
+    INTEGRATION_ATTEMPT_FINISHED = "integration.attempt_finished"
     OPERATION_REQUESTED = "operation.requested"
     OPERATION_DENIED = "operation.denied"
     OPERATION_STARTED = "operation.started"
@@ -309,6 +312,8 @@ REQUIRED = {
     "validation.test_recorded": ("spec_id", "attempt_id", "config_ref"),
     "integration.checkpointed": ("spec_id", "attempt_id"),
     "integration.invalidated": ("spec_id",),
+    "integration.attempt_started": ("spec_id", "attempt_id"),
+    "integration.attempt_finished": ("spec_id", "attempt_id"),
     "operation.requested": ("operation_id",),
     "operation.denied": ("operation_id",),
     "operation.started": ("operation_id", "operation_attempt_id"),
@@ -480,6 +485,15 @@ class Event(Record):
                 (payload.attempt.spec_id, self.spec_id),
                 (payload.attempt.attempt_id, self.attempt_id),
                 (payload.attempt.status in allowed, True),
+            ]
+        elif isinstance(payload, IntegrationAttemptRecorded):
+            finished = self.event_type == EventType.INTEGRATION_ATTEMPT_FINISHED
+            attempt = payload.attempt
+            pairs = [
+                (attempt.run_id, self.run_id),
+                (attempt.parent_spec_id, self.spec_id),
+                (attempt.attempt_id, self.attempt_id),
+                (attempt.status in TERMINAL, finished),
             ]
         elif isinstance(payload, ReadinessChanged):
             expected = self.event_type == EventType.READINESS_SET

@@ -103,6 +103,7 @@ class SpecGraph:
         authorization: str = "initial",
         clarifications: tuple[str, ...] = (),
     ) -> SpecOutcome:
+        self.s.state(run_id).pinned_config_ref()  # decision 4: refuse, record nothing
         state = self.graph.invoke(
             {
                 "run_id": str(run_id),
@@ -255,6 +256,7 @@ class SpecGraph:
                     "subject": run.spec(spec_id).spec_name,
                     "commit_sha": attempt.commit_sha,
                     "validation_revision": readiness.revision,
+                    "attempt_id": str(attempt_id),
                 },
             )
             if report.error:
@@ -516,6 +518,7 @@ class SpecGraph:
                 "suite": "unit",
                 "subject": spec.spec_name,
                 "commit_sha": sha,
+                "attempt_id": attempt_id,
             },
         )
         if report.error:
@@ -564,7 +567,7 @@ class SpecGraph:
         assert run.run is not None
         project_id = run.run.project_id
         spec, attempt = run.spec(spec_id), run.attempts[state["attempt_id"]]
-        config = run.config_version or "unpinned"
+        config = run.pinned_config_ref()
 
         def agent_ref(role: Role) -> str | None:
             task = derive(run_id, "task", f"{attempt_id}:{role.value}")

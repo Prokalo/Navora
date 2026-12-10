@@ -73,14 +73,19 @@ def test_ac01_every_simulated_effect_went_through_the_engine(tmp_path):
 
 
 def test_ac02_published_registry_manifest_is_unchanged(tmp_path):
-    """Captured at 6689414. Per-tool digests are in fixtures/published_tools.json."""
+    """Captured at 6689414; run_tests 1.1.0 published for O-09 (SPEC-002.6 round 2).
+
+    Per-tool digests are in fixtures/published_tools.json.
+    """
     runtime = Factory(tmp_path).runtime
     registry = runtime.services(runtime.policy).engine.registry
     assert (
-        registry.digest == "reg-f6ad95edbeb35ddb47fd8644"
-        and len(registry.definitions) == 20
+        registry.digest == "reg-b14b84e828b713317c68301b"
+        and len(registry.definitions) == 21
     )
-    assert all(version == "1.0.0" for version, _ in registry.pins.values())
+    assert {name: version for name, (version, _) in registry.pins.items()} == {
+        name: "1.1.0" if name == "run_tests" else "1.0.0" for name in registry.pins
+    }
 
 
 def test_ac02_frozen_definitions_carry_no_executable_callbacks(tmp_path):
