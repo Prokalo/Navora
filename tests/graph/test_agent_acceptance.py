@@ -1,5 +1,6 @@
 """SPEC-002.5 acceptance tests for the shared agent graph (AC01-AC11, AC16)."""
 
+import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 from test_agent_graph import DONE, Script, final, fresh, tools
 
 from navora.config import AgentConfig
+from navora.context.builder import ContextBuilder
 from navora.contracts.agent import (
     AgentInput,
     BuilderInput,
@@ -26,12 +28,20 @@ from navora.contracts.agent import (
 )
 from navora.contracts.execution import ToolStatus
 from navora.contracts.identity import ExecutionIdentity
-from navora.contracts.state import ErrorCategory, ExecutionError, Role, Status
+from navora.contracts.state import (
+    ChildSpec,
+    Complexity,
+    ErrorCategory,
+    ExecutionError,
+    Role,
+    SpecState,
+    Status,
+)
 from navora.graph.agent import AgentGraph
 from navora.graph.baml_adapter import BamlModelAdapter
 from navora.graph.models import ModelResponse, Usage
 from navora.identifiers import derive
-from navora.ledger.store import PersistenceFailure
+from navora.ledger.store import LedgerConflict, PersistenceFailure
 from navora.policy import Policy
 from navora.tools.contracts import ToolCall, ToolRegistry, ToolResult
 from navora.tools.engine import ToolEngine
@@ -81,8 +91,9 @@ CASES = {
 
 
 @pytest.fixture
-def world(ledger, run_id, intake, tmp_path):
-    spec_id = initialize_root(ledger, run_id, intake)
+def world(ledger, run_id, intake, tmp_path, request):
+    complexity = getattr(request, "param", Complexity.L1)
+    spec_id = initialize_root(ledger, run_id, intake, complexity)
 
     def request(role=Role.BUILDER):
         return AgentInput(
@@ -821,3 +832,380 @@ def test_wp3_a_changed_prompt_identity_after_start_fails_closed(world):
     second = adapter("b" * 64)
     assert world.run(second, call=call).error.code == "config_changed"
     assert not second.requests
+
+
+def test_agent_timeout_after_warning_stops_inference_and_replays_failure(world):
+    elapsed = 0.0
+    alerts = []
+
+    def respond(step):
+        nonlocal elapsed
+        elapsed += 5
+        return tools("get_execution_state", prefix=f"step{step}")
+
+    model = Script(respond)
+    request = world.request()
+    policy = Policy().restrict(
+        inactivity_timeout_seconds=6, absolute_timeout_seconds=10
+    )
+    options = {
+        "call": request,
+        "monotonic": lambda: elapsed,
+        "alert": lambda **alert: alerts.append(alert),
+    }
+    result = world.run(model, policy, **options)
+
+    assert result.status == Status.FAILED
+    assert (result.error.kind, result.error.code) == (
+        ErrorCategory.BUDGET_EXCEEDED,
+        "agent_timeout",
+    )
+    assert [call.step for call in model.requests] == [1, 2]
+    assert [event.data["signal"] for event in world.events("execution.warning")] == [
+        "inactivity_warning",
+        "inactivity_warning",
+    ]
+    assert [event.data["signal"] for event in world.events("execution.timeout")] == [
+        "absolute_timeout"
+    ]
+    assert [alert["kind"] for alert in alerts] == [
+        "execution.inactivity_warning",
+        "execution.inactivity_warning",
+        "execution.absolute_timeout",
+    ]
+    assert len(world.events("agent.failed")) == 1
+    assert world.events("agent.completed") == []
+    assert world.run(model, policy, **options) == result
+    assert len(model.requests) == 2
+
+
+def test_model_needs_input_records_question_and_finishes_without_tool_calls(world):
+    question = "Which acceptance criterion takes priority?"
+    model = Script(ModelResponse(needs_input=question))
+    request = world.request()
+    result = world.run(model, call=request)
+
+    assert result.status == Status.FAILED
+    assert (result.error.kind, result.error.code, result.error.message) == (
+        ErrorCategory.MISSING_INFORMATION,
+        "needs_input",
+        question,
+    )
+    assert result.output is None
+    assert [
+        event.type for event in world.events("model.responded", "agent.failed")
+    ] == ["model.responded", "agent.failed"]
+    assert world.events("tool.requested", "agent.completed") == []
+    assert world.run(model, call=request) == result
+    assert len(model.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("response", "code"),
+    [
+        ({"final": []}, "adapter_contract"),
+        (TimeoutError("private transport details"), "model_error"),
+    ],
+)
+def test_adapter_failure_is_durable_and_never_dispatches_tools(world, response, code):
+    model = Script(response)
+    request = world.request()
+    result = world.run(model, call=request)
+
+    assert result.status == Status.FAILED
+    assert result.error.kind == ErrorCategory.UNEXPECTED_FAILURE
+    assert result.error.code == code
+    assert "private transport details" not in result.error.message
+    assert [event.data["error"]["code"] for event in world.events("model.failed")] == [
+        code
+    ]
+    assert world.events("tool.requested", "agent.completed") == []
+    assert world.run(model, call=request) == result
+    assert len(model.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("factory_limits", "role_limits", "message"),
+    [
+        ({}, {"max_total_tokens": 3}, "Agent token budget is exhausted"),
+        ({"max_spec_tokens": 3}, {}, "Cumulative resource budget is exhausted"),
+        ({"max_spec_cost_usd": 0.5}, {}, "Cumulative resource budget is exhausted"),
+        ({"max_run_cost_usd": 0.5}, {}, "Cumulative resource budget is exhausted"),
+        ({}, {"max_cost_usd": 0.5}, "Cumulative resource budget is exhausted"),
+    ],
+)
+def test_usage_at_a_budget_limit_prevents_the_next_model_call(
+    world, factory_limits, role_limits, message
+):
+    policy = Policy.model_validate(
+        {
+            "factory": {"budgets": factory_limits},
+            "agents": {"builder": {"agent": "builder", "budgets": role_limits}},
+        }
+    )
+    response = tools("get_execution_state").model_copy(
+        update={"usage": Usage(input_tokens=2, output_tokens=1, cost_usd=0.5)}
+    )
+    model = Script(response, final())
+    result = world.run(model, policy)
+
+    assert result.status == Status.FAILED
+    assert (result.error.kind, result.error.code, result.error.message) == (
+        ErrorCategory.BUDGET_EXCEEDED,
+        "budget",
+        message,
+    )
+    assert result.metrics.total_tokens == 3
+    assert [request.step for request in model.requests] == [1]
+    assert len(world.events("model.responded")) == 1
+    assert len(world.events("agent.failed")) == 1
+    assert world.events("agent.completed") == []
+
+
+def test_empty_model_replies_request_a_correction_then_fail(world):
+    model = Script(ModelResponse())
+    result = world.run(model)
+
+    assert result.status == Status.FAILED
+    assert result.error.kind == ErrorCategory.INVALID_OUTPUT
+    assert result.error.code == "corrections_exhausted"
+    assert [request.step for request in model.requests] == [1, 2, 3]
+    assert [event.data["exhausted"] for event in world.events("agent.correction")] == [
+        False,
+        False,
+        True,
+    ]
+    assert world.events("tool.requested", "agent.completed") == []
+
+
+def test_agent_conflict_returns_typed_failure_without_recording_a_result(
+    world, monkeypatch
+):
+    original = world.ledger.record
+
+    def conflicting(run_id, event_type, *args, **kwargs):
+        if event_type == "agent.started":
+            raise LedgerConflict("private record details")
+        return original(run_id, event_type, *args, **kwargs)
+
+    monkeypatch.setattr(world.ledger, "record", conflicting)
+    model = Script(final())
+    request = world.request()
+    result = world.run(model, call=request)
+
+    assert result.status == Status.FAILED
+    assert (result.error.kind, result.error.code) == (
+        ErrorCategory.UNEXPECTED_FAILURE,
+        "record_conflict",
+    )
+    assert result.identity == request.identity
+    assert "private record details" not in result.error.message
+    assert model.requests == []
+    assert world.events("agent.started", "agent.failed", "agent.completed") == []
+
+
+def test_foundation_agent_protocol_returns_the_projected_result(world, tmp_path):
+    model = Script(final())
+    request = world.request()
+    policy = Policy()
+    engine = ToolEngine(
+        world.ledger, ToolRegistry(retrieval_tools(world.ledger)), policy
+    )
+    graph = AgentGraph(world.ledger, engine, model, policy, repository=tmp_path)
+
+    result = asyncio.run(graph.execute(request))
+
+    assert result.status == Status.COMPLETED
+    assert (
+        world.ledger.replay(request.identity.run_id).results[
+            str(request.identity.execution_id)
+        ]
+        == result
+    )
+    assert [call.execution_id for call in model.requests] == [
+        request.identity.execution_id
+    ]
+
+    (completed,) = world.events("agent.completed")
+    with pytest.raises(ValueError, match="Invocation already finished"):
+        world.ledger.record(
+            completed.run_id,
+            completed.type,
+            "duplicate-completion",
+            completed.data,
+            spec_id=completed.spec_id,
+        )
+    assert world.events("agent.completed") == [completed]
+    assert (
+        world.ledger.replay(completed.run_id).results[
+            str(request.identity.execution_id)
+        ]
+        == result
+    )
+
+
+def test_invalid_context_blocks_the_model_with_a_typed_failure(world, monkeypatch):
+    def reject(*args, **kwargs):
+        raise ValueError("A model is never invoked with unmatched tool messages")
+
+    monkeypatch.setattr(ContextBuilder, "build", reject)
+    model = Script(final())
+    result = world.run(model)
+
+    assert result.status == Status.FAILED
+    assert (result.error.kind, result.error.code) == (
+        ErrorCategory.INVALID_OUTPUT,
+        "context_invalid",
+    )
+    assert (
+        result.error.message == "A model is never invoked with unmatched tool messages"
+    )
+    assert not model.requests
+    assert world.events("model.requested", "context.built", "agent.completed") == []
+    assert len(world.events("agent.failed")) == 1
+
+
+def test_compaction_keeps_tool_evidence_and_audits_thresholds_with_alerts_disabled(
+    world, monkeypatch
+):
+    output = {"log": "Verbose test output. " * 1000}
+    _engine_returning(
+        monkeypatch,
+        lambda call, operation: ToolResult(
+            operation_id=operation,
+            call_id=call.call_id,
+            name=call.name,
+            status=ToolStatus.COMPLETED,
+            output=output,
+        ),
+    )
+    alerts = []
+    model = Script(tools("get_execution_state"), final())
+    model.capacity = 4000
+    policy = Policy.model_validate({"notifications": {"emit_context_alerts": False}})
+
+    assert (
+        world.run(model, policy, alert=lambda **info: alerts.append(info)).status
+        == Status.COMPLETED
+    )
+
+    (compacted,) = world.events("context.compacted")
+    (ref,) = compacted.data["manifest"]["offloaded"]
+    assert json.loads(world.ledger.evidence(ref)) == output
+    (result_item,) = [
+        item for item in model.requests[1].context if item.kind == "tool_result"
+    ]
+    (call_item,) = [
+        item for item in model.requests[1].context if item.kind == "tool_call"
+    ]
+    assert ref in result_item.content and result_item.group == call_item.group
+    assert world.events("context.quality_exceeded")
+    assert alerts == []
+
+
+def test_model_deadlines_discard_late_replies_and_stop_at_the_configured_retry_count(
+    world,
+):
+    elapsed = 0.0
+
+    def late_response(_):
+        nonlocal elapsed
+        elapsed += 181
+        return final()
+
+    model = Script(late_response)
+    policy = Policy.model_validate({"factory": {"retries": {"runtime": 1}}})
+    result = world.run(model, policy, monotonic=lambda: elapsed)
+
+    assert result.status == Status.FAILED
+    assert (result.error.kind, result.error.code) == (
+        ErrorCategory.TRANSIENT_FAILURE,
+        "retries_exhausted",
+    )
+    assert [request.step for request in model.requests] == [1, 1]
+    assert world.events("model.responded", "agent.completed") == []
+    assert (
+        len(world.events("model.requested")) == len(world.events("model.failed")) == 1
+    )
+
+
+def test_resumed_timeout_reuses_its_record_and_spent_time(world):
+    request = world.request()
+    identity = request.identity
+    key = f"{identity.execution_id}:0:context"
+    world.ledger.record(
+        identity.run_id,
+        "execution.progress",
+        key,
+        {"execution_id": identity.execution_id, "active_seconds": 10},
+        spec_id=identity.spec_id,
+    )
+    original = world.ledger.record(
+        identity.run_id,
+        "execution.timeout",
+        f"{key}:absolute_timeout",
+        {"signal": "absolute_timeout"},
+        spec_id=identity.spec_id,
+    )
+    model = Script(final())
+    policy = Policy().restrict(
+        inactivity_timeout_seconds=6, absolute_timeout_seconds=10
+    )
+
+    result = world.run(model, policy, call=request, monotonic=lambda: 0.0)
+
+    assert result.error.code == "agent_timeout"
+    assert model.requests == []
+    assert world.events("execution.timeout") == [original]
+    assert (
+        len(world.events("execution.progress"))
+        == len(world.events("agent.failed"))
+        == 1
+    )
+
+
+@pytest.mark.parametrize("world", [Complexity.L3], indirect=True)
+def test_specification_budget_rolls_up_only_usage_from_its_own_specification(world):
+    parent = world.request()
+    identity = parent.identity
+    child = ChildSpec(
+        spec_id=uuid4(),
+        parent_spec_id=identity.spec_id,
+        spec_name="Child",
+        specification="Build child",
+        complexity_level=Complexity.L1,
+    )
+    spec = SpecState(
+        spec_id=child.spec_id,
+        parent_spec_id=identity.spec_id,
+        spec_name=child.spec_name,
+        complexity=Complexity.L1,
+        current_stage="BUILD",
+        status="RUNNING",
+    )
+    world.ledger.record(
+        identity.run_id,
+        "spec.initialized",
+        str(spec.spec_id),
+        {"spec": spec, "child": child},
+        spec_id=spec.spec_id,
+    )
+    policy = Policy.model_validate({"factory": {"budgets": {"max_spec_cost_usd": 0.5}}})
+    paid = final().model_copy(update={"usage": Usage(input_tokens=2, cost_usd=0.5)})
+    assert world.run(Script(paid), policy, call=parent).status == Status.COMPLETED
+
+    request = world.request()
+    request = request.model_copy(
+        update={
+            "identity": request.identity.model_copy(
+                update={"spec_id": child.spec_id, "parent_spec_id": identity.spec_id}
+            )
+        }
+    )
+    model = Script(final())
+    assert world.run(model, policy, call=request).status == Status.COMPLETED
+    assert [call.spec_id for call in model.requests] == [child.spec_id]
+    assert [event.spec_id for event in world.events("model.responded")] == [
+        identity.spec_id,
+        child.spec_id,
+    ]
