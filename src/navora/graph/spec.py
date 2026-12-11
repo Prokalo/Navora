@@ -8,14 +8,21 @@ from typing import TypedDict
 from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
+from pydantic import ValidationError
 
 from navora.contracts.agent import (
+    AgentResult,
     BuilderInput,
+    BuilderOutput,
+    DependencyVersion,
     PlannerInput,
+    PlannerOutput,
     ResearcherInput,
+    ResearcherOutput,
     ReviewerInput,
     ReviewerOutput,
 )
+from navora.contracts.budgets import specification_budget
 from navora.contracts.evidence import (
     EvidenceError,
     EvidenceKind,
@@ -23,6 +30,7 @@ from navora.contracts.evidence import (
     validate_readiness,
 )
 from navora.contracts.execution import (
+    ROUTES,
     ChildCommit,
     Route,
     SpecAttemptState,
@@ -30,10 +38,15 @@ from navora.contracts.execution import (
     Trigger,
     route,
 )
-from navora.contracts.handoffs import EntryMode, SpecExecutionRequest
+from navora.contracts.handoffs import (
+    EntryMode,
+    SpecExecutionRequest,
+    SpecExecutionResult,
+)
 from navora.contracts.identity import AttemptIdentity
 from navora.contracts.intake import SpecIntake
 from navora.contracts.lifecycle import validate_stage
+from navora.contracts.planning import NormalizedPlan, PlanError, normalize_plan
 from navora.contracts.state import (
     AcceptanceCriterion,
     Action,
@@ -45,11 +58,12 @@ from navora.contracts.state import (
     Stage,
     Status,
 )
+from navora.graph.channels import SpecExecutionState, validate_channels
 from navora.graph.evidence_index import LedgerEvidenceIndex
 from navora.graph.handoffs import FailureIntent, accept_spec_result
 from navora.graph.services import Services
 from navora.identifiers import commit_id, derive
-from navora.ledger.store import evidence_ref
+from navora.ledger.store import IntegrityFailure, evidence_ref
 
 
 class SpecOutcome(Record):
@@ -57,9 +71,12 @@ class SpecOutcome(Record):
     attempt_id: UUID | None = None
     round_key: str | None = None
     reason: str | None = None
-    route: str | None = (
+    route: Route | None = (
         None  # SG08: the `execution.route` a failure took, when it has one
     )
+    # MG03: the request the attempt executed and its result; the receiver accepts the result
+    request: SpecExecutionRequest | None = None
+    result: SpecExecutionResult | None = None
 
 
 class SpecGraphState(TypedDict, total=False):
@@ -67,10 +84,33 @@ class SpecGraphState(TypedDict, total=False):
     spec_id: str
     authorization: str
     clarifications: tuple[str, ...]
+    dependencies: tuple[ChildCommit, ...]  # the prerequisite versions Master supplied
     attempt_id: str
+    request: SpecExecutionRequest
+    research_ref: str | None  # exact refs of this attempt's results (SG04)
+    plan_ref: str | None
+    artifact_refs: tuple[str, ...]
     artifacts: tuple[str, ...]
     review_ref: str
     outcome: SpecOutcome
+
+
+def _why(error: Exception) -> str:
+    """Fixed text for a rejected request; validation errors never echo their input."""
+    return str(error) if isinstance(error, EvidenceError) else "The request is invalid"
+
+
+def current_versions(run, needs) -> tuple[ChildCommit, ...]:
+    """IG03: the current version of each ready prerequisite, from its readiness record."""
+    return tuple(
+        ChildCommit.model_validate(
+            run.readiness[str(item)].model_dump(
+                include={"spec_id", "attempt_id", "commit_sha"}
+            )
+        )
+        for item in needs
+        if run.readiness[str(item)].ready
+    )
 
 
 def rework_key(attempt_id) -> str:
@@ -112,7 +152,13 @@ class SpecGraph:
         *,
         authorization: str = "initial",
         clarifications: tuple[str, ...] = (),
+        dependencies: tuple[ChildCommit, ...] | None = None,
     ) -> SpecOutcome:
+        """Run or resume one attempt; the outcome carries its request and typed result.
+
+        `dependencies` is the prerequisite snapshot Master derived from current readiness;
+        a direct caller that gives none is held to the current readiness instead.
+        """
         self.s.state(run_id).pinned_config_ref()  # decision 4: refuse, record nothing
         state = self.graph.invoke(
             {
@@ -120,10 +166,15 @@ class SpecGraph:
                 "spec_id": str(spec_id),
                 "authorization": authorization,
                 "clarifications": tuple(clarifications),
+                **(
+                    {"dependencies": tuple(dependencies)}
+                    if dependencies is not None
+                    else {}
+                ),
             },
             {"recursion_limit": 200},
         )
-        return state["outcome"]
+        return self._handoff(run_id, spec_id, state["outcome"], state.get("request"))
 
     @staticmethod
     def _next(state: SpecGraphState, target: str) -> str:
@@ -219,21 +270,107 @@ class SpecGraph:
                 if granted
                 else Trigger.AUTOMATIC_REWORK if reservation else Trigger.INITIAL
             )
+            try:  # MG03, IG03: the request is fixed, and its snapshot verified, before dispatch
+                request = self._request(
+                    run, spec_id, attempt_id, authorization, state.get("dependencies")
+                )
+            except (EvidenceError, ValidationError) as error:
+                return {"outcome": SpecOutcome(kind="halted", reason=_why(error))}
             self.s.record(
                 run_id,
                 "attempt.started",
                 str(attempt_id),
-                {"attempt_id": attempt_id, "trigger": trigger, "permit": authorization},
+                {
+                    "attempt_id": attempt_id,
+                    "trigger": trigger,
+                    "permit": authorization,
+                    "request_ref": evidence_ref(request),
+                },
                 spec_id=spec_id,
+                evidence=(request,),
             )
         else:
+            try:
+                request = self._request_of(run_id, spec_id, attempt)
+                self._verify_dependencies(
+                    run, spec_id, request.dependency_versions, state.get("dependencies")
+                )
+            except EvidenceError as error:
+                return {"outcome": self._unverified(attempt, str(error))}
             self.s.move(
                 run_id,
                 spec_id,
                 f"resume:{attempt_id}:{len(state['clarifications'])}",
                 status=Status.RUNNING,
             )
-        return {"attempt_id": str(attempt_id), "authorization": authorization}
+        return {
+            "attempt_id": str(attempt_id),
+            "authorization": authorization,
+            "request": request,
+            "research_ref": None,
+            "plan_ref": None,
+            "artifact_refs": (),
+        }
+
+    def _request(
+        self, run, spec_id, attempt_id, permit: str, supplied
+    ) -> SpecExecutionRequest:
+        """Identity, revision, workspace, criteria, configuration and prerequisites of one attempt."""
+        state = {"run_id": str(run.run.run_id), "spec_id": str(spec_id)}
+        rework = permit != "initial"
+        child = run.child_specs.get(str(spec_id))
+        current = current_versions(run, child.dependency_ids if child else ())
+        snapshot = current if supplied is None else tuple(supplied)
+        self._verify_dependencies(run, spec_id, snapshot, supplied)
+        return SpecExecutionRequest(
+            identity=self._identity(run, spec_id, attempt_id),
+            spec=run.spec(spec_id),
+            spec_revision=evidence_ref(self._specification(state)),
+            entry_mode=EntryMode.REWORK if rework else EntryMode.INITIAL,
+            workspace_ref=str(self.s.workspaces / str(spec_id)),
+            acceptance_criteria=self._criteria(state),
+            config_ref=run.pinned_config_ref(),
+            authorization_ref=permit if rework else None,
+            dependency_versions=snapshot,
+        )
+
+    def _verify_dependencies(self, run, spec_id, snapshot, supplied) -> None:
+        """IG03: exactly the declared prerequisites, each at its current ready version."""
+        child = run.child_specs.get(str(spec_id))
+        needs = child.dependency_ids if child else ()
+        if supplied is not None and tuple(supplied) != tuple(snapshot):
+            raise EvidenceError("The prerequisite versions differ from those supplied")
+        if {item.spec_id for item in snapshot} != set(needs) or set(snapshot) != set(
+            current_versions(run, needs)
+        ):
+            raise EvidenceError(
+                "The prerequisite versions are not the current ready versions"
+            )
+
+    def _request_of(self, run_id, spec_id, attempt) -> SpecExecutionRequest:
+        """The request recorded when the attempt started.
+
+        An older attempt recorded none: it is rebuilt only when it has no prerequisites,
+        since nothing else proves which versions it was built on.
+        """
+        started = self.s.ledger.find(run_id, "attempt.started", str(attempt.attempt_id))
+        ref = started.data.get("request_ref") if started else None
+        ref = None if ref is None else str(ref)
+        run = self.s.state(run_id)
+        if ref is None:
+            child = run.child_specs.get(str(spec_id))
+            if child and child.dependency_ids:
+                raise EvidenceError("The attempt records no prerequisite versions")
+            return self._request(run, spec_id, attempt.attempt_id, attempt.permit, ())
+        try:
+            request = SpecExecutionRequest.model_validate(self.s.ledger.evidence(ref))
+        except IntegrityFailure, ValidationError:
+            raise EvidenceError(
+                "The attempt's recorded request is unreadable"
+            ) from None
+        if request.identity != self._identity(run, spec_id, attempt.attempt_id):
+            raise EvidenceError("The recorded request belongs to another attempt")
+        return request
 
     @staticmethod
     def _unverified(attempt: SpecAttemptState, why: str) -> SpecOutcome:
@@ -334,6 +471,8 @@ class SpecGraph:
                     reason=report.error.message,
                     route=route(report.error),
                 )
+            child = run.child_specs.get(str(spec_id))
+            checked = current_versions(run, child.dependency_ids if child else ())
             try:  # O-10: readiness is only ever built by `validate_readiness`
                 index = LedgerEvidenceIndex(self.s.ledger, run_id)
                 test = self._test_evidence(index, report.result_ref)
@@ -351,6 +490,7 @@ class SpecGraph:
                         test,
                         index.review_evidence(review_ref),
                         readiness.revision + 1,
+                        checked,
                     )
             except (EvidenceError, StopIteration) as error:
                 return SpecOutcome(
@@ -366,6 +506,8 @@ class SpecGraph:
                     {
                         "attempt_id": attempt_id,
                         "evidence_ref": report.result_ref,
+                        # IG03: the prerequisite versions this revalidation actually checked
+                        "dependency_versions": checked,
                     },
                     spec_id=spec_id,
                 )
@@ -390,12 +532,15 @@ class SpecGraph:
 
     def _invoke(
         self, state, role: Role, payload, stage: Stage
-    ) -> tuple[object, dict | None]:
-        """Run a role; a technical or model failure never becomes specification rework."""
+    ) -> tuple[object, str | None, dict | None]:
+        """Run a role; a technical or model failure never becomes specification rework.
+
+        Returns the output and the exact reference of the result that carries it.
+        """
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
         attempt_id = state["attempt_id"]
         if halted := self._enter(state, stage):
-            return None, halted
+            return None, None, halted
         result = self.s.agent(
             run_id,
             spec_id,
@@ -404,15 +549,23 @@ class SpecGraph:
             f"{attempt_id}:{role.value}",
             stage=stage,
             clarifications=state["clarifications"],
+            attempt_id=UUID(attempt_id),
         )
         if result.error is None:
-            return result.output, None
-        return None, self._stop(
-            state,
-            result.error,
-            f"{role.value}: {result.error.kind}: {result.error.message}",
-            stage.value.lower(),
-            f"{attempt_id}:{role.value}:{result.identity.execution_id}",
+            execution = self.s.state(run_id).executions[
+                str(result.identity.execution_id)
+            ]
+            return result.output, execution.result_ref, None
+        return (
+            None,
+            None,
+            self._stop(
+                state,
+                result.error,
+                f"{role.value}: {result.error.kind}: {result.error.message}",
+                stage.value.lower(),
+                f"{attempt_id}:{role.value}:{result.identity.execution_id}",
+            ),
         )
 
     def _stop(
@@ -451,6 +604,10 @@ class SpecGraph:
         )
         run = self.s.state(run_id)
         key = f"{attempt_id}:{stage}"
+        try:  # MG10: the attempt runs only as a valid view of its own request
+            self._channels(state)
+        except ValueError:
+            return self._halt(state, "The execution state does not match its request")
         if (
             self.s.ledger.find(UUID(run_id), "spec.transitioned", f"{spec_id}:{key}")
             is None
@@ -465,6 +622,30 @@ class SpecGraph:
                 return self._halt(state, str(error))
         self.s.move(UUID(run_id), UUID(spec_id), key, stage=stage)
         return None
+
+    def _channels(self, state) -> dict:
+        """The canonical `SpecExecutionState` of this attempt, built from its request and the ledger."""
+        run = self.s.state(state["run_id"])
+        spec, request = run.spec(state["spec_id"]), state["request"]
+        refs = {
+            name: state[name]
+            for name in ("research_ref", "plan_ref")
+            if state.get(name) is not None
+        }
+        return validate_channels(
+            SpecExecutionState,
+            {
+                "request": request,
+                "spec": spec,
+                "attempt": run.attempts[state["attempt_id"]],
+                "workspace_ref": str(self.s.workspaces / str(spec.spec_id)),
+                "budget": specification_budget(
+                    spec, self.s.policy.factory.retries.specification
+                ),
+                "artifact_refs": tuple(state.get("artifact_refs", ())),
+                **refs,
+            },
+        )
 
     def _halt(self, state, reason: str, path: Route | None = None) -> dict:
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
@@ -532,21 +713,35 @@ class SpecGraph:
             )
         return intake.objective, intake.criterion_texts, constraints
 
-    def _output(self, state, role: Role):
-        """The latest validated output of a role for this specification: clean data, no conversation."""
+    def _keys(self, state) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """O-06: the requirement and criterion keys the plan must cover."""
         run = self.s.state(state["run_id"])
+        child = run.child_specs.get(state["spec_id"])
+        if child:
+            return child.requirement_keys, child.criterion_keys
+        intake = run.intake
+        assert intake is not None
+        keys = lambda items: tuple(i.key for i in items if hasattr(i, "key"))
+        return keys(intake.requirements), keys(
+            getattr(intake, "acceptance_criteria", ())
+        )
+
+    def _latest(self, run, attempt_id, role: Role) -> tuple[AgentResult, str] | None:
+        """This attempt's own latest successful result of a role, and its reference."""
+        task = derive(run.run.run_id, "task", f"{attempt_id}:{role.value}")
         found = [
-            result
-            for result in run.results.values()
-            if str(result.identity.spec_id) == state["spec_id"]
-            and result.role == role
-            and result.output
+            item
+            for item in run.results.values()
+            if item.identity.task_id == task and item.error is None and item.output
         ]
-        return found[-1].output if found else None
+        if not found:
+            return None
+        execution = run.executions[str(found[-1].identity.execution_id)]
+        return found[-1], str(execution.result_ref)
 
     def _research(self, state: SpecGraphState) -> dict:
         objective, _, requirements = self._specification(state)
-        _, stop = self._invoke(
+        _, ref, stop = self._invoke(
             state,
             Role.RESEARCHER,
             ResearcherInput(
@@ -555,36 +750,109 @@ class SpecGraph:
             ),
             Stage.RESEARCH,
         )
-        return stop or {}
+        return stop or {"research_ref": ref}
 
     def _plan(self, state: SpecGraphState) -> dict:
         objective, _, requirements = self._specification(state)
-        research = self._output(state, Role.RESEARCHER)
-        _, stop = self._invoke(
+        request = state["request"]
+        try:  # SG04: the Planner runs only on this attempt's recorded research
+            research = LedgerEvidenceIndex(
+                self.s.ledger, UUID(state["run_id"])
+            ).role_result(
+                state.get("research_ref") or "",
+                Role.RESEARCHER,
+                attempt_id=state["attempt_id"],
+                config_ref=request.config_ref,
+            )
+        except EvidenceError as error:
+            return self._halt(state, f"Planner requires validated research: {error}")
+        assert isinstance(research.output, ResearcherOutput)
+        requirement_keys, criterion_keys = self._keys(state)
+        _, ref, stop = self._invoke(
             state,
             Role.PLANNER,
             PlannerInput(
                 objective=objective,
-                research_findings=research.findings if research else (),
+                research_findings=research.output.findings,
                 constraints=requirements,
+                requirement_keys=requirement_keys,
+                criterion_keys=criterion_keys,
             ),
             Stage.PLAN,
         )
-        return stop or {}
+        return stop or {"plan_ref": ref}
+
+    def _validated_plan(self, state) -> NormalizedPlan:
+        """SG04: the plan the Builder may use, normalized against this request's keys.
+
+        A first attempt uses its own research and plan. Ordinary rework reuses the pair of
+        the attempt that planned, only when that attempt's request is compatible with this
+        one: same specification revision, criteria, configuration and complexity.
+        """
+        run_id, request = UUID(state["run_id"]), state["request"]
+        run = self.s.state(run_id)
+        owner = UUID(state["attempt_id"])
+        research_ref, plan_ref = state.get("research_ref"), state.get("plan_ref")
+        if plan_ref is None:
+            first = run.attempts_for(request.identity.spec_id)[0]
+            earlier = self._request_of(run_id, first.spec_id, first)
+            if (
+                earlier.spec_revision,
+                earlier.acceptance_criteria,
+                earlier.config_ref,
+                earlier.spec.complexity,
+            ) != (
+                request.spec_revision,
+                request.acceptance_criteria,
+                request.config_ref,
+                request.spec.complexity,
+            ):
+                raise EvidenceError("The earlier plan was made for another request")
+            owner = first.attempt_id
+            found = [
+                self._latest(run, owner, role)
+                for role in (Role.RESEARCHER, Role.PLANNER)
+            ]
+            research_ref, plan_ref = (item[1] if item else "" for item in found)
+        index = LedgerEvidenceIndex(self.s.ledger, run_id)
+        index.role_result(
+            research_ref or "",
+            Role.RESEARCHER,
+            attempt_id=owner,
+            config_ref=request.config_ref,
+        )
+        plan = index.role_result(
+            plan_ref or "",
+            Role.PLANNER,
+            attempt_id=owner,
+            config_ref=request.config_ref,
+            upstream=research_ref,
+        )
+        requirement_keys, criterion_keys = self._keys(state)
+        assert isinstance(plan.output, PlannerOutput)
+        return normalize_plan(
+            plan.output,
+            spec_id=request.identity.spec_id,
+            complexity=request.spec.complexity,
+            requirement_keys=requirement_keys,
+            criterion_keys=criterion_keys,
+        )
 
     def _build(self, state: SpecGraphState) -> dict:
         objective, criteria, requirements = self._specification(state)
         run = self.s.state(state["run_id"])
         attempt = run.attempts[state["attempt_id"]]
+        request = state["request"]
         context, feedback = [
             *requirements,
             *(f"Accept when: {item}" for item in criteria),
         ], ()
-        plan = self._output(state, Role.PLANNER)
-        if plan is None and run.spec(state["spec_id"]).complexity == Complexity.L2:
-            return self._halt(state, "Builder requires this specification's plan")
-        if plan:
-            context += [f"Step: {step.objective}" for step in plan.steps]
+        if request.spec.complexity == Complexity.L2:
+            try:  # SG04: only a validated, covering plan reaches the Builder
+                plan = self._validated_plan(state)
+            except (EvidenceError, PlanError) as error:
+                return self._halt(state, f"Builder requires a validated plan: {error}")
+            context += [f"Step: {task.objective}" for task in plan.tasks]
         earlier = [
             item
             for item in run.attempts_for(attempt.spec_id)
@@ -594,8 +862,9 @@ class SpecGraph:
             context.append(
                 f"Previous attempt failed at: {earlier[-1].failure_stage or 'delivery'}"
             )
-            review = self._output(state, Role.REVIEWER)
-            feedback = review.critique if review else ()
+            review = self._latest(run, earlier[-1].attempt_id, Role.REVIEWER)
+            if review and isinstance(review[0].output, ReviewerOutput):
+                feedback = review[0].output.critique
         context += [
             f"Human instructions: {item.instructions}"
             for item in run.decisions.values()
@@ -603,25 +872,42 @@ class SpecGraph:
             and item.instructions
             and item.selected_action in {Action.RETURN_TO_BUILDER, Action.REJECT}
         ]
-        output, stop = self._invoke(
+        output, ref, stop = self._invoke(
             state,
             Role.BUILDER,
             BuilderInput(
                 step_specification=objective,
                 relevant_context=tuple(context),
                 review_feedback=feedback,
+                dependency_versions=tuple(
+                    DependencyVersion.model_validate(item.model_dump())
+                    for item in request.dependency_versions
+                ),
             ),
             Stage.BUILD,
         )
-        return stop or {"artifacts": output.artifacts}
+        return stop or {"artifacts": output.artifacts, "artifact_refs": (ref,)}
 
     def _review(self, state: SpecGraphState) -> dict:
         objective, criteria, _ = self._specification(state)
-        output, stop = self._invoke(
+        (ref,) = state.get("artifact_refs") or ("",)
+        try:  # SG04: review the recorded implementation of this attempt, by its version
+            built = LedgerEvidenceIndex(
+                self.s.ledger, UUID(state["run_id"])
+            ).role_result(
+                ref,
+                Role.BUILDER,
+                attempt_id=state["attempt_id"],
+                config_ref=state["request"].config_ref,
+            )
+        except EvidenceError as error:
+            return self._halt(state, f"Reviewer requires the recorded build: {error}")
+        assert isinstance(built.output, BuilderOutput)
+        output, _, stop = self._invoke(
             state,
             Role.REVIEWER,
             ReviewerInput(
-                artifacts=state["artifacts"],
+                artifacts=(ref, *built.output.artifacts),
                 success_criteria=criteria,
                 original_objective=objective,
             ),
@@ -752,8 +1038,12 @@ class SpecGraph:
             attempt_id=attempt_id,
         )
 
-    def _ready(self, run, index, attempt, test, review, revision):
-        """The only way readiness is built (O-10): dependencies come from their readiness records."""
+    def _ready(self, run, index, attempt, test, review, revision, built_on):
+        """The only way readiness is built (O-10): dependencies come from their readiness records.
+
+        IG03: `built_on` is what the attempt recorded it was built on (or what a revalidation
+        checked); `validate_readiness` compares it with the independently resolved readiness.
+        """
         spec_id = attempt.spec_id
         child = run.child_specs.get(str(spec_id))
         needs = child.dependency_ids if child else ()
@@ -770,15 +1060,7 @@ class SpecGraph:
             review=review,
             dependency_ids=needs,
             dependencies=deps,
-            built_on=tuple(
-                ChildCommit(
-                    spec_id=item.spec_id,
-                    attempt_id=item.attempt_id,
-                    commit_sha=item.commit_sha,
-                )
-                for item in deps
-                if item.ready
-            ),
+            built_on=tuple(built_on),
             revision=revision,
         )
 
@@ -817,17 +1099,11 @@ class SpecGraph:
         ):
             raise EvidenceError("The implementation changed after it was reviewed")
         identity = self._identity(run, spec_id, attempt_id)
-        rework = attempt.permit != "initial"
-        request = SpecExecutionRequest(
-            identity=identity,
-            spec=run.spec(spec_id),
-            spec_revision=evidence_ref(self._specification(state)),
-            entry_mode=EntryMode.REWORK if rework else EntryMode.INITIAL,
-            workspace_ref=str(self.s.workspaces / str(spec_id)),
-            acceptance_criteria=self._criteria(state),
-            config_ref=run.pinned_config_ref(),
-            authorization_ref=attempt.permit if rework else None,
-        )
+        request = state.get("request") or self._request_of(run_id, spec_id, attempt)
+        if self._criteria(state) != request.acceptance_criteria:
+            raise EvidenceError(
+                "The acceptance criteria changed since the attempt began"
+            )
         accepted = accept_spec_result(
             {
                 "identity": identity,
@@ -853,12 +1129,79 @@ class SpecGraph:
             update={"status": Status.COMPLETED, "commit_sha": sha}
         )
         ready = self._ready(
-            run, index, done, test, review, run.readiness[str(spec_id)].revision + 1
+            run,
+            index,
+            done,
+            test,
+            review,
+            run.readiness[str(spec_id)].revision + 1,
+            request.dependency_versions,
         )
         # Every required test cites the one runner report: keep each reference once.
         return ready.model_copy(
             update={"evidence_refs": tuple(dict.fromkeys(ready.evidence_refs))}
         )
+
+    def _handoff(
+        self, run_id: UUID, spec_id: UUID, outcome: SpecOutcome, request
+    ) -> SpecOutcome:
+        """MG03: attach the attempt's request and typed result; the receiver accepts it.
+
+        A resumed or reused attempt's result is rebuilt from its verified records. When no
+        attempt was selected, or its result cannot be built, none is attached and the
+        receiver refuses to advance.
+        """
+        if outcome.attempt_id is None:
+            return outcome
+        run = self.s.state(run_id)
+        attempt = run.attempts.get(str(outcome.attempt_id))
+        try:
+            if attempt is None:
+                raise EvidenceError("The outcome names no attempt of this run")
+            if request is None or request.identity.attempt_id != attempt.attempt_id:
+                request = self._request_of(run_id, spec_id, attempt)
+            result = SpecExecutionResult(
+                identity=request.identity, **self._settled(run, outcome, attempt)
+            )
+        except EvidenceError, ValidationError:
+            return outcome
+        return outcome.model_copy(update={"request": request, "result": result})
+
+    def _settled(self, run, outcome: SpecOutcome, attempt) -> dict:
+        if outcome.kind == "validated":
+            readiness = run.readiness[str(attempt.spec_id)]
+            index = LedgerEvidenceIndex(self.s.ledger, run.run.run_id)
+            kinds = {ref: index.resolve(ref) for ref in readiness.evidence_refs}
+            refs = lambda kind: tuple(
+                dict.fromkeys(
+                    r for r, item in kinds.items() if item and item.kind == kind
+                )
+            )
+            built = self._latest(run, attempt.attempt_id, Role.BUILDER)
+            return {
+                "status": Status.COMPLETED,
+                "commit_sha": attempt.commit_sha,
+                "artifact_refs": (built[1],) if built else (),
+                "review_evidence_refs": refs(EvidenceKind.REVIEW),
+                "test_evidence_refs": refs(EvidenceKind.TEST),
+                "readiness": readiness,
+            }
+        category = {
+            "needs_input": ErrorCategory.MISSING_INFORMATION,
+            "exhausted": ErrorCategory.VALIDATION_FAILURE,
+        }.get(outcome.kind) or next(
+            (key for key, path in ROUTES.items() if path == outcome.route),
+            ErrorCategory.UNEXPECTED_FAILURE,
+        )
+        failed = outcome.kind == "exhausted" or attempt.status == Status.FAILED
+        return {
+            "status": Status.FAILED if failed else Status.PAUSED,
+            "error": ExecutionError(
+                code=f"spec_{outcome.kind}",
+                message=outcome.reason or f"Specification {outcome.kind}",
+                kind=category,
+            ),
+        }
 
     def _criteria(self, state) -> tuple[AcceptanceCriterion, ...]:
         """The typed criteria of the intake; a child gets those its plan assigned it. Never invented."""

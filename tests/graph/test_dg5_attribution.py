@@ -10,6 +10,7 @@ import pytest
 from dg_rig import RIG, origin, rig, rounds
 
 from navora.contracts.state import Role
+from navora.graph.diagnostic import cite
 from navora.graph.mocks import MockWorld, UnattributedFixture
 
 CHILD = {"origin": "child", "affected": ["db"]}
@@ -198,25 +199,30 @@ def test_a_fixture_declaring_a_different_candidate_is_inconsistent(tmp_path):
 
 
 def delivery_failure(r, name):
+    """Round 5: Master's delivery failure cites the failed gate it recorded, by its producer."""
     script = {"run_ci_checks": "ci", "greptile_review": "greptile"}[name]
     world(r).scripts[script] = [False]
-    r.services.operation(r.run_id, r.root, name, "failed:c1", {"commit_sha": "c1"})
+    gate = r.services.operation(
+        r.run_id, r.root, name, "failed:c1", {"commit_sha": "c1"}
+    )
     r.timeline.clear()
+    ref = cite(gate.operation_id, gate.result_ref)
+    return {"failure": {"evidence_refs": [ref]}, "evidence_refs": (ref,)}
 
 
 def test_a_delivery_fixture_must_name_the_gate_that_failed(tmp_path):
     gate = {**OWNED, "stage": "delivery", "failed": ("run_ci_checks",)}
     r = rig(tmp_path, integrated=True, diagnose=[gate])
-    delivery_failure(r, "greptile_review")  # the gate that failed is not the one named
-    unresolved(r, r.run(stage="delivery"))
+    cited = delivery_failure(r, "greptile_review")  # not the gate the fixture names
+    unresolved(r, r.run(stage="delivery", **cited))
     assert world(r).consumed == []
 
 
 def test_a_delivery_fixture_naming_the_failed_gate_is_taken(tmp_path):
     gate = {**OWNED, "stage": "delivery", "failed": ("run_ci_checks",)}
     r = rig(tmp_path, integrated=True, diagnose=[gate])
-    delivery_failure(r, "run_ci_checks")
-    assert origin(r.run(stage="delivery")) == "child"
+    cited = delivery_failure(r, "run_ci_checks")
+    assert origin(r.run(stage="delivery", **cited)) == "child"
     assert len(world(r).consumed) == 1
 
 
