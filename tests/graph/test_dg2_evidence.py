@@ -19,9 +19,11 @@ FABRICATED = "sha256:" + "0" * 64
 
 
 def refs(r, name):
+    # Round 4 (M7): a diagnostic reference names its producer, `digest@operation`; the bare
+    # digest no longer resolves, so these tests cite the way the graph does.
     state = r.factory.state(r)
     return [
-        op.result_ref
+        f"{op.result_ref}@{op.operation_id}"
         for op in state.operations.values()
         if op.name == name and op.result_ref
     ]
@@ -65,10 +67,13 @@ def test_a_reference_resolves_only_to_the_investigation_that_recorded_it(tmp_pat
 def test_altered_stored_content_does_not_resolve(tmp_path):
     r = rig(tmp_path, integrated=True, diagnose=[AMBIGUOUS])
     r.run(key="a")
-    first, other = refs(r, "get_merge_conflicts")[-3], refs(r, "get_git_diff")[-1]
+    # Round 4 (M7): the producer is named, so the intact reference is round 1's own diff.
+    first, other = refs(r, "get_merge_conflicts")[-3], refs(r, "get_git_diff")[-3]
     with sqlite3.connect(r.services.ledger.path) as db:
         db.execute("DROP TRIGGER evidence_no_update")  # simulate outside tampering
-        db.execute("UPDATE evidence SET content='{}' WHERE ref=?", (first,))
+        db.execute(
+            "UPDATE evidence SET content='{}' WHERE ref=?", (first.partition("@")[0],)
+        )
     index = evidence_for(r, "a")
     assert index.resolve(first) is None and index.resolve(other) is not None
 
@@ -206,7 +211,7 @@ def test_a_runner_signature_the_graph_obtained_classifies_infrastructure(tmp_pat
     ]
     rerun = report.evidence_refs[-1]
     assert rerun in refs(r, "get_failed_tests")
-    assert r.services.ledger.evidence(rerun)["infrastructure"] is True
+    assert r.services.ledger.evidence(rerun.partition("@")[0])["infrastructure"]
 
 
 def test_a_rejected_signature_backed_hypothesis_waits_for_the_collector(tmp_path):

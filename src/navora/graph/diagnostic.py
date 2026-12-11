@@ -4,10 +4,12 @@ open -> round -> collect/analyze -> (hypothesize -> targeted test -> review) -> 
 Non-mutating: it reads evidence and runs targeted tests; it never edits code.
 """
 
+from dataclasses import dataclass
 from typing import TypedDict
 from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
+from pydantic import ValidationError
 
 from navora.contracts.agent import (
     FailureOrigin,
@@ -27,6 +29,7 @@ from navora.contracts.evidence import (
     EvidenceIndex,
     EvidenceKind,
     EvidenceRecord,
+    TestStatus,
     require_evidence,
 )
 from navora.contracts.execution import (
@@ -41,7 +44,7 @@ from navora.contracts.state import Role, Stage, Status
 from navora.graph.channels import DiagnosticGraphState, validate_channels
 from navora.graph.handoffs import FailureIntent, accept_diagnostic_result
 from navora.graph.services import Services
-from navora.graph.workflow_tools import Conflicts, FailedTests
+from navora.graph.workflow_tools import Conflicts, FailedTests, TestRunReport
 from navora.identifiers import derive
 from navora.ledger.store import IntegrityFailure, Ledger, evidence_ref
 
@@ -63,18 +66,41 @@ CONTRADICTED = "Ownership evidence contradicts the infrastructure signature"
 # An exhausted retry or correction may try the next round; any other error stops diagnosis.
 SOFT = frozenset({Route.RUNTIME_RETRY, Route.MODEL_CORRECTION})
 OPERATIONS = frozenset({*COLLECTORS, "run_targeted_test"})
+CHECKS = frozenset({"greptile_review", "run_ci_checks"})  # the delivery gates
+GATE_FAILED = (
+    "A delivery gate failed"  # what Master records for a failed required check
+)
+NOT_OBSERVED = "The observation does not reproduce the recorded failure"
 CITABLE = frozenset(
     {EvidenceKind.DIAGNOSTIC, EvidenceKind.TEST, EvidenceKind.INTEGRATION}
 )
 
 
+def cite(operation_id, ref: str) -> str:
+    """A reference that names its producer: the result digest and the operation that recorded it.
+
+    The digest alone is shared by every operation that produced the same bytes.
+    """
+    return f"{ref}@{operation_id}"
+
+
+@dataclass(frozen=True)
+class Signature:
+    """What the recorded failure's own operation reported: the evidence an observation must match."""
+
+    tests: frozenset[str] = (
+        frozenset()
+    )  # tests the failed runner report names as failed
+    checks: tuple[str, ...] = ()  # the failed delivery checks, as `cite` references
+
+
 class DiagnosticEvidence:
     """Resolves what this investigation itself recorded; any other reference goes to the run index.
 
-    A collector or targeted-test result resolves only when its recorded request is this
-    investigation's call for this round, about this candidate, under the pinned configuration,
-    so a reference from another investigation, round, candidate or run does not. The record
-    names the operation that produced it: identical bytes from another producer never stand in.
+    A diagnostic reference is `cite(operation, digest)`. It resolves only when that operation is
+    this investigation's call for this round, about this candidate, under the pinned
+    configuration, or is one of `failed`: the failed delivery checks of the recorded failure.
+    A bare digest never resolves, so identical bytes from another producer never stand in.
     Build a new one to see operations recorded since.
     """
 
@@ -88,9 +114,11 @@ class DiagnosticEvidence:
         *,
         round: int,
         commit: str,
+        failed: tuple[str, ...] = (),
     ):
         self.ledger, self.run_id, self.diagnosis_id = ledger, run_id, diagnosis_id
         self.attempt_id, self.base, self.commit = attempt_id, base, commit
+        self.failed = frozenset(failed)
         self.calls = {f"{diagnosis_id}:{round}", f"{diagnosis_id}:{round}:recheck"}
         self.state = ledger.state(run_id)
         events = ledger.events(run_id)
@@ -105,30 +133,39 @@ class DiagnosticEvidence:
         return self._own(ref) or self.base.resolve(ref)
 
     def _own(self, ref: str) -> EvidenceRecord | None:
+        digest, _, producer = ref.partition("@")
         for event in self.completed:
             operation = self.state.operations.get(str(event.operation_id))
             asked = self.requests.get(str(event.operation_id))
             binding = asked.data.get("binding") if asked else None
             if (
-                event.data["result_ref"] != ref
+                str(event.operation_id) != producer
+                or event.data["result_ref"] != digest
                 or operation is None
                 or operation.spec_id is None
                 or asked is None
-                or not isinstance(binding, dict)
-                or operation.name not in OPERATIONS
-                or operation.result_ref != ref
-                or binding.get("diagnosis_id") != str(self.diagnosis_id)
-                or asked.data.get("call_id") not in self.calls
+                or operation.result_ref != digest
                 or event.config_version != self.state.pinned_config_ref()
             ):
                 continue
+            ours = (
+                isinstance(binding, dict)
+                and operation.name in OPERATIONS
+                and binding.get("diagnosis_id") == str(self.diagnosis_id)
+                and asked.data.get("call_id") in self.calls
+            )
+            if not ours and not (ref in self.failed and operation.name in CHECKS):
+                continue
             try:
                 arguments = self.ledger.evidence(str(asked.data["arguments_ref"]))
-                self.ledger.evidence(ref)
+                content = self.ledger.evidence(digest)
             except IntegrityFailure:
                 return None
             assert self.state.run is not None and isinstance(arguments, dict)
-            if arguments.get("commit_sha") != self.commit:
+            if arguments.get("commit_sha") != self.commit or (
+                not ours
+                and not (isinstance(content, dict) and content.get("passed") is False)
+            ):
                 continue
             return EvidenceRecord(
                 ref=ref,
@@ -156,8 +193,13 @@ def analyze(
     Ownership is checked first: a signature never outweighs a failure someone owns, and a
     recorded merge conflict is a repository fact, never an infrastructure fault.
     """
-    owners = [item.owner_spec_ids for item in tests.failures] + [
-        item.spec_ids for item in conflicts.conflicts
+    owners = [
+        item
+        for item in (
+            *(item.owner_spec_ids for item in tests.failures),
+            *(item.spec_ids for item in conflicts.conflicts),
+        )
+        if item  # a failure nobody owns attributes nothing
     ]
     if tests.infrastructure:
         if owners or merge_conflict:
@@ -193,6 +235,8 @@ class DiagnosticState(TypedDict, total=False):
     request: DiagnosticRequest
     index: EvidenceIndex
     merge_conflict: bool  # the recorded failure is a merge conflict
+    signature: Signature  # what the recorded failed operation reported
+    observed: bool  # this round's collectors reproduced that signature
     owned: bool  # this round's collectors found failures someone owns
     round: int
     rounds: tuple[DiagnosticRound, ...]
@@ -306,7 +350,97 @@ class DiagnosticGraph:
                     state, FailureOrigin.UNKNOWN, (), failure, (), trusted=False
                 )
             }
-        return {"merge_conflict": self._merge_conflict(run_id, failure)}
+        signature = self._signature(state, failure)
+        if isinstance(signature, str):
+            return {
+                "report": self._conclude(
+                    state, FailureOrigin.UNKNOWN, (), signature, (), trusted=False
+                )
+            }
+        return {
+            "merge_conflict": self._merge_conflict(run_id, failure),
+            "signature": signature,
+        }
+
+    def _signature(self, state: DiagnosticState, failure) -> Signature | str:
+        """H2: the failed operation the event names, or why it names none.
+
+        A failed runner report must be for this candidate; a delivery failure must cite the
+        failed delivery check, never the parent test that passed before it.
+        """
+        run_id = UUID(state["run_id"])
+        run, candidate = self.s.state(run_id), state["commit_sha"]
+        tests, checks = set(), []
+        for ref in failure.data.get("evidence_refs") or ():
+            try:
+                content = self.s.ledger.evidence(str(ref))
+            except IntegrityFailure:
+                continue
+            if not isinstance(content, dict):
+                continue
+            if "outcomes" in content and "operation_id" in content:
+                try:
+                    report = TestRunReport.model_validate(content)
+                except ValidationError:
+                    continue
+                if report.commit_sha != candidate:
+                    return "The recorded failure's test report is for another candidate"
+                tests |= {
+                    item.test_id
+                    for item in report.outcomes
+                    if item.status == TestStatus.FAILED
+                }
+            elif content.get("passed") is False:
+                checks += [
+                    cite(item.operation_id, str(ref))
+                    for item in run.operations.values()
+                    if item.name in CHECKS and item.result_ref == ref
+                ]
+        if state["failure_stage"] == "delivery" and not checks:
+            # shortcut: Master records the passing parent test as a delivery failure's evidence,
+            # so the failed gate is the last one on this candidate before the event. A gate that
+            # passed contradicts the failure; no gate result at all is an operation that errored
+            # (push, pull request or the gate itself), whose error is the failure. Remove once
+            # Master records the failed operation itself (REPORT4: master.py need).
+            checks, ran = self._last_failed_check(run_id, failure, candidate)
+            if ran and not checks:
+                return "The recorded failure names no failed delivery check"
+        return Signature(frozenset(tests), tuple(dict.fromkeys(checks)))
+
+    def _last_failed_check(
+        self, run_id: UUID, failure, candidate: str
+    ) -> tuple[list[str], bool]:
+        """The last failed gate on this candidate before the failure, and whether any gate ran."""
+        events = self.s.ledger.events(run_id)
+        run, found, ran = self.s.state(run_id), [], False
+        asked = {
+            str(item.operation_id): item
+            for item in events
+            if item.type == "tool.requested"
+        }
+        for item in events[: events.index(failure)]:
+            operation = run.operations.get(str(item.operation_id))
+            if item.type != "tool.completed" or operation is None:
+                continue
+            if operation.name not in CHECKS or operation.result_ref is None:
+                continue
+            try:
+                arguments = self.s.ledger.evidence(
+                    str(asked[str(item.operation_id)].data["arguments_ref"])
+                )
+                content = self.s.ledger.evidence(operation.result_ref)
+            except IntegrityFailure, KeyError:
+                continue
+            if not (
+                isinstance(arguments, dict)
+                and isinstance(content, dict)
+                and arguments.get("commit_sha") == candidate
+            ):
+                continue
+            ran = True
+            if content.get("passed") is False:
+                found = [cite(operation.operation_id, operation.result_ref)]
+        return found, ran
 
     def _failure(self, state: DiagnosticState):
         """DG-N01: the recorded failure event this request describes, or why it describes none.
@@ -427,6 +561,7 @@ class DiagnosticGraph:
         return {
             "round": number,
             "owned": False,
+            "observed": False,
             "finding": "",
             "proposed": (),
             "hypothesis": None,
@@ -473,6 +608,7 @@ class DiagnosticGraph:
             state["index"],
             round=state["round"],
             commit=state["request"].candidate_commit,
+            failed=state["signature"].checks,
         )
 
     def _analyze(self, state: DiagnosticState) -> dict:
@@ -480,8 +616,14 @@ class DiagnosticGraph:
             name: self._tool(state, name, {"commit_sha": state["commit_sha"]})
             for name in COLLECTORS
         }
-        evidence = tuple(
-            result.result_ref for result in results.values() if result.result_ref
+        signature = state["signature"]
+        evidence = (
+            *signature.checks,
+            *(
+                cite(result.operation_id, result.result_ref)
+                for result in results.values()
+                if result.result_ref
+            ),
         )
         if any(result.error for result in results.values()):
             return self._stopped(state, evidence, *results.values()) or {
@@ -489,6 +631,8 @@ class DiagnosticGraph:
             }
         tests = FailedTests.model_validate(results["get_failed_tests"].output)
         conflicts = Conflicts.model_validate(results["get_merge_conflicts"].output)
+        if not self._reproduces(signature, tests):
+            return {"evidence": evidence, "finding": NOT_OBSERVED, "owned": False}
         origin, affected, cause = analyze(
             state["parent_id"],
             set(self._children(state)),
@@ -496,20 +640,34 @@ class DiagnosticGraph:
             conflicts,
             state.get("merge_conflict", False),
         )
-        owned = bool(tests.failures or conflicts.conflicts)
+        owned = any(item.owner_spec_ids for item in tests.failures) or bool(
+            conflicts.conflicts
+        )
         state = {**state, "finding": cause, "evidence": evidence}
         if origin == FailureOrigin.UNKNOWN:
             if cause in (MIXED, UNRELATED):
                 return {"report": self._conclude(state, origin, (), cause, evidence)}
-            return {"evidence": evidence, "finding": cause, "owned": owned}
+            return {
+                "evidence": evidence,
+                "finding": cause,
+                "owned": owned,
+                "observed": True,
+            }
         return {
             "evidence": evidence,
             "finding": cause,
             "report": self._conclude(state, origin, affected, cause, evidence),
         }
 
+    @staticmethod
+    def _reproduces(signature: Signature, tests: FailedTests) -> bool:
+        """H2: an observation about this failure names every test its failed run reported."""
+        return signature.tests <= {item.test for item in tests.failures}
+
     def _investigate(self, state: DiagnosticState) -> dict:
         run_id, parent_id = UUID(state["run_id"]), UUID(state["parent_id"])
+        if not state.get("observed"):  # nothing observed is about the recorded failure
+            return {"proposed": (), "hypothesis": None}
         key = f"{state['diagnosis_id']}:{state['round']}"
         names = self.s.state(run_id).specs
         citable = self._citable(state)
@@ -556,14 +714,15 @@ class DiagnosticGraph:
             seen = (
                 test.output is not None
                 and recheck.infrastructure
-                and not recheck.failures
+                and self._reproduces(state["signature"], recheck)
+                and not any(item.owner_spec_ids for item in recheck.failures)
                 and not state.get("owned")
                 and not state.get("merge_conflict")
             )
             targeted = {
                 "reproduced": seen,
                 "spec_ids": [],
-                "ref": test.result_ref,
+                "ref": test.result_ref and cite(test.operation_id, test.result_ref),
             }
         else:
             test = self._tool(
@@ -574,7 +733,11 @@ class DiagnosticGraph:
                     "spec_ids": [str(item) for item in hypothesis.affected_spec_ids],
                 },
             )
-            targeted = {**test.output, "ref": test.result_ref} if test.output else None
+            targeted = (
+                {**test.output, "ref": cite(test.operation_id, test.result_ref)}
+                if test.output and test.result_ref
+                else None
+            )
         if stopped := self._stopped(state, state["evidence"], test):
             return stopped
         return {
