@@ -270,3 +270,25 @@ def test_missing_information_from_the_runner_asks_a_human(tmp_path):
     _, outcome = leaf.run()
     assert outcome.kind == "needs_input" and outcome.reason == "runner said no"
     assert leaf.attempts[0].status == Status.RUNNING and leaf.retries() == 0
+
+
+def test_master_resumes_a_ready_child_that_never_completed(tmp_path, monkeypatch):
+    factory = Factory(tmp_path, score=90, children=(child("db"),))
+    real = Services.move
+
+    def move(self, run_id, spec_id, key, **fields):
+        if key.endswith(":ready"):
+            raise Crash(key)
+        return real(self, run_id, spec_id, key, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Services, "move", move)
+        with pytest.raises(Crash):
+            factory.start()
+    runtime = factory.restart()
+    (run_id,) = runtime.ledger.run_ids()
+    outcome = runtime.resume(run_id)
+    state = runtime.ledger.state(run_id)
+    db = next(item for item in state.specs.values() if item.spec_name == "db")
+    assert db.status == Status.COMPLETED
+    assert outcome.status != Status.BLOCKED

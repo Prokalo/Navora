@@ -434,8 +434,11 @@ class MasterGraph:
         stopped = None
         for child in self._ordered_children(run_id):
             run = self.s.state(run_id)
-            if run.ready(child.spec_id):
-                continue
+            if (
+                run.ready(child.spec_id)
+                and run.spec(child.spec_id).status == Status.COMPLETED
+            ):
+                continue  # a ready child that never reached COMPLETED re-enters its graph
             if not all(run.ready(item) for item in child.dependency_ids):
                 if run.spec(child.spec_id).status == Status.PENDING:
                     self.s.move(

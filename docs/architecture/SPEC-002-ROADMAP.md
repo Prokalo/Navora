@@ -14,7 +14,7 @@ live in `specs/`, which is not version controlled.
 | 02.3 | Typed tools, registry, validated config | `tools/contracts.py`, `policy.py`, `config/` | **Audited** against SPEC-002.3 revision 1.1, with the deviations below |
 | 02.4 | Executor, permissions, reference tool, mocks | `tools/engine.py`, `tools/git_tags.py` | **Closed** against SPEC-002.4 revision 1.0 on 2026-12-09, with the deferrals below ([closeout](SPEC-002.4-CLOSEOUT.md)) |
 | 02.5 | Agent graph, context builder, budgets, alerts | `graph/agent.py`, `context/` | Implemented early; does not use the 02.2 contracts |
-| 02.6 | Master, spec and diagnostic routing; integration mocks | `graph/master.py`, `spec.py`, `diagnostic.py` | Implemented early; does not use the 02.2 gates |
+| 02.6 | Master, spec and diagnostic routing; integration mocks | `graph/master.py`, `spec.py`, `diagnostic.py`, `graph/evidence_index.py` | **Closed offline** against SPEC-002.6 with the open items below ([closeout](SPEC-002.6-CLOSEOUT.md)) |
 | 02.7 | Retries, reservations, watchdogs | `graph/retry.py`, `watchdog.py` | Implemented early; not audited |
 | 02.8 | Human gate, mock Telegram, resume | `human.py` | Implemented early; open policies below |
 | 02.9 | Event sourcing, projections, checkpoints, reconciliation | `ledger/`, `graph/recovery.py`, `graph/runtime.py` | Implemented early; two event streams remain |
@@ -98,17 +98,19 @@ requirement, not a risk accepted.
 
 ### 02.6 Routing and integration
 
-| ID | Obligation |
-|---|---|
-| O-07 | Validate every L2 and L3 plan with `normalize_plan`; mocks must emit coverage keys and child criteria. |
-| O-08 | Check status and stage changes with `validate_transition` and `validate_stage`. The L3 root currently moves from `ORCHESTRATE` to `DECOMPOSE` without entering `RESEARCH` or `PLAN`. |
-| O-09 | Produce `ReviewEvidence` and `TestEvidence`, backed by a trusted `EvidenceIndex` with scope, kind and version. None exists at run time. |
-| O-10 | Grant readiness only through `validate_readiness`, including revalidation. |
-| O-11 | Create L3 parent integration attempts; record `attempt_id` and `predecessor_ref` on checkpoints. |
-| O-12 | Gate delivery with `check_integration` and `check_delivery`. Today's L3 runs would not pass them. |
-| O-13 | Enter the Spec and Master graphs through `SpecExecutionRequest`, `SpecExecutionState` and `MasterGraphState`; accept results through `accept_spec_result`. |
-| O-14 | Use `DiagnosticRequest`, `DiagnosticRound`, `DiagnosticGraphState` and `accept_diagnostic_result`. |
-| O-15 | Route failures with `execution.route` instead of comparing categories in place. |
+Status after SPEC-002.6 (details and tests in the [closeout](SPEC-002.6-CLOSEOUT.md)).
+
+| ID | Status | Obligation |
+|---|---|---|
+| O-07 | Closed | `_decompose` validates the plan with `normalize_plan`; the mock planner emits coverage keys and child criteria. |
+| O-08 | Partly closed | Master status and stage moves use `validate_transition` and `validate_stage` (with `Cause.APPROVAL_RENEWAL`, `RUNTIME_RECOVERY`, `FAIL_CLOSED`). Moves made by `spec.py` and `diagnostic.py` still bypass `validate_transition`. |
+| O-09 | Closed | Test evidence comes from the runner report under the pinned test policy (`LedgerEvidenceIndex`, `run_tests` 1.1.0); review evidence only from a recorded independent Reviewer result. |
+| O-10 | Closed | Readiness is granted only through `validate_readiness`, including revalidation and crash recovery. |
+| O-11 | Closed | `IntegrationAttemptState` is a separate lineage with a pinned base commit; checkpoints record `attempt_id` and `predecessor_ref`. The parent's readiness is a gate result, not a ledger record. |
+| O-12 | Closed | Delivery is gated by `check_integration` and `check_delivery`, and re-checked before merge and deploy. |
+| O-13 | Partly closed | `accept_spec_result` guards every success. Master still consumes `SpecOutcome` and the projection, not `SpecExecutionState` or `MasterGraphState`. |
+| O-14 | Partly closed | `DiagnosticRequest`, `DiagnosticRound` and `accept_diagnostic_result` are in the running path. Rounds are not persisted as their own ledger events, and `RetryBudgetState` is built at conclusion (02.7, O-17). |
+| O-15 | Mostly closed | Master operation errors and spec role/runner errors route through `execution.route`. The revalidation runner-error branch only labels its route. |
 
 ### 02.7 Retries and watchdogs
 
