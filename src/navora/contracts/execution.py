@@ -57,6 +57,9 @@ def decompose(
     """Assign identities to proposed children and reject missing or cyclic dependencies."""
     if not proposals:
         raise ValueError("Decomposition requires at least one child")
+    # `integration_order` breaks ties on (spec_name, spec_id); names keep it readable.
+    if len({item.spec_name for item in proposals}) != len(proposals):
+        raise ValueError("Child names must be distinct under one parent")
     identities = {
         item.key: derive(parent_spec_id, "child", item.key) for item in proposals
     }
@@ -363,9 +366,49 @@ class RetryReservation(Record):
         )
 
 
+def integration_attempt_id(
+    run_id: UUID, parent_spec_id: UUID, base_commit: str, sequence: int
+) -> UUID:
+    return derive(run_id, "integration_attempt", parent_spec_id, base_commit, sequence)
+
+
+class IntegrationAttemptState(Record):
+    """One integration of a parent's children onto an explicitly pinned base (O-11).
+
+    Its own lineage: never a `SpecAttemptState`, never parent rework, never a retry.
+    The base is fixed when the attempt starts and is part of its identity.
+    """
+
+    attempt_id: UUID4
+    run_id: UUID4
+    parent_spec_id: UUID4
+    base_commit: NonEmptyString
+    sequence: Budget
+    status: Literal[Status.RUNNING, Status.COMPLETED, Status.FAILED, Status.CANCELLED]
+    started_at: Timestamp
+    finished_at: Timestamp | None = None
+    integrated_commit: NonEmptyString | None = None
+
+    @model_validator(mode="after")
+    def validate_attempt(self) -> Self:
+        if self.attempt_id != integration_attempt_id(
+            self.run_id, self.parent_spec_id, self.base_commit, self.sequence
+        ):
+            raise ValueError(
+                "An integration attempt is identified by its run, parent, base and sequence"
+            )
+        if (self.status in TERMINAL) != (self.finished_at is not None):
+            raise ValueError("Only a finished integration attempt has a finish time")
+        if self.finished_at is not None and self.finished_at < self.started_at:
+            raise ValueError("Attempt finish cannot precede its start")
+        if (self.status == Status.COMPLETED) != (self.integrated_commit is not None):
+            raise ValueError("Only a completed integration has an integrated commit")
+        return self
+
+
 class IntegrationCheckpoint(Record):
     parent_spec_id: UUID4
-    attempt_id: UUID4 | None = None  # the parent's integration attempt
+    attempt_id: UUID4 | None = None  # an `IntegrationAttemptState`; None in older runs
     base_commit: NonEmptyString
     children: Annotated[tuple[ChildCommit, ...], Field(min_length=1)]
     integrated_commit: NonEmptyString

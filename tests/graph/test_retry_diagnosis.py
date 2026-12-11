@@ -2,7 +2,7 @@
 
 import builders as b
 import pytest
-from factory import THREE, Factory
+from factory import PARENT, THREE, Factory
 from helpers import initialize_root
 from pydantic import ValidationError
 
@@ -421,6 +421,8 @@ def test_a_hypothesis_repeating_a_child_does_not_break_the_diagnostic_graph(tmp_
         children=THREE,
         scripts={
             "parent_tests": [False],
+            # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
+            "diagnose": [{**PARENT, "reproduces": ["api"]}],
             "hypothesis": [{"origin": "child", "affected": ["api", "api"]}],
         },
     )

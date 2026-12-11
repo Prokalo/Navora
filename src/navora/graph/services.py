@@ -5,18 +5,39 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from navora.contracts.agent import AgentInput, AgentResult, RoleInput, Workspace
+from navora.contracts.agent import (
+    AgentInput,
+    AgentResult,
+    BuilderInput,
+    OrchestratorInput,
+    PlannerInput,
+    ResearcherInput,
+    RoleInput,
+    Workspace,
+)
+from navora.contracts.execution import IntegrationAttemptState, integration_attempt_id
+from navora.contracts.handoffs import InvocationBinding
 from navora.contracts.identity import ExecutionIdentity
-from navora.contracts.state import ErrorCategory, Role, Stage, Status
+from navora.contracts.lifecycle import (
+    Cause,
+    Entity,
+    TransitionIntent,
+    validate_transition,
+)
+from navora.contracts.state import TERMINAL, ErrorCategory, Role, Stage, Status
 from navora.graph.agent import AgentGraph
 from navora.graph.retry import RetryEngine
 from navora.human import HumanGate, Notifier
 from navora.identifiers import derive
-from navora.ledger.projection import RunProjection
+from navora.ledger.projection import RunProjection, dropped_children
 from navora.ledger.store import Ledger
 from navora.policy import Policy
 from navora.tools.contracts import Actor, ToolCall, ToolContext, ToolResult
 from navora.tools.engine import ToolEngine, hold
+
+
+class TransitionRejected(ValueError):
+    """A status or stage change the lifecycle does not authorize. The run fails closed."""
 
 
 @dataclass
@@ -49,60 +70,58 @@ class Services:
         stage: Stage | None = None,
         diagnosis_id: UUID | None = None,
         clarifications: tuple[str, ...] = (),
+        attempt_id: UUID | None = None,  # the attempt this invocation belongs to (SG03)
     ) -> AgentResult:
         """Invoke a role at a stable logical position, asking again only once a clarification arrives."""
         state = self.state(run_id)
-        question = 0
-        while True:
-            previous = state.results.get(
-                str(derive(run_id, "execution", key, question))
+        assert state.run is not None
+        spec = state.specs.get(str(spec_id))
+        workspace = self.workspaces / str(spec_id)
+        for question in range(len(clarifications) + 1):
+            scoped_payload = payload
+            answers = clarifications[:question]
+            if answers and isinstance(
+                payload, (OrchestratorInput, ResearcherInput, PlannerInput)
+            ):
+                scoped_payload = payload.model_copy(
+                    update={"constraints": (*payload.constraints, *answers)}
+                )
+            elif answers and isinstance(payload, BuilderInput):
+                scoped_payload = payload.model_copy(
+                    update={"relevant_context": (*payload.relevant_context, *answers)}
+                )
+            identity = ExecutionIdentity(
+                project_id=state.run.project_id,
+                run_id=run_id,
+                spec_id=spec_id,
+                parent_spec_id=spec.parent_spec_id if spec else None,
+                task_id=derive(run_id, "task", key),
+                agent_id=derive("agent", role),
+                execution_id=derive(run_id, "execution", key, question),
+            )
+            result = self.agents.run(
+                AgentInput(
+                    identity=identity,
+                    role=role,
+                    payload=scoped_payload,
+                    workspace=Workspace(path=workspace),
+                ),
+                binding=InvocationBinding(
+                    identity=identity,
+                    role=role,
+                    config_ref=state.pinned_config_ref(),
+                    attempt_id=attempt_id,
+                ),
+                task_name=f"{role.value}: {spec.spec_name if spec else 'intake'}",
+                stage=stage,
+                diagnosis_id=diagnosis_id,
             )
             if (
-                previous is None
-                or previous.error is None
-                or previous.error.kind != ErrorCategory.MISSING_INFORMATION
-                or question >= len(clarifications)
+                result.error is None
+                or result.error.kind != ErrorCategory.MISSING_INFORMATION
             ):
-                break
-            question += 1
-        spec = state.specs.get(str(spec_id))
-        if clarifications and question and "constraints" in type(payload).model_fields:
-            payload = payload.model_copy(
-                update={"constraints": (*payload.constraints, *clarifications)}
-            )
-        elif (
-            clarifications
-            and question
-            and "relevant_context" in type(payload).model_fields
-        ):
-            payload = payload.model_copy(
-                update={
-                    "relevant_context": (*payload.relevant_context, *clarifications)
-                }
-            )
-        identity = ExecutionIdentity(
-            project_id=state.run.project_id,
-            run_id=run_id,
-            spec_id=spec_id,
-            parent_spec_id=spec.parent_spec_id if spec else None,
-            task_id=derive(run_id, "task", key),
-            agent_id=derive("agent", role),
-            execution_id=derive(run_id, "execution", key, question),
-        )
-        workspace = self.workspaces / str(spec_id)
-        workspace.mkdir(parents=True, exist_ok=True)
-        request = AgentInput(
-            identity=identity,
-            role=role,
-            payload=payload,
-            workspace=Workspace(path=workspace),
-        )
-        return self.agents.run(
-            request,
-            task_name=f"{role.value}: {spec.spec_name if spec else 'intake'}",
-            stage=stage,
-            diagnosis_id=diagnosis_id,
-        )
+                return result
+        return result
 
     def operation(
         self,
@@ -114,6 +133,8 @@ class Services:
         **context,
     ) -> ToolResult:
         """A mandatory, graph-driven operation. No model chooses whether it happens."""
+        if name == "run_tests":
+            arguments = self._test_arguments(arguments)
         return hold(
             self.engine.execute(
                 ToolContext(
@@ -129,6 +150,94 @@ class Services:
             )
         )
 
+    def _test_arguments(self, arguments: dict) -> dict:
+        """The pinned test policy, never the caller, names the tests a run must report (O-09)."""
+        arguments = {key: value for key, value in arguments.items() if key != "tests"}
+        tool = self.engine.registry.selected.get("run_tests")
+        if tool is None or "tests" not in tool.input_model.model_fields:
+            for name in (
+                "attempt_id",
+                "dependencies",
+            ):  # a run pinned to run_tests 1.0.0
+                arguments.pop(name, None)
+            return arguments
+        policy = self.policy.factory.tests
+        return arguments | {
+            "tests": list(policy.required(arguments["suite"]) if policy else ())
+        }
+
+    def start_integration(
+        self, run_id: UUID, parent_spec_id: UUID, base_commit: str
+    ) -> IntegrationAttemptState:
+        """Open the parent's integration attempt on an explicit base, or resume the open one.
+
+        Integration attempts are their own lineage, separate from parent rework attempts.
+        """
+        current = self.state(run_id).current_integration(parent_spec_id)
+        if current is not None and current.status not in TERMINAL:
+            if current.base_commit != base_commit:
+                raise ValueError(
+                    "The open integration attempt is pinned to another base"
+                )
+            return current
+        sequence = current.sequence + 1 if current else 1
+        attempt_id = integration_attempt_id(
+            run_id, parent_spec_id, base_commit, sequence
+        )
+        self.record(
+            run_id,
+            "integration.attempt_started",
+            str(attempt_id),
+            {
+                "attempt_id": attempt_id,
+                "base_commit": base_commit,
+                "sequence": sequence,
+            },
+            spec_id=parent_spec_id,
+        )
+        return self.state(run_id).integration_attempts[str(attempt_id)]
+
+    def finish_integration(
+        self,
+        run_id: UUID,
+        attempt: IntegrationAttemptState,
+        status: Status,
+        integrated_commit: str | None = None,
+    ) -> IntegrationAttemptState:
+        self.record(
+            run_id,
+            "integration.attempt_finished",
+            str(attempt.attempt_id),
+            {
+                "attempt_id": attempt.attempt_id,
+                "status": status,
+                "integrated_commit": integrated_commit,
+            },
+            spec_id=attempt.parent_spec_id,
+        )
+        return self.state(run_id).integration_attempts[str(attempt.attempt_id)]
+
+    def invalidate_integration(
+        self, run_id: UUID, parent_spec_id: UUID, keep: int, reason: str
+    ) -> None:
+        """Drop persisted checkpoints past the compatible prefix, as a recorded fact, before re-integrating."""
+        integrations = self.state(run_id).integrations
+        if keep >= len(integrations):
+            return
+        self.record(
+            run_id,
+            "integration.invalidated",
+            f"{self.ledger.head(run_id)}",
+            {
+                "keep": keep,
+                "reason": reason,
+                "affected_spec_ids": dropped_children(
+                    integrations[:keep], integrations[keep:]
+                ),
+            },
+            spec_id=parent_spec_id,
+        )
+
     def move(
         self,
         run_id: UUID,
@@ -137,7 +246,11 @@ class Services:
         *,
         stage: Stage | None = None,
         status: Status | None = None,
+        cause: Cause,
+        authorization: str | None = None,
+        evidence: tuple[str, ...] = (),
     ):
+        """Record a change after `validate_transition`; the event keeps its cause and authority."""
         state = self.state(run_id).spec(spec_id)
         if self.ledger.find(
             run_id, "spec.transitioned", f"{spec_id}:{key}"
@@ -145,21 +258,83 @@ class Services:
             (stage and stage != state.current_stage)
             or (status and status != state.status)
         ):
+            self._authorize(
+                run_id, state, stage, status, cause, authorization, evidence
+            )
             self.record(
                 run_id,
                 "spec.transitioned",
                 f"{spec_id}:{key}",
-                {"stage": stage, "status": status},
+                {
+                    "stage": stage,
+                    "status": status,
+                    "cause": cause,
+                    "authorization_ref": authorization,
+                    "evidence_refs": evidence,
+                },
                 spec_id=spec_id,
             )
 
+    def _authorize(self, run_id, state, stage, status, cause, authorization, evidence):
+        run = self.state(run_id)
+        reservation = next(
+            (
+                item
+                for item in run.reservations.values()
+                if authorization and str(item.reservation_id) == authorization
+            ),
+            None,
+        )
+        try:
+            validate_transition(
+                TransitionIntent(
+                    entity=Entity.SPEC,
+                    entity_id=state.spec_id,
+                    previous_status=state.status,
+                    next_status=status or state.status,
+                    previous_stage=state.current_stage if stage else None,
+                    next_stage=stage,
+                    cause=cause,
+                    authorization_ref=authorization,
+                    evidence_refs=evidence,
+                ),
+                spec=state,
+                readiness=run.readiness.get(str(state.spec_id)),
+                reservation=reservation,
+            )
+        except ValueError as error:
+            raise TransitionRejected(str(error)) from None
+
     def run_status(
-        self, run_id: UUID, status: Status, key: str, reason: str | None = None
+        self,
+        run_id: UUID,
+        status: Status,
+        key: str,
+        reason: str | None = None,
+        *,
+        cause: Cause | None = None,
+        evidence: tuple[str, ...] = (),
     ) -> None:
+        run = self.state(run_id).run
+        assert run is not None
         if (
-            self.state(run_id).run.status != status
+            run.status != status
             and self.ledger.find(run_id, "run.transitioned", key) is None
         ):
+            if cause is not None:
+                try:
+                    validate_transition(
+                        TransitionIntent(
+                            entity=Entity.RUN,
+                            entity_id=run_id,
+                            previous_status=run.status,
+                            next_status=status,
+                            cause=cause,
+                            evidence_refs=evidence,
+                        )
+                    )
+                except ValueError as error:
+                    raise TransitionRejected(str(error)) from None
             self.record(
                 run_id, "run.transitioned", key, {"status": status, "reason": reason}
             )

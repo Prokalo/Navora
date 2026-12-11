@@ -171,3 +171,55 @@ These do not record which repository and workspace they were allowed to touch.
 | Completed, failed or denied | Preserved and replayed as before |
 | Interrupted read | Read again |
 | Interrupted mutation, or one not yet dispatched | Paused as `legacy_operation`; never re-executed or reconciled |
+
+# Configuration, test policy and integration attempts (SPEC-002.6)
+
+- A run with no `config.pinned` event can be read (`state`, `replay`, `rebuild`,
+  event listing) but never executed. `Runtime.resume`, `reply` and `recover` return
+  `BLOCKED` with error `configuration_unpinned` and record nothing; `reconcile` and
+  the Master, Spec and Diagnostic graph entries raise `UnpinnedConfiguration`.
+- `factory.tests` names the tests each suite must report. Configurations pinned
+  before it existed keep their digest (the field is left out of the dump) and run as
+  before, but cannot produce `TestEvidence`. `load_policy` requires it.
+- `run_tests` 1.1.0 records the attempt and the required tests in its request, and
+  the runner's per-test outcomes, operation and commit in its report. Runs pinned to
+  1.0.0 keep that contract.
+- `integration.attempt_started` / `integration.attempt_finished` record a parent's
+  integration attempts, separate from its rework attempts. Older ledgers have none
+  and replay unchanged. `integration.invalidated` now also records `reason` and
+  `affected_spec_ids`; events with only `keep` replay as before.
+
+## Master Graph round 2 (SPEC-002.6 MG2)
+
+- `_integrate` opens an integration attempt on the pinned base (the latest parent
+  rework commit, else `main`). Checkpoints record `attempt_id` and `predecessor_ref`
+  (the integrated commit of the checkpoint they extend). A failed integration finishes
+  its attempt `FAILED`; the next gets `sequence + 1`. A checkpoint with no attempt, a
+  different base or other child versions is dropped by `integration.invalidated`
+  before anything re-runs. Operation keys carry the attempt sequence, so a replay of
+  a failed step reports the recorded failure instead of opening a new attempt.
+- A failed candidate is recorded in `integration.failed` (candidate, attempt, base,
+  child commits, evidence). The `DiagnosticRequest` is rebuilt from that event, so a
+  restart diagnoses the same candidate.
+- Delivery is gated by `validate_readiness` (suite `parent`) and `check_delivery`
+  over `LedgerEvidenceIndex` evidence. A parent's readiness is a gate result, not a
+  ledger record. A run pinned before `factory.tests` existed has no policy to verify
+  against and keeps its pinned rules.
+- Contract change in `contracts/lifecycle.py`: three causes. `APPROVAL_RENEWAL`
+  (with an `authorization_ref`) allows MERGE/DEPLOY back to HUMAN_APPROVAL, and then
+  HUMAN_APPROVAL to DEPLOY for a merged change (D10). `RUNTIME_RECOVERY` allows an L3
+  parent to re-enter INTEGRATE from a later stage without a retry reservation.
+  `FAIL_CLOSED` is the cause that blocks. `validate_stage` takes `renewal=`.
+
+## Agent invocation evidence (SPEC-002.6)
+
+New Agent starts record the trusted invocation binding and a fingerprint of the
+scoped input. Graph entry, cache reuse and graph return validate the binding
+against the run's pinned configuration and the selected attempt when supplied.
+The Agent graph has no persisted channel checkpoint. Its channel serializer
+redacts the versioned view when a caller needs to export it.
+
+Historical Agent events still replay. A cached or unfinished invocation with no
+recorded binding produces an `invocation_unverifiable` failure on the existing
+reconciliation route. Projection rebuild preserves the original evidence and
+cannot recover a missing invocation binding.

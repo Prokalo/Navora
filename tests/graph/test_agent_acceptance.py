@@ -16,6 +16,7 @@ from navora.context.builder import ContextBuilder
 from navora.contracts.agent import (
     AgentInput,
     BuilderInput,
+    DependencyVersion,
     OrchestratorInput,
     OrchestratorOutput,
     PlannerInput,
@@ -26,7 +27,7 @@ from navora.contracts.agent import (
     ReviewerOutput,
     Workspace,
 )
-from navora.contracts.execution import ToolStatus
+from navora.contracts.execution import Route, ToolStatus, route
 from navora.contracts.identity import ExecutionIdentity
 from navora.contracts.state import (
     ChildSpec,
@@ -35,11 +36,16 @@ from navora.contracts.state import (
     ExecutionError,
     Role,
     SpecState,
+    Stage,
     Status,
 )
 from navora.graph.agent import AgentGraph
-from navora.graph.baml_adapter import BamlModelAdapter
+from navora.graph.baml_adapter import BamlModelAdapter, render
+from navora.graph.channels import AgentExecutionGraphState, dump_channels, load_channels
+from navora.graph.mocks import MockModel, MockWorld
 from navora.graph.models import ModelResponse, Usage
+from navora.graph.retry import RetryEngine
+from navora.graph.services import Services
 from navora.identifiers import derive
 from navora.ledger.store import LedgerConflict, PersistenceFailure
 from navora.policy import Policy
@@ -98,7 +104,8 @@ def world(ledger, run_id, intake, tmp_path, request):
     def request(role=Role.BUILDER):
         return AgentInput(
             identity=ExecutionIdentity(
-                project_id=uuid4(),
+                # Live invocation validation now requires the ledger-owned project.
+                project_id=intake.identity.project_id,
                 run_id=run_id,
                 spec_id=spec_id,
                 parent_spec_id=None,
@@ -1209,3 +1216,336 @@ def test_specification_budget_rolls_up_only_usage_from_its_own_specification(wor
         identity.spec_id,
         child.spec_id,
     ]
+
+
+def _track_a_services(world, model, tmp_path):
+    policy = Policy()
+    engine = ToolEngine(
+        world.ledger, ToolRegistry(retrieval_tools(world.ledger)), policy
+    )
+    agents = AgentGraph(world.ledger, engine, model, policy, repository=tmp_path)
+    return Services(
+        ledger=world.ledger,
+        policy=policy,
+        engine=engine,
+        agents=agents,
+        retries=RetryEngine(world.ledger, policy),
+        gate=None,
+        notifier=None,
+        repository=tmp_path,
+        workspaces=tmp_path / "workspaces",
+    )
+
+
+def _track_a_attempt(services, identity, previous=None):
+    attempt_id = uuid4()
+    data = {"attempt_id": attempt_id, "trigger": "initial"}
+    if previous:
+        services.record(
+            identity.run_id,
+            "attempt.finished",
+            str(previous),
+            {"attempt_id": previous, "status": Status.FAILED, "failure_stage": "build"},
+            spec_id=identity.spec_id,
+        )
+        permit = f"rework:{previous}"
+        assert services.retries.reserve(identity.run_id, permit, (identity.spec_id,))
+        data.update(trigger="rework", permit=permit)
+    services.record(
+        identity.run_id,
+        "attempt.started",
+        str(attempt_id),
+        data,
+        spec_id=identity.spec_id,
+    )
+    return attempt_id
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_ta_superseded_attempt_cannot_dispatch_or_reuse_result(world, tmp_path, cached):
+    model = Script(final())
+    services = _track_a_services(world, model, tmp_path)
+    identity = world.request().identity
+    first = _track_a_attempt(services, identity)
+
+    def invoke(attempt_id):
+        return services.agent(
+            identity.run_id,
+            identity.spec_id,
+            Role.BUILDER,
+            BuilderInput(step_specification="build"),
+            "stable-position",
+            attempt_id=attempt_id,
+        )
+
+    if cached:
+        assert invoke(first).status == Status.COMPLETED
+    second = _track_a_attempt(services, identity, first)
+    stale = invoke(first)
+
+    assert stale.error.code == "binding_mismatch"
+    assert len(model.requests) == int(cached)
+    assert len(
+        world.events("agent.started", "model.requested", "tool.requested")
+    ) == 2 * int(cached)
+    if cached:
+        assert invoke(second).error.code == "binding_mismatch"
+        assert len(model.requests) == 1
+        (event,) = world.events("agent.started")
+        assert event.data["binding"]["attempt_id"] == str(first)
+        assert event.data["binding"]["identity"]["execution_id"] == str(
+            stale.identity.execution_id
+        )
+
+
+def test_ta_attempt_superseded_during_model_call_cannot_publish_success(
+    world, tmp_path
+):
+    identity = world.request().identity
+
+    def supersede(_step):
+        _track_a_attempt(services, identity, first)
+        return final()
+
+    model = Script(supersede)
+    services = _track_a_services(world, model, tmp_path)
+    first = _track_a_attempt(services, identity)
+    result = services.agent(
+        identity.run_id,
+        identity.spec_id,
+        Role.BUILDER,
+        BuilderInput(step_specification="build"),
+        "stable-position",
+        attempt_id=first,
+    )
+    assert result.error.code == "binding_mismatch" and result.output is None
+    assert len(model.requests) == 1
+    assert not world.events("agent.completed", "tool.requested")
+
+
+@pytest.mark.parametrize("change", ["task", "role", "configuration", "input"])
+def test_ta_cached_execution_rejects_changed_request_or_configuration(world, change):
+    request = world.request()
+    model = Script(final())
+    assert world.run(model, call=request).status == Status.COMPLETED
+    policy = Policy()
+    if change == "task":
+        request = request.model_copy(
+            update={
+                "identity": request.identity.model_copy(update={"task_id": uuid4()}),
+            }
+        )
+    elif change == "role":
+        request = request.model_copy(
+            update={"role": Role.PLANNER, "payload": PlannerInput(objective="plan")}
+        )
+    elif change == "configuration":
+        policy = policy.restrict(max_steps=3)
+    else:
+        request = request.model_copy(
+            update={"payload": BuilderInput(step_specification="different build")}
+        )
+
+    rejected = world.run(model, policy, call=request)
+    assert rejected.error.code == (
+        "config_changed" if change == "configuration" else "binding_mismatch"
+    )
+    assert rejected.output is None
+    assert len(model.requests) == 1
+    assert len(world.events("agent.completed")) == 1
+
+
+def test_ta_wrong_project_is_rejected_before_model_or_tools(world):
+    request = world.request()
+    wrong = request.model_copy(
+        update={"identity": request.identity.model_copy(update={"project_id": uuid4()})}
+    )
+    model = Script(tools("get_specification"), final())
+    result = world.run(model, call=wrong)
+    assert result.error.code == "binding_mismatch"
+    assert not model.requests
+    assert not world.events("agent.started", "tool.requested", "model.requested")
+
+
+def test_ta_fresh_graph_output_is_accepted_before_return(world, tmp_path, monkeypatch):
+    request = world.request()
+    original = world.run(Script(final()), call=request)
+    changed = request.model_copy(
+        update={
+            "identity": request.identity.model_copy(update={"execution_id": uuid4()})
+        }
+    )
+    model = Script(final())
+    services = _track_a_services(world, model, tmp_path)
+    monkeypatch.setattr(
+        services.agents.graph,
+        "invoke",
+        lambda entered, *_: {**entered, "result": original},
+    )
+    rejected = services.agents.run(changed)
+    assert rejected.error.code == "handoff_rejected" and rejected.output is None
+    assert rejected.identity == changed.identity
+    assert len(world.events("agent.completed")) == 1
+    assert not model.requests
+
+
+def test_ta_legacy_cached_result_replays_but_requires_reconciliation(world):
+    request = world.request()
+    identity = request.identity
+
+    def record(event, payload):
+        world.ledger.record(
+            identity.run_id,
+            event,
+            str(identity.execution_id),
+            payload,
+            spec_id=identity.spec_id,
+        )
+
+    record(
+        "agent.started",
+        {
+            "execution_id": identity.execution_id,
+            "agent_id": identity.agent_id,
+            "task_id": identity.task_id,
+            "role": request.role,
+            "task_name": "Legacy builder",
+            "stage": Stage.BUILD,
+        },
+    )
+    record(
+        "agent.completed",
+        {
+            "result": {
+                "identity": identity,
+                "role": request.role,
+                "status": Status.COMPLETED,
+                "output": DONE,
+            },
+        },
+    )
+    key = str(identity.execution_id)
+    assert world.ledger.replay(identity.run_id).results[key].status == Status.COMPLETED
+
+    model = Script(final())
+    rejected = world.run(model, call=request)
+    assert route(rejected.error) == Route.RECONCILE
+    assert rejected.error.code == "invocation_unverifiable"
+    assert not model.requests
+    assert len(world.events("agent.started", "agent.completed")) == 2
+
+
+def test_ta_live_agent_channels_round_trip_redacted_with_correlated_tools(
+    world, tmp_path, monkeypatch
+):
+    request = world.request()
+    secret = "sk-" + "x" * 24
+    request = request.model_copy(
+        update={"payload": BuilderInput(step_specification=f"Build {secret}")}
+    )
+    model = Script(tools("get_specification"), final())
+    services = _track_a_services(world, model, tmp_path)
+    invoke = services.agents.graph.invoke
+    finished = {}
+
+    def capture(*args):
+        result = invoke(*args)
+        finished.update(result)
+        return result
+
+    monkeypatch.setattr(services.agents.graph, "invoke", capture)
+    assert services.agents.run(request).status == Status.COMPLETED
+    view = {
+        key: finished[key]
+        for key in AgentExecutionGraphState.__annotations__
+        if key in finished
+    }
+    serialized = dump_channels(AgentExecutionGraphState, view)
+    loaded = load_channels(AgentExecutionGraphState, serialized)
+    assert secret not in serialized and "[REDACTED]" in serialized
+    assert loaded["result"].identity == loaded["scope"].identity == request.identity
+    assert loaded["requested_call_ids"] == ("c0",)
+    assert tuple(item.call_id for item in loaded["responses"]) == ("c0",)
+    assert loaded["steps"] == 2 and loaded["tool_calls"] == 1
+    with pytest.raises(ValueError, match="Response without its call"):
+        dump_channels(
+            AgentExecutionGraphState, {**loaded, "requested_call_ids": ("different",)}
+        )
+
+
+@pytest.mark.parametrize(
+    "world", [Complexity.L3], indirect=True
+)  # only an L3 plan decomposes
+def test_ta_planner_mock_uses_scoped_requirement_and_criterion_keys(world):
+    request = world.request(Role.PLANNER)
+    request = request.model_copy(
+        update={
+            "payload": PlannerInput(
+                objective="plan",
+                requirement_keys=("scoped-req",),
+                criterion_keys=("scoped-ac",),
+            ),
+        }
+    )
+    mock = MockWorld(
+        children=[
+            {
+                "key": "leaf",
+                "spec_name": "Leaf",
+                "specification": "build",
+                "complexity_level": "L1",
+            }
+        ]
+    ).bind(world.ledger)
+    result = world.run(MockModel(mock), call=request)
+    (step,) = result.output.steps
+    assert step.requirement_keys == ("scoped-req",)
+    assert step.criterion_keys == ("scoped-ac",)
+    (child,) = result.output.children
+    assert child.requirement_keys == ("scoped-req",)
+    assert child.criterion_keys == ("scoped-ac",)
+
+
+def test_ta_baml_prompt_renders_typed_planner_coverage_and_builder_versions(world):
+    pins = DependencyVersion(
+        spec_id=uuid4(), attempt_id=uuid4(), commit_sha="candidate-commit"
+    )
+    for role, payload, expected_values, instruction_fields in (
+        (
+            Role.PLANNER,
+            PlannerInput(
+                objective="plan", requirement_keys=("r-123",), criterion_keys=("c-456",)
+            ),
+            ("r-123", "c-456"),
+            ("requirement_keys", "criterion_keys"),
+        ),
+        (
+            Role.BUILDER,
+            BuilderInput(step_specification="build", dependency_versions=(pins,)),
+            (str(pins.spec_id), str(pins.attempt_id), pins.commit_sha),
+            ("dependency_versions",),
+        ),
+    ):
+        request = world.request(role).model_copy(update={"payload": payload})
+        model = Script(final(CASES[role][1]))
+        assert world.run(model, call=request).status == Status.COMPLETED
+        system, user = render(model.requests[0])
+        assert all(value in user["content"] for value in expected_values)
+        assert all(field in system["content"] for field in instruction_fields)
+
+
+def test_ta_mismatched_tool_reply_never_reaches_model_context(
+    world, tmp_path, monkeypatch
+):
+    model = Script(tools("get_specification"), final())
+    services = _track_a_services(world, model, tmp_path)
+    execute = services.engine.execute
+
+    def wrong_call_id(*args, **kwargs):
+        return execute(*args, **kwargs).model_copy(update={"call_id": "different-call"})
+
+    monkeypatch.setattr(services.engine, "execute", wrong_call_id)
+    rejected = services.agents.run(world.request())
+    assert rejected.error.code == "tool_correlation"
+    assert len(model.requests) == 1
+    assert not world.events("agent.completed")

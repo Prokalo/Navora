@@ -3,9 +3,13 @@
 Phase 02 binds a mock backend: nothing here touches a repository or a service.
 """
 
-from typing import Literal, Protocol
+from typing import ClassVar, Literal, Protocol, Self
 
-from navora.contracts.execution import ReplayPolicy
+from pydantic import UUID4, model_validator
+
+from navora.config import NonEmptyString
+from navora.contracts.evidence import TestStatus
+from navora.contracts.execution import ChildCommit, ReplayPolicy
 from navora.contracts.state import Record
 from navora.tools.contracts import (
     Actor,
@@ -16,6 +20,7 @@ from navora.tools.contracts import (
     SideEffect,
     ToolContext,
     ToolDefinition,
+    ToolIdentity,
 )
 
 
@@ -33,6 +38,49 @@ class TestReport(Record):
     failures: tuple[str, ...] = ()
 
 
+# run_tests 1.1.0 (O-09). 1.0.0 above stays published for runs that pinned it.
+class TestRun(TestRequest):
+    __test__: ClassVar[bool] = False
+
+    attempt_id: UUID4 | None = None  # the spec or integration attempt under test
+    tests: tuple[
+        NonEmptyString, ...
+    ] = ()  # from the pinned test policy, set by `Services`
+    # IG03: the prerequisite versions an unchanged commit is tested against again
+    dependencies: tuple[ChildCommit, ...] = ()
+
+
+class TestCase(Record):
+    __test__: ClassVar[bool] = False
+
+    test_id: NonEmptyString
+    status: TestStatus
+
+
+class TestRunReport(TestReport):
+    """What the runner observed. It names the operation and commit, so no two runs share a reference."""
+
+    __test__: ClassVar[bool] = False
+
+    operation_id: UUID4
+    commit_sha: NonEmptyString
+    outcomes: tuple[TestCase, ...] = ()
+    dependencies: tuple[ChildCommit, ...] = ()  # what the run was composed with
+
+    @model_validator(mode="after")
+    def validate_outcomes(self) -> Self:
+        names = [item.test_id for item in self.outcomes]
+        if len(set(names)) != len(names):
+            raise ValueError("Each test is reported once")
+        if self.passed and not self.outcomes:
+            raise ValueError("A passing report carries the outcomes it was asked for")
+        if self.outcomes and self.passed != all(
+            item.status == TestStatus.PASSED for item in self.outcomes
+        ):
+            raise ValueError("The verdict contradicts the test outcomes")
+        return self
+
+
 class MergeChildRequest(Record):
     base_commit: str
     child_commit: str
@@ -42,6 +90,17 @@ class MergeChildRequest(Record):
 class MergeChildResult(Record):
     merged: bool
     integrated_commit: str | None = None
+
+    @model_validator(mode="after")
+    def validate_candidate(self) -> Self:
+        """A merge names the commit it produced, and a refused one names none."""
+        if self.merged != bool(
+            self.integrated_commit and self.integrated_commit.strip()
+        ):
+            raise ValueError(
+                "A merge names its integrated commit, and only a merge does"
+            )
+        return self
 
 
 class Candidate(Record):
@@ -132,6 +191,14 @@ _OPERATIONS = (
         {"timeout_class": "tests"},
     ),
     (
+        "run_tests",
+        Risk.T3,
+        TestRun,
+        TestRunReport,
+        _AGENT_TESTERS,
+        {"timeout_class": "tests"},
+    ),
+    (
         "run_targeted_test",
         Risk.T3,
         TargetedRequest,
@@ -191,6 +258,14 @@ _OPERATIONS = (
     ),
 )
 
+_VERSIONS = {TestRun: "1.1.0"}  # every other operation is at 1.0.0
+
+# Bound when neither the policy nor the run's pins choose among published versions.
+CURRENT = (ToolIdentity(name="run_tests", version="1.1.0"),)
+
+# What a run recorded before tool pins existed was bound to: run_tests had one version.
+HISTORICAL = (ToolIdentity(name="run_tests", version="1.0.0"),)
+
 _EFFECTS = {
     Risk.T1: SideEffect.READ_ONLY,
     Risk.T3: SideEffect.CONTROLLED_EXECUTION,
@@ -213,7 +288,7 @@ def workflow_tools(backend: Backend) -> tuple[ToolDefinition, ...]:
         tools.append(
             ToolDefinition(
                 name=name,
-                version="1.0.0",
+                version=_VERSIONS.get(input_model, "1.0.0"),
                 description=name.replace("_", " "),
                 risk=risk,
                 side_effect=_EFFECTS[risk],

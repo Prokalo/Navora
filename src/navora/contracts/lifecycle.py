@@ -38,6 +38,12 @@ class Cause(StrEnum):
     INTERVENTION = "intervention"
     RECONCILIATION = "reconciliation"
     CANCELLATION = "cancellation"
+    # Contract additions (SPEC-002.6 round 2): each is explicit and needs an authorization_ref.
+    APPROVAL_RENEWAL = "approval_renewal"  # an expired approval is asked again (D10)
+    RUNTIME_RECOVERY = (
+        "runtime_recovery"  # bounded infrastructure recovery, no retry spent
+    )
+    FAIL_CLOSED = "fail_closed"  # an unauthorized or unverifiable state stops the work
 
 
 ENTITY_STATUSES = {
@@ -64,7 +70,9 @@ CAUSES = {
     Status.PAUSED: frozenset(
         {Cause.INTERVENTION, Cause.RECONCILIATION, Cause.DECISION_REQUESTED}
     ),
-    Status.BLOCKED: frozenset({Cause.DEPENDENCY, Cause.RECONCILIATION}),
+    Status.BLOCKED: frozenset(
+        {Cause.DEPENDENCY, Cause.RECONCILIATION, Cause.FAIL_CLOSED}
+    ),
     Status.COMPLETED: frozenset({Cause.GATE_PASSED}),
     Status.FAILED: frozenset({Cause.GATE_FAILED, Cause.INTERVENTION}),
     Status.CANCELLED: frozenset({Cause.CANCELLATION}),
@@ -98,13 +106,28 @@ def stage_path(complexity: Complexity, *, child: bool) -> tuple[Stage, ...]:
 
 
 def validate_stage(
-    spec: SpecState, stage: Stage, *, authorized_rework: bool = False
+    spec: SpecState,
+    stage: Stage,
+    *,
+    authorized_rework: bool = False,
+    renewal: bool = False,
 ) -> None:
-    """One required gate at a time. Only authorized rework may go back, and never forward."""
+    """One required gate at a time. Only authorized rework may go back, and never forward.
+
+    `renewal` is the one explicit step outside rework (D10): an expired approval asks
+    again, from MERGE or DEPLOY back to HUMAN_APPROVAL, and a merged change then goes on
+    from HUMAN_APPROVAL straight to DEPLOY.
+    """
     current = spec.current_stage
     if stage == current:
         return
     path = stage_path(spec.complexity, child=spec.parent_spec_id is not None)
+    if renewal and (current, stage) in {
+        (Stage.MERGE, Stage.HUMAN_APPROVAL),
+        (Stage.DEPLOY, Stage.HUMAN_APPROVAL),
+        (Stage.HUMAN_APPROVAL, Stage.DEPLOY),  # the merged change is approved again
+    }:
+        return
     parent = spec.complexity == Complexity.L3
     # A parent-only rework builds and reviews on the parent, outside its initial path.
     detour = {Stage.BUILD: Stage.REVIEW, Stage.REVIEW: Stage.TEST} if parent else {}
@@ -237,5 +260,19 @@ def validate_transition(
     if intent.next_stage != intent.previous_stage:
         if spec is None:
             raise ValueError("A stage change is checked against its specification")
-        validate_stage(spec, intent.next_stage, authorized_rework=authorized)
+        named = intent.authorization_ref is not None
+        # A bounded infrastructure recovery only re-enters a parent's integration, never a build.
+        recovering = (
+            named
+            and intent.cause == Cause.RUNTIME_RECOVERY
+            and spec.complexity == Complexity.L3
+            and intent.next_stage == Stage.INTEGRATE
+        )
+        assert intent.next_stage is not None  # the shape check pairs the two stages
+        validate_stage(
+            spec,
+            intent.next_stage,
+            authorized_rework=authorized or recovering,
+            renewal=named and intent.cause == Cause.APPROVAL_RENEWAL,
+        )
     return True

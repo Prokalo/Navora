@@ -12,7 +12,7 @@ from typing import Annotated
 
 from pydantic import UUID4, BaseModel, ConfigDict, Field, JsonValue
 
-from navora.config import NonEmptyString
+from navora.config import ConfigurationError, NonEmptyString
 from navora.contracts.agent import AgentResult
 from navora.contracts.execution import (
     TOOL_TRANSITIONS,
@@ -21,6 +21,7 @@ from navora.contracts.execution import (
     DiagnosisRecord,
     DiagnosticResult,
     HumanRetryGrant,
+    IntegrationAttemptState,
     IntegrationCheckpoint,
     OperationRecord,
     RetryReservation,
@@ -36,6 +37,7 @@ from navora.contracts.state import (
     TERMINAL,
     AgentExecutionState,
     ChildSpec,
+    Complexity,
     Count,
     DecisionStatus,
     HumanDecisionState,
@@ -54,6 +56,16 @@ _VERSION_1_TRANSITIONS = {
     (Status.WAITING, Status.FAILED),
     (Status.RETRYING, Status.BLOCKED),
 }
+
+
+class UnpinnedConfiguration(ConfigurationError):
+    """The run never pinned a configuration: it may be inspected, never executed."""
+
+    def __init__(
+        self,
+        message: str = "The run has no pinned configuration; it can be inspected, not executed",
+    ):
+        super().__init__(message)
 
 
 class LedgerEvent(Record):
@@ -117,6 +129,9 @@ class RunProjection(BaseModel):
     exhausted: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     operations: dict[str, OperationRecord] = Field(default_factory=dict)
     integrations: tuple[IntegrationCheckpoint, ...] = ()
+    integration_attempts: dict[str, IntegrationAttemptState] = Field(
+        default_factory=dict
+    )
     diagnoses: dict[str, DiagnosisRecord] = Field(default_factory=dict)
     decisions: dict[str, HumanDecisionState] = Field(default_factory=dict)
     bindings: dict[str, DecisionBinding] = Field(default_factory=dict)
@@ -149,6 +164,31 @@ class RunProjection(BaseModel):
             results=tuple(self.results.values()),
             decisions=tuple(self.decisions.values()),
         )
+
+    def integration_attempts_for(
+        self, parent_spec_id
+    ) -> tuple[IntegrationAttemptState, ...]:
+        return tuple(
+            sorted(
+                (
+                    item
+                    for item in self.integration_attempts.values()
+                    if str(item.parent_spec_id) == str(parent_spec_id)
+                ),
+                key=lambda item: item.sequence,
+            )
+        )
+
+    def current_integration(self, parent_spec_id) -> IntegrationAttemptState | None:
+        """The parent's latest integration attempt; its `base_commit` is the pinned base."""
+        history = self.integration_attempts_for(parent_spec_id)
+        return history[-1] if history else None
+
+    def pinned_config_ref(self) -> str:
+        """Every execution path asks this first (decision 4); reading needs no pin."""
+        if self.config_version is None:
+            raise UnpinnedConfiguration
+        return self.config_version
 
     def ready(self, spec_id) -> bool:
         readiness = self.readiness.get(str(spec_id))
@@ -724,6 +764,17 @@ def _diagnosis_concluded(state, event, data):
 @on("integration.checkpointed")
 def _integration_checkpointed(state, event, data):
     checkpoint = IntegrationCheckpoint.model_validate(data["checkpoint"])
+    if checkpoint.attempt_id is not None:
+        attempt = state.integration_attempts.get(str(checkpoint.attempt_id))
+        if (
+            attempt is None
+            or attempt.status != Status.RUNNING
+            or attempt.parent_spec_id != checkpoint.parent_spec_id
+            or attempt.base_commit != checkpoint.base_commit
+        ):
+            raise ValueError(
+                "A checkpoint belongs to the parent's open integration attempt and its base"
+            )
     if _strict(event):
         parent = state.spec(checkpoint.parent_spec_id)
         for child in checkpoint.children:
@@ -745,7 +796,74 @@ def _integration_checkpointed(state, event, data):
 
 @on("integration.invalidated")
 def _integration_invalidated(state, event, data):
-    state.integrations = state.integrations[: data["keep"]]
+    """Older events carry only `keep`; typed ones also say why and which children."""
+    keep = data["keep"]
+    if "reason" in data:
+        dropped, kept = state.integrations[keep:], state.integrations[:keep]
+        if not dropped or not data["reason"]:
+            raise ValueError(
+                "An invalidation drops a persisted checkpoint and says why"
+            )
+        if set(data["affected_spec_ids"]) != {
+            str(item) for item in dropped_children(kept, dropped)
+        }:
+            raise ValueError("Invalidation names exactly the children it drops")
+    state.integrations = state.integrations[:keep]
+
+
+def dropped_children(kept, dropped) -> tuple:
+    """Children whose integration is dropped: in a dropped checkpoint and not in a kept one."""
+    retained = {child.spec_id for item in kept for child in item.children}
+    return tuple(
+        dict.fromkeys(
+            child.spec_id
+            for item in dropped
+            for child in item.children
+            if child.spec_id not in retained
+        )
+    )
+
+
+@on("integration.attempt_started")
+def _integration_attempt_started(state, event, data):
+    parent = state.spec(event.spec_id)
+    if parent.complexity != Complexity.L3 or parent.parent_spec_id is not None:
+        raise ValueError("Only an L3 parent integrates children")
+    history = state.integration_attempts_for(parent.spec_id)
+    if history and history[-1].status not in TERMINAL:
+        raise ValueError("The previous integration attempt is still open")
+    attempt = IntegrationAttemptState(
+        attempt_id=data["attempt_id"],
+        run_id=event.run_id,
+        parent_spec_id=parent.spec_id,
+        base_commit=data["base_commit"],
+        sequence=len(history) + 1,
+        status=Status.RUNNING,
+        started_at=event.timestamp,
+    )
+    key = str(attempt.attempt_id)
+    if key in state.integration_attempts or key in state.attempts:
+        raise ValueError("Attempt identity already used")
+    state.integration_attempts[key] = attempt
+
+
+@on("integration.attempt_finished")
+def _integration_attempt_finished(state, event, data):
+    attempt = state.integration_attempts[data["attempt_id"]]
+    if attempt.status in TERMINAL:
+        raise ValueError("Terminal attempts are immutable")
+    integrated = data.get("integrated_commit")
+    if integrated is not None and not any(
+        item.attempt_id == attempt.attempt_id and item.integrated_commit == integrated
+        for item in state.integrations
+    ):
+        raise ValueError("An integration completes on one of its own checkpoints")
+    state.integration_attempts[data["attempt_id"]] = evolve(
+        attempt,
+        status=data["status"],
+        finished_at=event.timestamp,
+        integrated_commit=integrated,
+    )
 
 
 @on("delivery.updated")

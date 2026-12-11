@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 from builders import NOW, attempt, identity, ready, reservation, spec_state
-from factory import THREE, Factory
+from factory import INTEGRATION, THREE, Factory
 from helpers import initialize_root
 from pydantic import ValidationError
 
@@ -405,7 +405,7 @@ def test_an_exhausted_finished_child_stays_completed_until_a_reservation(tmp_pat
     scripts = {
         "review:api": [False, False],
         "integration:ui": [False],
-        "diagnose": [{"failures": [["api"]]}],
+        "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
     }
     factory = Factory(tmp_path, score=90, children=THREE, scripts=scripts)
     paused = factory.start()
@@ -543,7 +543,10 @@ def test_completed_status_alone_never_grants_readiness(ledger, run_id, intake):
 
 
 def test_invalidation_keeps_history_and_unaffected_children(tmp_path):
-    scripts = {"integration:ui": [False], "diagnose": [{"failures": [["api"]]}]}
+    scripts = {
+        "integration:ui": [False],
+        "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+    }
     factory = Factory(tmp_path, score=90, children=THREE, scripts=scripts)
     done = factory.finish(factory.start())
     state = factory.state(done)

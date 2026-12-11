@@ -1,5 +1,14 @@
 import pytest
-from factory import THREE, Factory, child
+from factory import (
+    DELIVERY,
+    INTEGRATION,
+    MERGE,
+    PARENT,
+    THREE,
+    Factory,
+    child,
+    failures,
+)
 
 from navora.contracts.state import Action, Role, Status
 from navora.graph.models import ModelResponse
@@ -189,7 +198,11 @@ def test_attributed_integration_failure_reworks_only_that_child_without_models(
     tmp_path,
 ):
     factory = l3(
-        tmp_path, {"integration:ui": [False], "diagnose": [{"failures": [["api"]]}]}
+        tmp_path,
+        {
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+        },
     )
     done = factory.finish(factory.start())
     assert done.status == Status.COMPLETED
@@ -221,7 +234,16 @@ def test_attributed_integration_failure_reworks_only_that_child_without_models(
 def test_multiple_children_charge_the_parent_once(tmp_path):
     factory = l3(
         tmp_path,
-        {"parent_tests": [False], "diagnose": [{"failures": [["db"], ["ui"]]}]},
+        {
+            "parent_tests": [False],
+            "diagnose": [
+                {
+                    **PARENT,
+                    "tests": ("tests/acceptance", "tests/unit/a"),
+                    "failures": [["db"], ["ui"]],
+                }
+            ],
+        },
     )
     done = factory.finish(factory.start())
     assert done.status == Status.COMPLETED and used(
@@ -231,7 +253,8 @@ def test_multiple_children_charge_the_parent_once(tmp_path):
 
 def test_parent_only_defect_reworks_the_parent(tmp_path):
     factory = l3(
-        tmp_path, {"parent_tests": [False], "diagnose": [{"failures": [["root"]]}]}
+        tmp_path,
+        {"parent_tests": [False], "diagnose": [{**PARENT, "failures": [["root"]]}]},
     )
     done = factory.finish(factory.start())
     assert done.status == Status.COMPLETED and used(
@@ -242,7 +265,11 @@ def test_parent_only_defect_reworks_the_parent(tmp_path):
 
 def test_infrastructure_failure_spends_no_specification_retry(tmp_path):
     factory = l3(
-        tmp_path, {"integration:db": [False], "diagnose": [{"infrastructure": True}]}
+        tmp_path,
+        {
+            "integration:db": [False],
+            "diagnose": [{**INTEGRATION, "infrastructure": True}],
+        },
     )
     done = factory.finish(factory.start())
     assert done.status == Status.COMPLETED and used(factory, done, "root", "db") == [
@@ -254,7 +281,10 @@ def test_infrastructure_failure_spends_no_specification_retry(tmp_path):
 def test_persistent_infrastructure_failure_is_bounded(tmp_path):
     factory = l3(
         tmp_path,
-        {"integration:db": [False] * 9, "diagnose": [{"infrastructure": True}] * 9},
+        {
+            "integration:db": [False] * 9,
+            "diagnose": failures({**INTEGRATION, "infrastructure": True}, 9),
+        },
     )
     outcome = factory.start()
     assert outcome.status == Status.PAUSED and factory.count("merge_child") == 4
@@ -265,7 +295,8 @@ def test_ambiguous_conflict_uses_researcher_test_and_reviewer(tmp_path):
         tmp_path,
         {
             "merge_child:api": [False],
-            "diagnose": [{"conflicts": [["db", "api"]]}],
+            # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
+            "diagnose": [{**MERGE, "conflicts": [["db", "api"]], "reproduces": ["db"]}],
             "hypothesis": [{"origin": "child", "affected": ["db"]}],
         },
     )
@@ -323,7 +354,7 @@ def test_exhausted_child_blocks_the_whole_integration_reservation(tmp_path):
         {
             "review:api": [False, False],
             "integration:ui": [False],
-            "diagnose": [{"failures": [["api"]]}],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
         },
     )
     paused = factory.start()
@@ -341,7 +372,9 @@ def test_exhausted_child_blocks_the_whole_integration_reservation(tmp_path):
 
 
 def test_delivery_failure_on_l3_is_attributed_before_any_charge(tmp_path):
-    factory = l3(tmp_path, {"ci": [False], "diagnose": [{"failures": [["ui"]]}]})
+    factory = l3(
+        tmp_path, {"ci": [False], "diagnose": [{**DELIVERY, "failures": [["ui"]]}]}
+    )
     done = factory.finish(factory.start())
     assert done.status == Status.COMPLETED and used(
         factory, done, "root", "ui", "db"
@@ -370,7 +403,7 @@ CLARIFY = {"action": Action.CLARIFY, "instructions": "EUR"}
         ("builder:db", {}),  # a child
         (
             "builder:root",
-            {"parent_tests": [False], "diagnose": [{"failures": [["root"]]}]},
+            {"parent_tests": [False], "diagnose": [{**PARENT, "failures": [["root"]]}]},
         ),  # parent rework
     ],
 )
@@ -396,7 +429,9 @@ def test_resuming_without_a_decision_keeps_waiting(tmp_path):
 
 
 def test_infrastructure_recovery_reruns_delivery_checks(tmp_path):
-    factory = l3(tmp_path, {"ci": [False], "diagnose": [{"infrastructure": True}]})
+    factory = l3(
+        tmp_path, {"ci": [False], "diagnose": [{**DELIVERY, "infrastructure": True}]}
+    )
     done = factory.finish(factory.start())
     assert (
         done.status == Status.COMPLETED and factory.count("run_ci_checks") == 3

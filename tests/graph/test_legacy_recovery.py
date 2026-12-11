@@ -144,6 +144,14 @@ def test_a_truncated_log_is_not_papered_over(old):
     assert projections(old)[str(RUNS["awaiting_approval"])] == before
 
 
+def halt_codes(factory, run):
+    return [
+        item.data.get("code")
+        for item in factory.runtime.ledger.events(RUNS[run])
+        if item.type == "error.detected"
+    ]
+
+
 def recovered(old):
     rebuild_projections(old.runtime.ledger)
     return {item.run_id: item for item in old.runtime.recover()}
@@ -158,7 +166,11 @@ def test_unfinished_runs_resume_after_the_rebuild(old):
     )
     assert not old.world.invocations and not old.world.performed  # nothing is repeated
     done = old.finish(outcomes[RUNS["awaiting_approval"]])
-    assert done.status == Status.COMPLETED and old.count("merge_pull_request") == 1
+    # MG3 (owner decision): this run pinned no test policy, so the eligibility re-check
+    # before the first merge fails closed: typed block, nothing merged or deployed.
+    assert done.status == Status.BLOCKED
+    assert old.count("merge_pull_request") == 0 and old.count("deploy") == 0
+    assert halt_codes(old, "awaiting_approval") == ["delivery_ineligible"]
 
 
 def test_an_exhausted_child_continues_with_a_human_grant(old):
@@ -168,12 +180,12 @@ def test_an_exhausted_child_continues_with_a_human_grant(old):
     assert not readiness(old, "exhausted_child", "api").ready
     assert readiness(old, "exhausted_child", "ui").needs_revalidation
     done = old.finish(old.reply(paused, **RETURN))
-    assert done.status == Status.COMPLETED
-    assert readiness(old, "exhausted_child", "ui").ready
-    assert (
-        len(old.attempts(done, "ui")) == 1
-        and spec(old, "exhausted_child", "ui").retries_used == 0
-    )
+    # SG2: this run pinned no test policy, so no spec can be made ready again (fail closed).
+    assert done.status == Status.PAUSED
+    assert not readiness(old, "exhausted_child", "ui").ready
+    assert spec(old, "exhausted_child", "ui").retries_used == 0
+    # SG4: attempt preservation holds when nothing can be made ready: `ui` is never rebuilt.
+    assert len(old.attempts(done, "ui")) == 1
 
 
 def test_a_dependent_left_ready_by_the_old_rules_is_marked_stale(old):
@@ -188,5 +200,8 @@ def test_a_dependent_left_ready_by_the_old_rules_is_marked_stale(old):
     assert readiness(old, "stale_dependent", "ui").needs_revalidation
     assert readiness(old, "stale_dependent", "api").ready
     assert old.runtime.ledger.replay(run_id) == old.runtime.ledger.state(run_id)
-    # The delivered candidate was already re-integrated and tested with the new dependency.
-    assert old.finish(waiting).status == Status.COMPLETED
+    # The delivered candidate was already re-integrated and tested with the new dependency,
+    # but MG3: without a pinned test policy no new eligibility is decided (fail closed).
+    assert old.finish(waiting).status == Status.BLOCKED
+    assert old.count("merge_pull_request") == 0
+    assert halt_codes(old, "stale_dependent") == ["delivery_ineligible"]

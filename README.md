@@ -39,7 +39,13 @@ to require a spec ID, context, summary, acceptance criteria status, and verifica
 
 Complexity scores map to half-open ranges: L1 below 50, L2 below 75, L3 from 75.
 
-The SPEC-002.2 gates and handoff validators are mostly outside the running graphs.
+SPEC-002.6 puts the 02.2 gates in the running path: readiness only through `validate_readiness`,
+delivery only after `check_integration` and `check_delivery`, and spec results only through
+`accept_spec_result`. Test evidence comes from the runner report under the deterministic test
+policy in `config/factory.yaml` (`factory.tests`: the required test IDs per suite). A run pinned to a
+configuration without that policy, or without any pinned configuration, fails closed: it can be
+inspected and replayed but never validates, becomes ready or delivers. L3 integration runs in its
+own attempt lineage with a pinned base commit ([closeout](docs/architecture/SPEC-002.6-CLOSEOUT.md)).
 SPEC-002.3 pins validated policy and exact tool versions and digests for new runs.
 Recovery reports a failed run as blocked and continues with the others.
 SPEC-002.4 checks identity, assigned resources, scope and current revocations before

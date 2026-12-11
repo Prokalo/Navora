@@ -2,7 +2,7 @@ import sqlite3
 from collections import Counter
 
 import pytest
-from factory import THREE, Factory
+from factory import INTEGRATION, THREE, Factory
 
 from navora.contracts.state import Status
 from navora.graph.recovery import ReconciliationBlocked, RunLocked, run_lock
@@ -41,7 +41,10 @@ SCENARIOS = {
     "l3_diagnosis": {
         "score": 90,
         "children": THREE[:2],
-        "scripts": {"integration:api": [False], "diagnose": [{"failures": [["api"]]}]},
+        "scripts": {
+            "integration:api": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+        },
     },
     # `db` is reworked; `api` fails revalidation and is reworked; `ui` is revalidated.
     "l3_revalidation": {
@@ -49,11 +52,17 @@ SCENARIOS = {
         "children": THREE,
         "scripts": {
             "integration:ui": [False],
-            "diagnose": [{"failures": [["db"]]}],
+            "diagnose": [{**INTEGRATION, "failures": [["db"]]}],
             "tests:api": [True, False],
         },
     },
 }
+
+
+FAILING = {
+    "l3_diagnosis",
+    "l3_revalidation",
+}  # their runs record an integration failure
 
 
 def drive(factory, crash=None):
@@ -101,16 +110,26 @@ def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario):
     baseline_dir = tmp_path / "baseline"
     baseline_dir.mkdir()
     baseline = Factory(baseline_dir, crash=counter, **SCENARIOS[scenario])
-    expected = summary(baseline, drive(baseline))
+    done = drive(baseline)
+    expected = summary(baseline, done)
     assert expected["status"] == Status.COMPLETED
     kinds = {point.split(":")[0] for point in counter.seen}
-    assert kinds == {
+    # A recorded integration failure must exercise the failure-write crash window.
+    required = {
         "before_execution",
         "after_effect",
         "after_result",
         "after_model",
         "before_checkpoint",
     }
+    # Declared by the scenario, not read from the event whose absence it must catch.
+    if scenario in FAILING:
+        required.add("integration_failed")
+        assert baseline.events(done, "integration.failed")
+        assert "integration_failed:recorded" in counter.seen
+    else:
+        assert not baseline.events(done, "integration.failed")
+    assert kinds == required
     assert max(expected["effects"].values()) >= 1
 
     for number, point in enumerate(counter.seen, start=1):
@@ -130,7 +149,10 @@ def test_state_rebuilds_from_events_alone(tmp_path):
         tmp_path,
         score=90,
         children=THREE,
-        scripts={"integration:ui": [False], "diagnose": [{"failures": [["api"]]}]},
+        scripts={
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+        },
     )
     done = factory.finish(factory.start())
     expected = factory.state(done)
