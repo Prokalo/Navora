@@ -104,7 +104,9 @@ def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario):
     expected = summary(baseline, drive(baseline))
     assert expected["status"] == Status.COMPLETED
     kinds = {point.split(":")[0] for point in counter.seen}
-    assert kinds == {
+    # MG3: scenarios with a failed integration step also crash between recording the
+    # failure and finishing its attempt (`integration_failed:recorded`).
+    assert kinds - {"integration_failed"} == {
         "before_execution",
         "after_effect",
         "after_result",

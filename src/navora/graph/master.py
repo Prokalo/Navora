@@ -59,6 +59,7 @@ from navora.graph.evidence_index import LedgerEvidenceIndex
 from navora.graph.services import Services, TransitionRejected
 from navora.graph.spec import SpecGraph, SpecOutcome, rework_key
 from navora.identifiers import derive
+from navora.ledger.store import IntegrityFailure
 
 NODES = (
     "orchestrate",
@@ -123,7 +124,7 @@ class MasterGraph:
                 run_id
             ).pinned_config_ref()  # decision 4: refuse, record nothing
             try:
-                update = method(run_id, state)
+                update = self._adapt(run_id, name, state) or method(run_id, state)
             except TransitionRejected as error:
                 if name == "halt":
                     raise
@@ -485,9 +486,26 @@ class MasterGraph:
         if keep == len(ordered):  # nothing left to merge: the last checkpoint's attempt
             return run.integration_attempts[str(run.integrations[-1].attempt_id)]
         open_ = run.current_integration(root)
+        if (
+            open_
+            and open_.status == Status.FAILED
+            and open_.base_commit == base
+            and not self._failures_of(run_id, open_.attempt_id)
+        ):
+            # Finished by older code before its failure was recorded: its steps replay from
+            # recorded results and record that failure; no new sequence skips diagnosis.
+            return open_
         if open_ and open_.status not in TERMINAL and open_.base_commit != base:
             self.s.finish_integration(run_id, open_, Status.CANCELLED)
         return self.s.start_integration(run_id, root, base)
+
+    def _failures_of(self, run_id: UUID, attempt_id: UUID) -> list:
+        return [
+            item
+            for item in self.s.ledger.events(run_id)
+            if item.type == "integration.failed"
+            and item.data.get("attempt_id") == str(attempt_id)
+        ]
 
     def _integrate(self, run_id: UUID, state: MasterState) -> dict:
         root = self._root(run_id)
@@ -495,6 +513,21 @@ class MasterGraph:
         run = self.s.state(run_id)
         if not all(run.ready(child.spec_id) for child in ordered):
             return {"next": "children"}
+        if self.s.policy.factory.tests is None:
+            return self._unverifiable(
+                run_id,
+                "integration",
+                code="test_policy_missing",
+                reason="needs a pinned test policy; this run's configuration has none",
+            )
+        evidence = LedgerEvidenceIndex(self.s.ledger, run_id)
+        try:  # the projected `ready` bit is not proof: each child's evidence must resolve
+            for child in ordered:
+                self._ready_evidence(
+                    evidence, child.spec_id, run.readiness[str(child.spec_id)]
+                )
+        except EvidenceError:
+            return self._unverifiable(run_id, "child readiness")
         base = self._pinned_base(run_id)
         current = tuple(
             ChildCommit(
@@ -507,29 +540,41 @@ class MasterGraph:
             for child in ordered
         )
         keep = 0
-        for index, checkpoint in enumerate(run.integrations):
+        for step, checkpoint in enumerate(run.integrations):
             if (
                 checkpoint.attempt_id is None  # recorded before integration attempts
                 or checkpoint.base_commit != base
-                or checkpoint.children != current[: index + 1]
+                or checkpoint.children != current[: step + 1]
+                or not self._checkpoint_verified(
+                    run_id,
+                    evidence,
+                    checkpoint,
+                    run.integrations[step - 1] if step else None,
+                )
             ):
                 break
-            keep = index + 1
+            keep = step + 1
         # Incompatible checkpoints are dropped as a recorded fact before anything re-runs.
         self.s.invalidate_integration(
             run_id,
             root,
             keep,
-            "Checkpoint no longer matches the base, order or ready child versions",
+            "Checkpoint no longer matches the base, order, ready child versions or its evidence",
         )
         run = self.s.state(run_id)
         head = run.integrations[keep - 1].integrated_commit if keep else base
         recoveries = state.get("recoveries", 0)
         latest = run.current_integration(root)
-        if keep < len(ordered) and latest and latest.status == Status.FAILED:
-            # Replay of a step that already failed: report it again, never as a new attempt.
+        if keep < len(ordered) and latest:
+            # Replay of a step whose failure is recorded: finish the attempt if a crash left
+            # it open and report the same failure again, never as a new attempt.
             first = f"{latest.sequence}:{head}:{current[keep].commit_sha}:{recoveries}"
-            if self.s.ledger.find(run_id, "integration.failed", f"integration:{first}"):
+            found = self.s.ledger.find(
+                run_id, "integration.failed", f"integration:{first}"
+            )
+            if found and found.data["attempt_id"] == str(latest.attempt_id):
+                if latest.status not in TERMINAL:
+                    self.s.finish_integration(run_id, latest, Status.FAILED)
                 return {
                     "next": "diagnose",
                     "failure": {"stage": "integration", "key": first},
@@ -653,34 +698,117 @@ class MasterGraph:
             self.s.finish_integration(run_id, attempt, Status.COMPLETED, head)
         return {"next": "parent_tests", "candidate": head}
 
-    @property
-    def _predates_test_policy(self) -> bool:
-        """A run pinned before `factory.tests` existed keeps its pinned rules (decision 4 only closes unpinned runs)."""
-        return self.s.policy.factory.tests is None
-
     def _passed(self, run_id: UUID, result) -> bool | None:
         """The suite verdict from the runner's recorded report under the pinned policy (O-09).
 
-        `None` means the evidence cannot be verified, which fails closed.
+        `None` means the evidence cannot be verified, which fails closed: there is no
+        pinned test policy, or the report's own verdict disagrees with its outcomes
+        (e.g. `passed=True` without the required outcomes).
         """
-        if self._predates_test_policy:
-            return bool(result.output["passed"])
         try:
             evidence = LedgerEvidenceIndex(self.s.ledger, run_id).test_evidence(
                 str(result.result_ref), self.s.policy
             )
         except EvidenceError:
             return None
+        if evidence.passed != result.output.get("passed"):
+            return None
         return evidence.passed
 
-    def _unverifiable(self, run_id: UUID, activity: str, attempt=None) -> dict:
+    def _unverifiable(
+        self,
+        run_id: UUID,
+        activity: str,
+        attempt=None,
+        code: str = "evidence_unverifiable",
+        reason: str = "left no evidence the runner and the pinned policy can verify",
+    ) -> dict:
         error = ExecutionError(
-            code="evidence_unverifiable",
-            message=f"{activity} left no evidence the runner and the pinned policy can verify",
+            code=code,
+            message=f"{activity} {reason}",
             kind=ErrorCategory.AUTHORIZATION_DENIED,
         )
         return self._operation_failed(
             run_id, error, activity, "halt", {}, attempt=attempt
+        )
+
+    def _ready_evidence(self, index: LedgerEvidenceIndex, spec_id: UUID, readiness):
+        """A ready record's review and test evidence, resolved through the ledger and bound
+        to exactly that version; raises `EvidenceError` otherwise."""
+        kinds = {ref: index.resolve(ref) for ref in readiness.evidence_refs}
+        pick = lambda kind: [
+            ref for ref, item in kinds.items() if item and item.kind == kind
+        ]
+        reviews, tests = pick(EvidenceKind.REVIEW), pick(EvidenceKind.TEST)
+        if not reviews or not tests:
+            raise EvidenceError("Readiness needs review and test evidence")
+        review = index.review_evidence(reviews[-1])
+        test = index.test_evidence(tests[-1], self.s.policy)
+        version = (spec_id, readiness.attempt_id, readiness.commit_sha)
+        if any(
+            (item.spec_id, item.attempt_id, item.commit_sha) != version
+            for item in (review, test)
+        ) or not (review.result.passed and test.passed):
+            raise EvidenceError("Readiness evidence does not prove this ready version")
+        return review, test
+
+    def _checkpoint_verified(
+        self,
+        run_id: UUID,
+        index: LedgerEvidenceIndex,
+        checkpoint: IntegrationCheckpoint,
+        previous: IntegrationCheckpoint | None,
+    ) -> bool:
+        """The checkpoint's merge and interface-test results are recorded runner facts about
+        exactly this step: its base or predecessor, child version, attempt and commit.
+        """
+        head = previous.integrated_commit if previous else checkpoint.base_commit
+        if checkpoint.attempt_id is None or len(checkpoint.evidence_refs) != 2:
+            return False
+        if checkpoint.predecessor_ref != (previous and previous.integrated_commit):
+            return False
+        merge_ref, test_ref = checkpoint.evidence_refs
+        run = self.s.state(run_id)
+        # Merge results are content-addressed: a re-merge of the same step (e.g. after
+        # infrastructure recovery) shares the ref, so any recorded request may match.
+        asked = []
+        try:
+            test = index.test_evidence(test_ref, self.s.policy)
+            merged = self.s.ledger.evidence(merge_ref)
+            for item in run.operations.values():
+                if (item.result_ref, item.name, item.spec_id) != (
+                    merge_ref,
+                    "merge_child",
+                    checkpoint.parent_spec_id,
+                ):
+                    continue
+                request = self.s.ledger.find(
+                    run_id, "tool.requested", str(item.operation_id)
+                )
+                if request is not None:
+                    asked.append(
+                        self.s.ledger.evidence(str(request.data["arguments_ref"]))
+                    )
+        except EvidenceError, IntegrityFailure:
+            return False
+        step = {"base_commit": head, "child_commit": checkpoint.children[-1].commit_sha}
+        return (
+            any(
+                isinstance(item, dict) and step.items() <= item.items()
+                for item in asked
+            )
+            and isinstance(merged, dict)
+            and merged.get("merged") is True
+            and merged.get("integrated_commit") == checkpoint.integrated_commit
+            and (test.spec_id, test.attempt_id, test.commit_sha, test.suite)
+            == (
+                checkpoint.parent_spec_id,
+                checkpoint.attempt_id,
+                checkpoint.integrated_commit,
+                "integration",
+            )
+            and test.config_ref == run.pinned_config_ref()
+            and test.passed
         )
 
     def _integration_failed(
@@ -694,24 +822,46 @@ class MasterGraph:
         refs: tuple,
         message: str,
     ) -> dict:
-        """Record the exact failed candidate, then diagnose it before anyone pays for rework."""
-        if attempt.status not in TERMINAL:
-            self.s.finish_integration(run_id, attempt, Status.FAILED)
-        self.s.record(
-            run_id,
-            "integration.failed",
-            f"{stage}:{key}",
-            {
-                "stage": stage,
-                "candidate": candidate,
-                "attempt_id": attempt.attempt_id,
-                "base_commit": attempt.base_commit,
-                "child_commits": list(children),
-                "evidence_refs": [item for item in refs if item],
-                "message": message,
-            },
-            spec_id=self._root(run_id),
-        )
+        """Record the exact failed candidate, then diagnose it before anyone pays for rework.
+
+        The failure is recorded before the attempt is finished, so a crash between the two
+        replays into this same failure; `failure_id` names it for exactly one diagnosis.
+        """
+        root = self._root(run_id)
+        if not self.s.ledger.find(run_id, "integration.failed", f"{stage}:{key}"):
+            earlier = sum(
+                item.type == "integration.failed" and item.spec_id == root
+                for item in self.s.ledger.events(run_id)
+            )
+            self.s.record(
+                run_id,
+                "integration.failed",
+                f"{stage}:{key}",
+                {
+                    "failure_id": str(
+                        derive(
+                            run_id,
+                            "failure",
+                            attempt.attempt_id,
+                            stage,
+                            candidate,
+                            str(earlier),
+                        )
+                    ),
+                    "stage": stage,
+                    "candidate": candidate,
+                    "attempt_id": attempt.attempt_id,
+                    "base_commit": attempt.base_commit,
+                    "child_commits": list(children),
+                    "evidence_refs": [item for item in refs if item],
+                    "message": message,
+                },
+                spec_id=root,
+            )
+        self.s.crash("integration_failed:recorded")
+        current = self.s.state(run_id).integration_attempts[str(attempt.attempt_id)]
+        if current.status not in TERMINAL:
+            self.s.finish_integration(run_id, current, Status.FAILED)
         return {"next": "diagnose", "failure": {"stage": stage, "key": key}}
 
     def _parent_tests(self, run_id: UUID, state: MasterState) -> dict:
@@ -841,7 +991,9 @@ class MasterGraph:
         )
         if recorded is None:
             return self._halted("no recorded failure to diagnose", Status.BLOCKED)
-        key = f"{failure['stage']}:{recorded.data['candidate']}:{recoveries}"
+        if "failure_id" not in recorded.data:  # older records: never guess an identity
+            return self._legacy("the recorded failure has no failure identity")
+        key = str(recorded.data["failure_id"])
         request = self._request(run_id, recorded, key)
         report = self.diagnostics.run(
             run_id,
@@ -949,9 +1101,9 @@ class MasterGraph:
         root, candidate = self._root(run_id), state["candidate"]
         run = self.s.state(run_id)
         spec, policy = run.spec(root), self.s.policy
-        if self._predates_test_policy:
-            return None  # there is no pinned test policy to verify against
         try:
+            if policy.factory.tests is None:  # nothing to verify against: fail closed
+                raise EvidenceError("The pinned configuration has no test policy")
             config_ref = run.pinned_config_ref()
             index = LedgerEvidenceIndex(self.s.ledger, run_id)
             children, readiness = (), None
@@ -969,10 +1121,27 @@ class MasterGraph:
                     if item.attempt_id == attempt.attempt_id
                     and item.integrated_commit == candidate
                 ]
-                checkpoint = found[-1] if found else None
-                position = run.integrations.index(checkpoint) if checkpoint else 0
+                if not found:
+                    raise EvidenceError("No checkpoint holds this candidate")
+                checkpoint = found[-1]
+                position = run.integrations.index(checkpoint)
                 predecessor = run.integrations[position - 1] if position else None
+                # Every checkpoint up to the candidate must be proven by its own evidence.
+                if not all(
+                    self._checkpoint_verified(
+                        run_id,
+                        index,
+                        item,
+                        run.integrations[step - 1] if step else None,
+                    )
+                    for step, item in enumerate(run.integrations[: position + 1])
+                ):
+                    raise EvidenceError("A checkpoint's evidence does not verify")
                 children = self._ordered_children(run_id)
+                for item in children:
+                    self._ready_evidence(
+                        index, item.spec_id, run.readiness[str(item.spec_id)]
+                    )
                 # shortcut: the integration attempt stands in for the parent's attempt record.
                 finished = SpecAttemptState(
                     attempt_id=attempt.attempt_id,
@@ -1015,15 +1184,7 @@ class MasterGraph:
                     parent_spec_id=None,
                     attempt_id=readiness.attempt_id,
                 )
-                kinds = {ref: index.resolve(ref) for ref in readiness.evidence_refs}
-                pick = lambda kind: [
-                    ref for ref, item in kinds.items() if item and item.kind == kind
-                ]
-                reviews, tests = pick(EvidenceKind.REVIEW), pick(EvidenceKind.TEST)
-                if not reviews or not tests:
-                    raise EvidenceError("Delivery needs review and test evidence")
-                review = index.review_evidence(reviews[-1])
-                test = index.test_evidence(tests[-1], policy)
+                review, test = self._ready_evidence(index, root, readiness)
             check_delivery(
                 identity=identity,
                 spec=spec,
@@ -1189,9 +1350,33 @@ class MasterGraph:
             "decision_id": str(decision.decision_id),
         }
 
+    def _still_eligible(
+        self, run_id: UUID, state: MasterState, name: str, key: str
+    ) -> dict | None:
+        """Re-check the exact candidate before an effect is first dispatched, on every entry.
+
+        An effect already requested is left to the engine to reconcile, never re-gated.
+        """
+        if (
+            str(derive(run_id, "tool", f"{name}:{key}"))
+            in self.s.state(run_id).operations
+        ):
+            return None
+        if error := self._eligibility(run_id, state):
+            return self._operation_failed(
+                run_id, error, f"{name} eligibility", "halt", state
+            )
+        return None
+
     def _merge(self, run_id: UUID, state: MasterState) -> dict:
         root, candidate = self._root(run_id), state["candidate"]
         approval = UUID(state["decision_id"])
+        if self.s.state(run_id).delivery.merged_sha is None and (
+            stop := self._still_eligible(
+                run_id, state, "merge_pull_request", str(approval)
+            )
+        ):
+            return stop
         self._stage(run_id, state, f"merge:{candidate}:{approval}", Stage.MERGE)
         if self.s.state(run_id).delivery.merged_sha is None:
             recheck = self.s.operation(
@@ -1263,6 +1448,8 @@ class MasterGraph:
     def _deploy(self, run_id: UUID, state: MasterState) -> dict:
         root, candidate = self._root(run_id), state["candidate"]
         approval = UUID(state["decision_id"])
+        if stop := self._still_eligible(run_id, state, "deploy", str(approval)):
+            return stop
         renewed = self.s.state(run_id).spec(root).current_stage == Stage.HUMAN_APPROVAL
         self.s.move(
             run_id,
@@ -1451,6 +1638,34 @@ class MasterGraph:
             "a child was cancelled; parent propagation has no approved policy",
             Status.PAUSED,
         )
+
+    def _legacy(self, reason: str) -> dict:
+        """An execution checkpoint in a shape this code cannot resume: blocked, never guessed."""
+        error = ExecutionError(
+            code="legacy_checkpoint",
+            message=reason,
+            kind=ErrorCategory.AUTHORIZATION_DENIED,
+        )
+        return self._halted(f"cannot resume: {reason}", Status.BLOCKED, error)
+
+    def _adapt(self, run_id: UUID, name: str, state: MasterState) -> dict | None:
+        """Adapt or block checkpoint shapes written by older code before their node runs.
+
+        A parent-test step without an integration attempt re-enters integration, which
+        invalidates the old checkpoints first; shapes without a safe reading are blocked.
+        """
+        failure = state.get("failure") or {}
+        if name == "diagnose" and "key" not in failure:
+            return self._legacy("the queued diagnosis predates failure identities")
+        if name in {"parent_tests", "rework"}:
+            root = self._root(run_id)
+            l3 = self.s.state(run_id).spec(root).complexity == Complexity.L3
+            attempt = self.s.state(run_id).current_integration(root)
+            if l3 and attempt is None and name == "parent_tests":
+                return {"next": "integrate"}
+            if l3 and name == "rework" and (attempt is None or "test_ref" not in state):
+                return self._legacy("the queued delivery rework has no integration")
+        return None
 
     def _halted(
         self, reason: str, status: Status, error: ExecutionError | None = None
