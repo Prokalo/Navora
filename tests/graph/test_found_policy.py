@@ -138,6 +138,7 @@ def test_a_run_pinned_to_run_tests_1_0_0_keeps_its_contract(tmp_path):
     factory.runtime.policy = Policy.model_validate(data)
     done = factory.finish(factory.start())
     [(request, report)] = recorded(factory, done, "run_tests")
-    assert done.status == Status.COMPLETED
     assert set(request) == {"suite", "subject", "commit_sha"}
     assert set(report) == {"passed", "failures"}
+    # Without per-test outcomes there is no verifiable evidence, so delivery fails closed.
+    assert done.status == Status.BLOCKED and factory.count("push_branch") == 0

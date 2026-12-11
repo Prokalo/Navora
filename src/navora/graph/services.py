@@ -8,6 +8,12 @@ from uuid import UUID
 from navora.contracts.agent import AgentInput, AgentResult, RoleInput, Workspace
 from navora.contracts.execution import IntegrationAttemptState, integration_attempt_id
 from navora.contracts.identity import ExecutionIdentity
+from navora.contracts.lifecycle import (
+    Cause,
+    Entity,
+    TransitionIntent,
+    validate_transition,
+)
 from navora.contracts.state import TERMINAL, ErrorCategory, Role, Stage, Status
 from navora.graph.agent import AgentGraph
 from navora.graph.retry import RetryEngine
@@ -18,6 +24,10 @@ from navora.ledger.store import Ledger
 from navora.policy import Policy
 from navora.tools.contracts import Actor, ToolCall, ToolContext, ToolResult
 from navora.tools.engine import ToolEngine, hold
+
+
+class TransitionRejected(ValueError):
+    """A status or stage change the lifecycle does not authorize. The run fails closed."""
 
 
 @dataclass
@@ -224,7 +234,11 @@ class Services:
         *,
         stage: Stage | None = None,
         status: Status | None = None,
+        cause: Cause | None = None,
+        authorization: str | None = None,
+        evidence: tuple[str, ...] = (),
     ):
+        """Record a change. With a `cause` it is first checked by `validate_transition`."""
         state = self.state(run_id).spec(spec_id)
         if self.ledger.find(
             run_id, "spec.transitioned", f"{spec_id}:{key}"
@@ -232,6 +246,10 @@ class Services:
             (stage and stage != state.current_stage)
             or (status and status != state.status)
         ):
+            if cause is not None:
+                self._authorize(
+                    run_id, state, stage, status, cause, authorization, evidence
+                )
             self.record(
                 run_id,
                 "spec.transitioned",
@@ -240,13 +258,66 @@ class Services:
                 spec_id=spec_id,
             )
 
+    def _authorize(self, run_id, state, stage, status, cause, authorization, evidence):
+        run = self.state(run_id)
+        reservation = next(
+            (
+                item
+                for item in run.reservations.values()
+                if authorization and str(item.reservation_id) == authorization
+            ),
+            None,
+        )
+        try:
+            validate_transition(
+                TransitionIntent(
+                    entity=Entity.SPEC,
+                    entity_id=state.spec_id,
+                    previous_status=state.status,
+                    next_status=status or state.status,
+                    previous_stage=state.current_stage if stage else None,
+                    next_stage=stage,
+                    cause=cause,
+                    authorization_ref=authorization,
+                    evidence_refs=evidence,
+                ),
+                spec=state,
+                readiness=run.readiness.get(str(state.spec_id)),
+                reservation=reservation,
+            )
+        except ValueError as error:
+            raise TransitionRejected(str(error)) from None
+
     def run_status(
-        self, run_id: UUID, status: Status, key: str, reason: str | None = None
+        self,
+        run_id: UUID,
+        status: Status,
+        key: str,
+        reason: str | None = None,
+        *,
+        cause: Cause | None = None,
+        evidence: tuple[str, ...] = (),
     ) -> None:
+        run = self.state(run_id).run
+        assert run is not None
         if (
-            self.state(run_id).run.status != status
+            run.status != status
             and self.ledger.find(run_id, "run.transitioned", key) is None
         ):
+            if cause is not None:
+                try:
+                    validate_transition(
+                        TransitionIntent(
+                            entity=Entity.RUN,
+                            entity_id=run_id,
+                            previous_status=run.status,
+                            next_status=status,
+                            cause=cause,
+                            evidence_refs=evidence,
+                        )
+                    )
+                except ValueError as error:
+                    raise TransitionRejected(str(error)) from None
             self.record(
                 run_id, "run.transitioned", key, {"status": status, "reason": reason}
             )

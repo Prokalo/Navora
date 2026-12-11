@@ -182,10 +182,15 @@ def test_identical_outcomes_still_have_distinct_references(tmp_path):
     ]
     refs = [item.result_ref for item in operations]
     assert len(refs) == 7 and len(set(refs)) == len(refs)
-    # Master records no integration attempt yet (track MG), so its tests bind to none.
-    unbound = [item for item in operations if item.spec_id == state.run.root_spec_id]
-    assert len(unbound) == 4
-    assert all(index.resolve(item.result_ref) is None for item in unbound)
+    # Master binds its integration and parent tests to the parent's integration attempt.
+    bound = [item for item in operations if item.spec_id == state.run.root_spec_id]
+    attempts = {str(item) for item in state.integration_attempts}
+    assert len(bound) == 4
+    assert all(
+        index.resolve(item.result_ref).attempt_id is not None
+        and str(index.resolve(item.result_ref).attempt_id) in attempts
+        for item in bound
+    )
 
 
 def test_child_unit_tests_resolve_to_their_own_attempt(tmp_path):

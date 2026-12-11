@@ -158,11 +158,16 @@ def test_a_stale_checkpoint_is_dropped_and_cannot_be_recorded(tmp_path):
     assert stale["children"][0]["attempt_id"] != str(
         current.readiness[str(db)].attempt_id
     )
+    # Only the child versions are stale: the attempt and the base it names are current.
+    root = current.run.root_spec_id
+    attempt = factory.runtime.run_services(done.run_id).start_integration(
+        done.run_id, root, stale["base_commit"]
+    )
     with pytest.raises(ValueError, match="current ready attempt"):
         factory.runtime.ledger.record(
             done.run_id,
             "integration.checkpointed",
             "stale",
-            {"checkpoint": stale},
-            spec_id=current.run.root_spec_id,
+            {"checkpoint": {**stale, "attempt_id": str(attempt.attempt_id)}},
+            spec_id=root,
         )

@@ -188,3 +188,25 @@ These do not record which repository and workspace they were allowed to touch.
   integration attempts, separate from its rework attempts. Older ledgers have none
   and replay unchanged. `integration.invalidated` now also records `reason` and
   `affected_spec_ids`; events with only `keep` replay as before.
+
+## Master Graph round 2 (SPEC-002.6 MG2)
+
+- `_integrate` opens an integration attempt on the pinned base (the latest parent
+  rework commit, else `main`). Checkpoints record `attempt_id` and `predecessor_ref`
+  (the integrated commit of the checkpoint they extend). A failed integration finishes
+  its attempt `FAILED`; the next gets `sequence + 1`. A checkpoint with no attempt, a
+  different base or other child versions is dropped by `integration.invalidated`
+  before anything re-runs. Operation keys carry the attempt sequence, so a replay of
+  a failed step reports the recorded failure instead of opening a new attempt.
+- A failed candidate is recorded in `integration.failed` (candidate, attempt, base,
+  child commits, evidence). The `DiagnosticRequest` is rebuilt from that event, so a
+  restart diagnoses the same candidate.
+- Delivery is gated by `validate_readiness` (suite `parent`) and `check_delivery`
+  over `LedgerEvidenceIndex` evidence. A parent's readiness is a gate result, not a
+  ledger record. A run pinned before `factory.tests` existed has no policy to verify
+  against and keeps its pinned rules.
+- Contract change in `contracts/lifecycle.py`: three causes. `APPROVAL_RENEWAL`
+  (with an `authorization_ref`) allows MERGE/DEPLOY back to HUMAN_APPROVAL, and then
+  HUMAN_APPROVAL to DEPLOY for a merged change (D10). `RUNTIME_RECOVERY` allows an L3
+  parent to re-enter INTEGRATE from a later stage without a retry reservation.
+  `FAIL_CLOSED` is the cause that blocks. `validate_stage` takes `renewal=`.

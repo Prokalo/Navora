@@ -15,6 +15,8 @@ from navora.contracts.agent import (
     ResearcherInput,
     ReviewerInput,
 )
+from navora.contracts.diagnosis import DiagnosticRequest
+from navora.contracts.evidence import EvidenceIndex
 from navora.contracts.execution import ACTION_FOR_ORIGIN, DiagnosticResult, Route, route
 from navora.contracts.state import Role, Stage
 from navora.graph.services import Services
@@ -77,6 +79,7 @@ class DiagnosticState(TypedDict, total=False):
     diagnosis_id: str
     failure_stage: str
     commit_sha: str
+    parent_attempt_id: str | None
     round: int
     evidence: tuple[str, ...]
     hypothesis: Hypothesis | None
@@ -117,6 +120,8 @@ class DiagnosticGraph:
         failure_stage: str,
         commit_sha: str,
         key: str,
+        request: DiagnosticRequest | None = None,
+        index: EvidenceIndex | None = None,
     ) -> DiagnosticResult:
         """One investigation per failed candidate; its rounds survive restarts."""
         self.s.state(run_id).pinned_config_ref()  # decision 4: refuse, record nothing
@@ -136,6 +141,7 @@ class DiagnosticGraph:
                 "parent_id": str(parent_id),
                 "failure_stage": failure_stage,
                 "commit_sha": commit_sha,
+                "parent_attempt_id": request and str(request.parent.attempt_id),
                 "diagnosis_id": str(derive(run_id, "diagnosis", key)),
             },
             {"recursion_limit": 100},
@@ -345,6 +351,7 @@ class DiagnosticGraph:
             diagnosis_id=state["diagnosis_id"],
             project_id=run.project_id,
             run_id=run.run_id,
+            parent_attempt_id=state.get("parent_attempt_id"),
             round_count=state["round"],
             unaffected_complete=True,
             parent_spec_id=state["parent_id"],

@@ -228,6 +228,27 @@ class MockModel:
             ]
         return output
 
+    def _children(self, request) -> list[dict]:
+        """Each child states its own acceptance criteria and, by default, covers every key (O-07)."""
+        assert self.world.ledger is not None
+        intake = self.world.ledger.state(request.run_id).intake
+        keys = {
+            "requirement_keys": [
+                item.key
+                for item in getattr(intake, "requirements", ())
+                if hasattr(item, "key")
+            ],
+            "criterion_keys": [
+                item.key
+                for item in getattr(intake, "acceptance_criteria", ())
+                if hasattr(item, "key")
+            ],
+        }
+        return [
+            {"acceptance_criteria": [f"{child['key']} works"], **keys, **child}
+            for child in self.world.children
+        ]
+
     def _planner(self, request, label):
         return {
             "steps": [
@@ -239,7 +260,7 @@ class MockModel:
                 }
             ],
             "success_criteria": ["done"],
-            "children": list(self.world.children),
+            "children": self._children(request),
         }
 
     def _builder(self, request, label):

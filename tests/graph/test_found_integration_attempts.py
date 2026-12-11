@@ -29,6 +29,11 @@ def checkpoint_on(factory, done, attempt):
     return last.model_copy(update={"attempt_id": attempt.attempt_id})
 
 
+def used(factory, done, root) -> int:
+    """Integration attempts the Master Graph already made: the next sequence follows them."""
+    return len(factory.state(done).integration_attempts_for(root))
+
+
 def record_checkpoint(services, done, checkpoint, key="found"):
     services.record(
         done.run_id,
@@ -41,13 +46,14 @@ def record_checkpoint(services, done, checkpoint, key="found"):
 
 def test_an_attempt_is_identified_by_run_parent_base_and_sequence(tmp_path):
     factory, done, root, services = l3(tmp_path)
+    n = used(factory, done, root) + 1
     attempt = services.start_integration(done.run_id, root, "main")
     assert (attempt.sequence, attempt.base_commit, attempt.status) == (
-        1,
+        n,
         "main",
         Status.RUNNING,
     )
-    assert attempt.attempt_id == integration_attempt_id(done.run_id, root, "main", 1)
+    assert attempt.attempt_id == integration_attempt_id(done.run_id, root, "main", n)
     assert factory.state(done).current_integration(root) == attempt
     # Starting again resumes the open attempt; another base while it is open is refused.
     assert services.start_integration(done.run_id, root, "main") == attempt
@@ -58,6 +64,7 @@ def test_an_attempt_is_identified_by_run_parent_base_and_sequence(tmp_path):
 def test_integration_attempts_never_join_the_parent_rework_lineage(tmp_path):
     factory, done, root, services = l3(tmp_path)
     before = factory.state(done)
+    n = used(factory, done, root)
     first = services.start_integration(done.run_id, root, "main")
     record_checkpoint(services, done, checkpoint_on(factory, done, first))
     commit = before.integrations[-1].integrated_commit
@@ -65,11 +72,11 @@ def test_integration_attempts_never_join_the_parent_rework_lineage(tmp_path):
     assert finished.integrated_commit == commit and finished.finished_at
     second = services.start_integration(done.run_id, root, "rebased")
     after = factory.state(done)
-    assert second.sequence == 2 and second.attempt_id != first.attempt_id
+    assert second.sequence == n + 2 and second.attempt_id != first.attempt_id
     assert after.attempts_for(root) == before.attempts_for(root)
     assert after.spec(root).retries_used == before.spec(root).retries_used
     assert str(second.attempt_id) not in after.attempts
-    assert [item.base_commit for item in after.integration_attempts_for(root)] == [
+    assert [item.base_commit for item in after.integration_attempts_for(root)][n:] == [
         "main",
         "rebased",
     ]
@@ -137,12 +144,13 @@ def test_only_an_l3_parent_integrates(tmp_path):
 
 def test_attempts_replay_from_the_log(tmp_path):
     factory, done, root, services = l3(tmp_path)
+    n = used(factory, done, root)
     attempt = services.start_integration(done.run_id, root, "main")
     services.finish_integration(done.run_id, attempt, Status.CANCELLED)
     services.start_integration(done.run_id, root, "main")
     ledger = factory.runtime.ledger
     assert ledger.replay(done.run_id) == ledger.state(done.run_id)
-    assert len(ledger.replay(done.run_id).integration_attempts) == 2
+    assert len(ledger.replay(done.run_id).integration_attempts) == n + 2
 
 
 def test_an_old_ledger_without_integration_attempts_still_replays(tmp_path):
