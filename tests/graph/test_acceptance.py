@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from factory import THREE, Factory
+from factory import INTEGRATION, THREE, Factory
 
 from navora.contracts.monitor import project_tasks
 from navora.contracts.persistence import CheckpointLink, SQLiteStore
@@ -56,7 +56,7 @@ def test_ordinary_state_is_never_mistaken_for_a_secret(tmp_path):
         children=THREE,
         scripts={
             "integration:ui": [False],
-            "diagnose": [{"failures": [["api"]]}],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
             "review:db": [False] * 3,
         },
     )

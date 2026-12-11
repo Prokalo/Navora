@@ -2,7 +2,7 @@ import sqlite3
 from collections import Counter
 
 import pytest
-from factory import THREE, Factory
+from factory import INTEGRATION, THREE, Factory
 
 from navora.contracts.state import Status
 from navora.graph.recovery import ReconciliationBlocked, RunLocked, run_lock
@@ -41,7 +41,10 @@ SCENARIOS = {
     "l3_diagnosis": {
         "score": 90,
         "children": THREE[:2],
-        "scripts": {"integration:api": [False], "diagnose": [{"failures": [["api"]]}]},
+        "scripts": {
+            "integration:api": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+        },
     },
     # `db` is reworked; `api` fails revalidation and is reworked; `ui` is revalidated.
     "l3_revalidation": {
@@ -49,7 +52,7 @@ SCENARIOS = {
         "children": THREE,
         "scripts": {
             "integration:ui": [False],
-            "diagnose": [{"failures": [["db"]]}],
+            "diagnose": [{**INTEGRATION, "failures": [["db"]]}],
             "tests:api": [True, False],
         },
     },
@@ -136,7 +139,10 @@ def test_state_rebuilds_from_events_alone(tmp_path):
         tmp_path,
         score=90,
         children=THREE,
-        scripts={"integration:ui": [False], "diagnose": [{"failures": [["api"]]}]},
+        scripts={
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+        },
     )
     done = factory.finish(factory.start())
     expected = factory.state(done)

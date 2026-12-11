@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
-from factory import Factory
+from factory import INTEGRATION, MERGE, Factory
 from mg_support import events, l3
 
 from navora.contracts.state import Status
@@ -11,7 +11,10 @@ from navora.graph.evidence_index import LedgerEvidenceIndex
 from navora.graph.master import MasterGraph
 from navora.ledger.store import Ledger
 
-FAIL_UI = {"integration:ui": [False], "diagnose": [{"failures": [["db"]]}]}
+FAIL_UI = {
+    "integration:ui": [False],
+    "diagnose": [{**INTEGRATION, "failures": [["db"]]}],
+}
 
 
 class Crash(BaseException):
@@ -233,7 +236,10 @@ def test_two_failures_on_the_same_candidate_get_their_own_diagnoses(tmp_path):
         tmp_path,
         {
             "merge_child:db": [False, False],
-            "diagnose": [{"conflicts": [["db"]]}, {"conflicts": [["db"]]}],
+            "diagnose": [
+                {**MERGE, "nth": 1, "conflicts": [["db"]]},
+                {**MERGE, "nth": 2, "conflicts": [["db"]]},
+            ],
         },
     )
     done = factory.finish(factory.start())

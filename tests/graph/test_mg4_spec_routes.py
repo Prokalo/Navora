@@ -3,7 +3,7 @@
 from uuid import uuid4
 
 import pytest
-from factory import Factory, child
+from factory import PARENT, Factory, child
 
 from navora.contracts.execution import Route, ToolStatus
 from navora.contracts.state import ErrorCategory, ExecutionError, Status
@@ -31,7 +31,7 @@ def test_master_consumes_spec_failure_routes(
     if entry == "parent_rework":
         options["scripts"] = {
             "parent_tests": [False],
-            "diagnose": [{"failures": [["root"]]}],
+            "diagnose": [{**PARENT, "failures": [["root"]]}],
         }
     original = Services.operation
     failed = []

@@ -1,6 +1,6 @@
 """Spec 9.1 "IG recovery": IG07, IG08, IG09 and the routes of spec section 6 (Recovery)."""
 
-from factory import child
+from factory import INTEGRATION, PARENT, child, rounds
 from mg_support import events, l3, roles, used
 
 from navora.contracts.agent import FailureOrigin
@@ -19,7 +19,11 @@ def builds(factory, *names):
 
 def test_an_earlier_child_is_blamed_not_the_latest_merge(tmp_path):
     factory = l3(
-        tmp_path, {"integration:ui": [False], "diagnose": [{"failures": [["db"]]}]}
+        tmp_path,
+        {
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["db"]]}],
+        },
     )
     done = factory.finish(factory.start())
     (diagnosis,) = factory.state(done).diagnoses.values()
@@ -31,7 +35,11 @@ def test_an_earlier_child_is_blamed_not_the_latest_merge(tmp_path):
 
 def test_dependents_are_invalidated_and_revalidated_without_rebuilding(tmp_path):
     factory = l3(
-        tmp_path, {"integration:ui": [False], "diagnose": [{"failures": [["db"]]}]}
+        tmp_path,
+        {
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["db"]]}],
+        },
     )
     done = factory.finish(factory.start())
     state = factory.state(done)
@@ -57,7 +65,10 @@ def test_unaffected_work_is_preserved(tmp_path):
     children = (child("db"), child("api", "db"), child("docs"))
     factory = l3(
         tmp_path,
-        {"integration:api": [False], "diagnose": [{"failures": [["db"]]}]},
+        {
+            "integration:api": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["db"]]}],
+        },
         children,
     )
     done = factory.finish(factory.start())
@@ -70,7 +81,11 @@ def test_unaffected_work_is_preserved(tmp_path):
 
 def test_the_compatible_prefix_is_kept_and_only_the_suffix_is_reintegrated(tmp_path):
     factory = l3(
-        tmp_path, {"integration:ui": [False], "diagnose": [{"failures": [["api"]]}]}
+        tmp_path,
+        {
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+        },
     )
     done = factory.finish(factory.start())
     kept = factory.state(done).integrations[0]
@@ -86,7 +101,8 @@ def test_the_compatible_prefix_is_kept_and_only_the_suffix_is_reintegrated(tmp_p
 
 def test_a_parent_only_defect_reworks_the_parent_and_rebuilds_no_child(tmp_path):
     factory = l3(
-        tmp_path, {"parent_tests": [False], "diagnose": [{"failures": [["root"]]}]}
+        tmp_path,
+        {"parent_tests": [False], "diagnose": [{**PARENT, "failures": [["root"]]}]},
     )
     done = factory.finish(factory.start())
     assert used(factory, done, "root", "db", "api", "ui") == [1, 0, 0, 0]
@@ -114,7 +130,11 @@ def test_a_parent_only_defect_reworks_the_parent_and_rebuilds_no_child(tmp_path)
 
 def test_an_infrastructure_failure_takes_the_runtime_path(tmp_path):
     factory = l3(
-        tmp_path, {"integration:db": [False], "diagnose": [{"infrastructure": True}]}
+        tmp_path,
+        {
+            "integration:db": [False],
+            "diagnose": [{**INTEGRATION, "infrastructure": True}],
+        },
     )
     done = factory.finish(factory.start())
     state = factory.state(done)
@@ -130,7 +150,13 @@ def test_one_reservation_charges_the_parent_and_every_implicated_child(tmp_path)
         tmp_path,
         {
             "parent_tests": [False],
-            "diagnose": [{"failures": [["db"], ["ui"]]}],
+            "diagnose": [
+                {
+                    **PARENT,
+                    "tests": ("tests/acceptance", "tests/unit/a"),
+                    "failures": [["db"], ["ui"]],
+                }
+            ],
         },
     )
     done = factory.finish(factory.start())
@@ -151,7 +177,7 @@ def test_one_exhausted_scope_blocks_the_whole_reservation(tmp_path):
         {
             "review:api": [False, False],
             "integration:ui": [False],
-            "diagnose": [{"failures": [["api"]]}],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
         },
     )
     paused = factory.start()
@@ -177,7 +203,7 @@ def test_an_unattributed_failure_pauses_without_speculative_rework(tmp_path):
         tmp_path,
         {
             "integration:ui": [False],
-            "diagnose": [{}] * 3,
+            "diagnose": rounds({**INTEGRATION}, 3),
             "hypothesis": [{"origin": "unknown"}] * 3,
         },
     )

@@ -1,18 +1,21 @@
 """SPEC-002.6 section 9.1, DG assisted: DG02, DG04, DG06, DG07 and the mixed-cause rule."""
 
 import pytest
-from dg_rig import COLLECTORS, origin, rig
+from dg_rig import COLLECTORS, RIG, origin, rig, rounds
 
 from navora.contracts.state import Role
 
-AMBIGUOUS = {"conflicts": [["db", "api"]]}  # one conflict, two owners: not attributable
+AMBIGUOUS = {
+    **RIG,
+    "conflicts": [["db", "api"]],
+}  # one conflict, two owners: not attributable
 
 
 def test_insufficient_evidence_runs_researcher_then_test_then_reviewer(tmp_path):
     r = rig(
         tmp_path,
         # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
-        diagnose=[{**AMBIGUOUS, "reproduces": ["db"]}],
+        diagnose=[{**RIG, **AMBIGUOUS, "reproduces": ["db"]}],
         hypothesis=[{"origin": "child", "affected": ["db"]}],
     )
     report = r.run()
@@ -30,7 +33,7 @@ def test_several_verified_children_are_all_identified(tmp_path):
     r = rig(
         tmp_path,
         # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
-        diagnose=[{"conflicts": [["db", "ui"]], "reproduces": ["db", "ui"]}],
+        diagnose=[{**RIG, "conflicts": [["db", "ui"]], "reproduces": ["db", "ui"]}],
         hypothesis=[{"origin": "child", "affected": ["db", "ui"]}],
     )
     report = r.run()
@@ -41,7 +44,11 @@ def test_several_verified_children_are_all_identified(tmp_path):
 
 def test_a_parent_hypothesis_is_verified_the_same_way(tmp_path):
     # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
-    r = rig(tmp_path, diagnose=[{"reproduces": []}], hypothesis=[{"origin": "parent"}])
+    r = rig(
+        tmp_path,
+        diagnose=[{**RIG, "reproduces": []}],
+        hypothesis=[{"origin": "parent"}],
+    )
     report = r.run()
     assert origin(report) == "parent" and report.recommended_action == "parent_rework"
     assert r.count("run_targeted_test") == 1 and r.count(Role.REVIEWER) == 1
@@ -52,7 +59,7 @@ def test_a_reviewer_rejection_leaves_the_cause_unresolved(tmp_path):
         tmp_path,
         hypothesis=[{"origin": "child", "affected": ["db"]}] * 3,
         # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
-        diagnose=[{"reproduces": ["db"]}] * 3,
+        diagnose=rounds({**RIG, "reproduces": ["db"]}, 3),
         review__root=[False] * 3,
     )
     report = r.run()
@@ -63,8 +70,10 @@ def test_a_reviewer_rejection_leaves_the_cause_unresolved(tmp_path):
 def test_an_unreproduced_hypothesis_never_reaches_the_reviewer(tmp_path):
     r = rig(
         tmp_path,
+        # DG5: the failure is observed (an unowned test); every targeted test then fails.
+        diagnose=rounds(RIG, 3),
         hypothesis=[{"origin": "child", "affected": ["db"]}] * 3,
-        targeted=[False] * 3,
+        targeted=[{**RIG, "reproduced": False, "round": n} for n in (1, 2, 3)],
     )
     report = r.run()
     assert origin(report) == "unknown" and not report.verified
@@ -132,7 +141,7 @@ def test_stale_evidence_from_another_candidate_is_rejected(tmp_path):
 def test_mixed_attribution_is_unresolved_and_asks_no_model(tmp_path, evidence):
     r = rig(
         tmp_path,
-        diagnose=[evidence],
+        diagnose=[{**RIG, "tests": ("tests/acceptance", "tests/unit/a"), **evidence}],
         hypothesis=[{"origin": "child", "affected": ["db"]}],
     )
     report = r.run()

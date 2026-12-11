@@ -23,6 +23,38 @@ def policy():
     return Policy.model_validate(data)
 
 
+# Which recorded failure a `diagnose` fixture describes: declared by the test, never read from the run.
+# `failed` is what the failure's own operation failed; `tests` is what the collectors then observe.
+INTEGRATION = {  # the first required interface test fails
+    "stage": "integration",
+    "failed": ("tests/interface",),
+    "tests": ("tests/interface",),
+}
+MERGE = {"stage": "integration", "failed": ("merge_child",)}  # a merge that conflicted
+PARENT = {
+    "stage": "parent_tests",
+    "failed": ("tests/acceptance",),
+    "tests": ("tests/acceptance",),
+}
+DELIVERY = (
+    {  # a failed gate runs no test; the collectors observe one test of the candidate
+        "stage": "delivery",
+        "failed": ("run_ci_checks",),
+        "tests": ("tests/acceptance",),
+    }
+)
+
+
+def rounds(fixture, count):
+    """The same observation in each of `count` rounds of one failure."""
+    return [{**fixture, "round": number} for number in range(1, count + 1)]
+
+
+def failures(fixture, count):
+    """The same observation for each of `count` successive recorded failures."""
+    return [{**fixture, "nth": number} for number in range(1, count + 1)]
+
+
 def child(key, *depends_on, level="L1"):
     return {
         "key": key,

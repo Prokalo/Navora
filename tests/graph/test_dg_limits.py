@@ -2,7 +2,7 @@
 
 from uuid import UUID, uuid4
 
-from dg_rig import COLLECTORS, origin, rig
+from dg_rig import COLLECTORS, RIG, origin, rig, rounds
 from factory import THREE, Factory
 
 from navora.contracts.execution import ToolStatus
@@ -11,12 +11,20 @@ from navora.graph.models import ModelResponse, Usage
 from navora.identifiers import derive
 from navora.tools.contracts import Actor, ToolCall, ToolContext, ToolResult
 
-UNRESOLVABLE = {"hypothesis": [{"origin": "child", "affected": ["db"]}] * 3}
+# DG5: each round observes the failure (an unowned test) and proposes a child; nothing verifies it.
+UNRESOLVABLE = {
+    "diagnose": rounds(RIG, 3),
+    "hypothesis": [{"origin": "child", "affected": ["db"]}] * 3,
+}
 MUTATIONS = {"merge_child", "push_branch", "create_pull_request", "merge_pull_request"}
 
 
 def test_three_unsuccessful_rounds_escalate_and_never_a_fourth(tmp_path):
-    r = rig(tmp_path, targeted=[False] * 9, **UNRESOLVABLE)
+    r = rig(
+        tmp_path,
+        targeted=[{**RIG, "reproduced": False, "round": n} for n in (1, 2, 3)],
+        **UNRESOLVABLE,
+    )
     report = r.run()
     assert origin(report) == "unknown" and not report.verified
     assert report.recommended_action == "human_intervention"
@@ -27,7 +35,10 @@ def test_three_unsuccessful_rounds_escalate_and_never_a_fourth(tmp_path):
 
 def test_a_lowered_diagnostic_budget_stops_early(tmp_path, monkeypatch):
     r = rig(
-        tmp_path, limits={"factory.retries.diagnostic_rounds": 2}, patch=monkeypatch
+        tmp_path,
+        diagnose=rounds(RIG, 3),  # DG5: each round observes the (unowned) failed test
+        limits={"factory.retries.diagnostic_rounds": 2},
+        patch=monkeypatch,
     )
     report = r.run()
     assert origin(report) == "unknown" and report.round_count == 2
@@ -42,6 +53,7 @@ def test_an_exhausted_agent_budget_stops_the_investigation_at_once(
     )
     r = rig(
         tmp_path,
+        diagnose=rounds(RIG, 3),  # DG5: each round observes the (unowned) failed test
         limits={"factory.budgets.max_run_cost_usd": 1.0},
         patch=monkeypatch,
         researcher__root=[spent],
@@ -84,7 +96,7 @@ def test_a_denied_diagnostic_test_stops_without_a_review(tmp_path):
 
 
 def test_only_the_graph_may_run_a_diagnostic_test_and_only_while_open(tmp_path):
-    r = rig(tmp_path, diagnose=[{"failures": [["api"]]}])
+    r = rig(tmp_path, diagnose=[{**RIG, "failures": [["api"]]}])
     report = r.run()
 
     def attempt(actor):
@@ -112,7 +124,7 @@ def test_only_the_graph_may_run_a_diagnostic_test_and_only_while_open(tmp_path):
 def test_diagnosis_performs_only_authorized_read_and_test_operations(tmp_path):
     r = rig(
         tmp_path,
-        diagnose=[{"conflicts": [["db", "api"]]}],
+        diagnose=[{**RIG, "conflicts": [["db", "api"]]}],
         hypothesis=[{"origin": "child", "affected": ["db"]}],
     )
     r.run()

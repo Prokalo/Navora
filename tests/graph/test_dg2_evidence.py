@@ -3,7 +3,7 @@
 import sqlite3
 
 import pytest
-from dg_rig import COLLECTORS, origin, rig
+from dg_rig import COLLECTORS, RIG, origin, rig, rounds
 
 from navora.contracts.agent import FailureOrigin
 from navora.contracts.evidence import EvidenceKind
@@ -12,8 +12,11 @@ from navora.graph.diagnostic import DiagnosticEvidence
 from navora.graph.evidence_index import LedgerEvidenceIndex
 from navora.identifiers import derive
 
-AMBIGUOUS = {"conflicts": [["db", "api"]]}  # one conflict, two owners: not attributable
-INFRA = {"infrastructure": True}
+AMBIGUOUS = {
+    **RIG,
+    "conflicts": [["db", "api"]],
+}  # one conflict, two owners: not attributable
+INFRA = {**RIG, "infrastructure": True}
 CHILD = {"origin": "child", "affected": ["db"]}
 FABRICATED = "sha256:" + "0" * 64
 
@@ -80,7 +83,7 @@ def test_altered_stored_content_does_not_resolve(tmp_path):
 
 def test_evidence_that_the_index_cannot_resolve_never_classifies(tmp_path, monkeypatch):
     monkeypatch.setattr(DiagnosticEvidence, "_own", lambda self, ref: None)
-    r = rig(tmp_path, integrated=True, diagnose=[{"failures": [["api"]]}])
+    r = rig(tmp_path, integrated=True, diagnose=[{**RIG, "failures": [["api"]]}])
     report = r.run()  # ownership evidence is clear, but none of it can be verified
     assert (
         origin(report) == "unknown" and not report.verified and not report.evidence_refs
@@ -107,7 +110,9 @@ def test_a_request_reference_is_citable_only_for_this_candidate_and_attempt(
     tmp_path, cited, expected
 ):
     # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
-    r = rig(tmp_path, integrated=True, diagnose=[{**AMBIGUOUS, "reproduces": ["db"]}])
+    r = rig(
+        tmp_path, integrated=True, diagnose=[{**RIG, **AMBIGUOUS, "reproduces": ["db"]}]
+    )
     first = r.services.start_integration(r.run_id, r.root, "main")
     stale = r.services.operation(
         r.run_id,
@@ -180,6 +185,7 @@ def test_agreement_alone_never_classifies_infrastructure(tmp_path):
     r = rig(
         tmp_path,
         integrated=True,
+        diagnose=rounds(RIG, 3),  # DG5: a round that observes nothing proposes nothing
         hypothesis=[{"origin": "infrastructure"}] * 3,
         review__root=[True] * 3,  # a Reviewer would agree, were it asked
     )
@@ -197,7 +203,7 @@ def test_a_runner_signature_the_graph_obtained_classifies_infrastructure(tmp_pat
         integrated=True,
         # The rerun, not the first collection, shows it. Round 3 (F3): the first collection
         # owns nothing; an owned conflict would contradict the signature.
-        diagnose=[{"recheck": INFRA}],
+        diagnose=[{**RIG, "recheck": INFRA}],
         hypothesis=[{"origin": "infrastructure"}],
     )
     report = r.run()
@@ -218,7 +224,10 @@ def test_a_rejected_signature_backed_hypothesis_waits_for_the_collector(tmp_path
     r = rig(
         tmp_path,
         integrated=True,
-        diagnose=[{"recheck": INFRA}, INFRA],  # round 3 (F3): see the test above
+        diagnose=[
+            {**RIG, "recheck": INFRA},
+            {**INFRA, "round": 2},
+        ],  # round 3 (F3): see the test above
         hypothesis=[{"origin": "infrastructure"}],
         review__root=[False],
     )
@@ -232,7 +241,7 @@ def test_infrastructure_proposals_still_name_no_child(tmp_path):
     r = rig(
         tmp_path,
         integrated=True,
-        diagnose=[AMBIGUOUS, INFRA],
+        diagnose=[AMBIGUOUS, {**INFRA, "round": 2}],
         hypothesis=[{"origin": "infrastructure", "affected": ["db"]}] * 3,
     )
     report = r.run()

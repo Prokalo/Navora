@@ -3,14 +3,22 @@
 Scripts are FIFO lists under a key; an empty script means success. Keys use
 specification names, e.g. `review:api`, `tests:ui`, `integration:db`, `ci`.
 
-`diagnose` holds one fixture per diagnostic round. A fixture may name the recorded failure
-it describes (`failure`: its failure_id, `stage`); only that failure's investigation takes it.
-Once taken it is bound to that investigation and round, and every collector, recheck and
-targeted test of the round answers from it: `failures`/`conflicts` (owner names),
-`infrastructure`, `recheck` (what a second `get_failed_tests` observes) and `reproduces`
-(the scopes whose failure a targeted test reproduces; `[]` is the parent itself).
-`failures` observe the tests the recorded failure's runner report failed, unless `tests`
-names others: an observation that does not carry the failed test is not about that failure.
+`diagnose` holds one fixture per (recorded failure, diagnostic round). Every fixture must name
+the failure it describes: its `stage` and either `failure` (the failure_id) or `failed` (the
+failed tests, or the failed operation of a delivery or merge failure), plus optionally
+`candidate`, `round` (default 1: a fixture per round of one failure) and `nth` (which of the
+run's recorded failures it is; unset, any). The first two rounds of one failure and two
+failures of the same stage and test would otherwise be indistinguishable. A fixture without attribution is rejected with
+`UnattributedFixture` when it is scripted. Only the investigation whose recorded failure
+matches takes it, in the round it names; it is then bound to that (failure, round), recorded
+in `consumed`, and never reused. No match, or two matches, binds nothing and is recorded in
+`refused`: the round observes nothing.
+Once taken it answers every collector, recheck and targeted test of the round:
+`tests` (the failed tests observed; never filled in from the recorded failure),
+`failures`/`conflicts` (owner names; one list per observed test, so fewer owners than tests
+leaves the rest unowned), `infrastructure`, `recheck` (what a second `get_failed_tests`
+observes) and `reproduces` (the scopes whose failure a targeted test reproduces; `[]` is the
+parent itself). `targeted` entries are `{stage, failure|failed, round, reproduced}`.
 """
 
 from collections import defaultdict
@@ -21,8 +29,51 @@ from navora.contracts.state import Role
 from navora.graph import workflow_tools as ops
 from navora.graph.models import ModelRequest, ModelResponse, Usage
 from navora.identifiers import commit_id, derive
-from navora.ledger.store import Ledger
+from navora.ledger.store import IntegrityFailure, Ledger
 from navora.tools.contracts import NOT_EXECUTED
+
+
+class UnattributedFixture(ValueError):
+    """A diagnostic fixture that does not say which recorded failure it describes."""
+
+
+def attributed(name: str, item) -> None:
+    """Reject a fixture that names no stage and no failure identity, or contradicts itself."""
+    if not isinstance(item, dict):
+        raise UnattributedFixture(f"{name} fixture {item!r} is not an attributed dict")
+    if item.get("stage") not in {"integration", "parent_tests", "delivery"}:
+        raise UnattributedFixture(f"{name} fixture names no known stage: {item!r}")
+    failed = item.get("failed")
+    if not (
+        item.get("failure") or (failed and all(isinstance(x, str) for x in failed))
+    ):
+        raise UnattributedFixture(
+            f"{name} fixture names no failure or failed test: {item!r}"
+        )
+    if not isinstance(item.get("round", 1), int) or item.get("round", 1) < 1:
+        raise UnattributedFixture(f"{name} fixture names no valid round: {item!r}")
+    if name == "targeted" and not isinstance(item.get("reproduced"), bool):
+        raise UnattributedFixture(f"targeted fixture says nothing reproduced: {item!r}")
+    if len(item.get("failures", ())) > len(item.get("tests", ())):
+        raise UnattributedFixture(
+            f"{name} fixture owns failures of no observed test: {item!r}"
+        )
+
+
+class Scripts(defaultdict):
+    """Scripts by key; the diagnostic ones are checked as they are scripted."""
+
+    def __init__(self, items):
+        super().__init__(list)
+        for key, value in items.items():
+            self[key] = value
+
+    def __setitem__(self, key, value):
+        value = list(value)
+        if key in ("diagnose", "targeted"):
+            for item in value:
+                attributed(key, item)
+        super().__setitem__(key, value)
 
 
 class MockWorld:
@@ -34,13 +85,14 @@ class MockWorld:
         scripts: dict | None = None,
     ):
         self.score, self.children = score, children
-        self.scripts = defaultdict(
-            list, {key: list(value) for key, value in (scripts or {}).items()}
-        )
+        self.scripts = Scripts(scripts or {})
         self.effects: dict[str, object] = {}
         self.performed: list[str] = []
         self.invocations: list[tuple[Role, str]] = []
         self.bound: dict[tuple[str, int], dict] = {}  # (diagnosis, round) -> fixture
+        self.decided: dict[tuple[str, int], bool] = {}  # (diagnosis, round) -> targeted
+        self.consumed: list[tuple[str, int, dict]] = []  # (failure_id, round, fixture)
+        self.refused: list[tuple[str, int, str]] = []  # (failure_id, round, why)
         self.asked: defaultdict[tuple[str, int], int] = defaultdict(int)
         self.ledger: Ledger | None = None
 
@@ -115,7 +167,7 @@ class MockWorld:
         )
         return (str(context.diagnosis_id), record.rounds) if record else None
 
-    def _failure(self, context) -> dict:
+    def _event(self, context):
         """The recorded integration failure this operation's investigation answers."""
         assert self.ledger is not None
         for item in self.ledger.events(context.run_id):
@@ -125,15 +177,26 @@ class MockWorld:
                 and derive(context.run_id, "diagnosis", item.data["failure_id"])
                 == context.diagnosis_id
             ):
-                return item.data
-        return {}
+                return item
+        return None
+
+    def _failure(self, context) -> dict:
+        event = self._event(context)
+        return event.data if event else {}
+
+    def _content(self, ref):
+        assert self.ledger is not None
+        try:
+            return self.ledger.evidence(str(ref))
+        except IntegrityFailure:  # an unreadable reference names nothing
+            return None
 
     def _signature(self, context) -> list[str]:
         """The tests the recorded failure's runner report failed."""
         assert self.ledger is not None
         tests: list[str] = []
         for ref in self._failure(context).get("evidence_refs", ()):
-            report = self.ledger.evidence(str(ref))
+            report = self._content(ref)
             if isinstance(report, dict) and "outcomes" in report:
                 tests += [
                     item.test_id
@@ -142,29 +205,112 @@ class MockWorld:
                 ]
         return tests
 
-    def _evidence(self, context) -> dict:
-        """The fixture of the asking investigation's round; outside one there is nothing to observe.
+    def _identity(self, context) -> set[str]:
+        """What the recorded failure failed: its failed tests, or the failed operation it cites.
 
-        A fixture that names another failure or stage is left for the investigation it describes.
+        A delivery failure that cites no failed operation (Master records the passing parent
+        test) falls back to the last failed gate on the candidate before it, as the graph does.
         """
-        key = self._round(context)
-        if key is None:
-            return {}
-        if key not in self.bound:
-            failure = self._failure(context)
-            script = self.scripts["diagnose"]
-            found = next(
-                (
-                    index
-                    for index, item in enumerate(script)
-                    if item.get("failure", failure.get("failure_id"))
-                    == failure.get("failure_id")
-                    and item.get("stage", failure.get("stage")) == failure.get("stage")
-                ),
-                None,
+        assert self.ledger is not None
+        event, run = self._event(context), self.ledger.state(context.run_id)
+        assert event is not None
+        names = set(self._signature(context))
+        for ref in event.data.get("evidence_refs", ()):
+            content = self._content(ref)
+            if (
+                isinstance(content, dict)
+                and "outcomes" not in content
+                and (content.get("passed") is False or content.get("merged") is False)
+            ):
+                names |= {
+                    item.name
+                    for item in run.operations.values()
+                    if item.result_ref == str(ref)
+                }
+        if names or event.data.get("stage") != "delivery":
+            return names
+        events = self.ledger.events(context.run_id)
+        asked = {
+            str(item.operation_id): item
+            for item in events
+            if item.type == "tool.requested"
+        }
+        for item in events[: events.index(event)]:
+            operation = run.operations.get(str(item.operation_id))
+            if item.type != "tool.completed" or operation is None:
+                continue
+            if operation.name not in ("greptile_review", "run_ci_checks"):
+                continue
+            arguments = self._content(
+                asked[str(item.operation_id)].data["arguments_ref"]
             )
-            self.bound[key] = {} if found is None else script.pop(found)
-        return self.bound[key]
+            result = self._content(operation.result_ref)
+            if (
+                isinstance(arguments, dict)
+                and isinstance(result, dict)
+                and arguments.get("commit_sha") == event.data.get("candidate")
+            ):
+                names = {operation.name} if result.get("passed") is False else set()
+        return names
+
+    def _matches(
+        self, item: dict, failure: dict, identity: set[str], number: int, nth: int
+    ):
+        return (
+            item["stage"] == failure.get("stage")
+            and item.get("nth", nth) == nth
+            and item.get("round", 1) == number
+            and item.get("failure", failure.get("failure_id"))
+            == failure.get("failure_id")
+            and item.get("candidate", failure.get("candidate"))
+            == failure.get("candidate")
+            and ("failed" not in item or set(item["failed"]) == identity)
+        )
+
+    def _fixture(self, context, name: str) -> dict:
+        """The one fixture attributed to this recorded failure and round, or none.
+
+        Fixtures of other failures, stages or rounds are left alone. Two candidates are
+        ambiguous: neither is taken and the round observes nothing.
+        """
+        assert self.ledger is not None
+        key = self._round(context)
+        event = self._event(context)
+        if key is None or event is None:
+            return {}
+        if key in self.bound and name == "diagnose":
+            return self.bound[key]
+        failure, number = event.data, key[1]
+        identity = self._identity(context)
+        nth = 1 + sum(  # the failure's place among the run's recorded failures
+            item.type == "integration.failed" and item.sequence < event.sequence
+            for item in self.ledger.events(context.run_id)
+        )
+        script = self.scripts[name]
+        found = [
+            index
+            for index, item in enumerate(script)
+            if self._matches(item, failure, identity, number, nth)
+        ]
+        if len(found) != 1:
+            self.refused.append(
+                (
+                    failure["failure_id"],
+                    number,
+                    "ambiguous" if found else "unattributed",
+                )
+            )
+            return {}
+        item = script.pop(found[0])
+        self.consumed.append((failure["failure_id"], number, item))
+        return item
+
+    def _evidence(self, context) -> dict:
+        """The fixture of the asking investigation's round; outside one there is nothing to observe."""
+        key = self._round(context)
+        if key is not None and key not in self.bound:
+            self.bound[key] = self._fixture(context, "diagnose")
+        return self.bound.get(key, {})
 
     def _get_failed_tests(self, context, arguments, label):
         evidence, key = self._evidence(context), self._round(context)
@@ -173,12 +319,7 @@ class MockWorld:
         if key is not None and self.asked[key] > 1:  # the graph's recheck, same round
             evidence = evidence.get("recheck", evidence)
         owners = list(evidence.get("failures", ()))
-        failed = evidence.get("tests", self._signature(context))
-        # Each failed test is observed, owned by the fixture's owner when it names one.
-        names = [
-            *failed,
-            *(f"test_{index}" for index in range(len(failed), len(owners))),
-        ]
+        # Only the tests the fixture declares are observed; an omitted name is never filled in.
         return ops.FailedTests(
             failures=tuple(
                 ops.Failure(
@@ -189,7 +330,7 @@ class MockWorld:
                         else ()
                     ),
                 )
-                for index, name in enumerate(names)
+                for index, name in enumerate(evidence.get("tests", ()))
             ),
             infrastructure=evidence.get("infrastructure", False),
         )
@@ -217,7 +358,16 @@ class MockWorld:
     def _run_targeted_test(self, context, arguments, label):
         # The recorded failure's fixture decides; the proposed scopes are never echoed as proof.
         scopes = self._evidence(context).get("reproduces")
-        reproduced = scopes is not None and self.take("targeted")
+        key = self._round(context)
+        if key is None:  # outside an investigation nothing is observed or reproduced
+            return ops.TargetedResult(reproduced=False, spec_ids=())
+        if key not in self.decided:  # one decision per (failure, round)
+            scripted = bool(
+                self.scripts["targeted"]
+            )  # none scripted: the default succeeds
+            fixture = self._fixture(context, "targeted") if scripted else {}
+            self.decided[key] = fixture.get("reproduced", not scripted)
+        reproduced = scopes is not None and self.decided[key]
         return ops.TargetedResult(
             reproduced=reproduced,
             spec_ids=self.ids(context.run_id, scopes) if reproduced else (),

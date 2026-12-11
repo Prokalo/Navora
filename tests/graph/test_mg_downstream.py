@@ -1,6 +1,7 @@
 """Spec 9.1 "MG downstream": MG07, MG08, MG09 and the delivery order of spec section 4.3."""
 
 import pytest
+from factory import DELIVERY as FAILED_GATE
 from factory import Factory
 from mg_support import effects, events, l3, stages, used
 
@@ -97,7 +98,9 @@ def test_a_confirmed_merge_failure_reworks_and_needs_a_new_approval(tmp_path):
 
 
 def test_l3_delivery_failure_is_diagnosed_before_any_charge(tmp_path):
-    factory = l3(tmp_path, {"ci": [False], "diagnose": [{"failures": [["ui"]]}]})
+    factory = l3(
+        tmp_path, {"ci": [False], "diagnose": [{**FAILED_GATE, "failures": [["ui"]]}]}
+    )
     done = factory.finish(factory.start())
     order = [item.type for item in events(factory, done)]
     assert order.index("diagnosis.concluded") < order.index("retry.reserved")

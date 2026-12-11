@@ -23,6 +23,15 @@ COLLECTORS = [
 ]
 
 
+# A diagnostic fixture for the rig's recorded failure: declared (stage, failure_id), never read from the run.
+RIG = {"stage": "parent_tests", "failure": "k", "tests": ("tests/acceptance",)}
+
+
+def rounds(fixture, count):
+    """The same observation in each of `count` rounds of one failure."""
+    return [{**fixture, "round": number} for number in range(1, count + 1)]
+
+
 @dataclass
 class Rig:
     factory: Factory

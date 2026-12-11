@@ -3,7 +3,7 @@ results resumes the round: no duplicate call, the round count kept, never a four
 """
 
 import pytest
-from dg_rig import COLLECTORS, origin, rig
+from dg_rig import COLLECTORS, RIG, origin, rig, rounds
 
 from navora.contracts.state import Role
 
@@ -49,7 +49,7 @@ def restart(r, request):
 
 
 def test_restart_after_collector_results_runs_no_collector_again(tmp_path):
-    r = rig(tmp_path, diagnose=[{"reproduces": ["db"]}], hypothesis=[CHILD])
+    r = rig(tmp_path, diagnose=[{**RIG, "reproduces": ["db"]}], hypothesis=[CHILD])
     request = r.request()
     crash_at_model(r, Role.RESEARCHER)
     report = restart(r, request)
@@ -59,7 +59,7 @@ def test_restart_after_collector_results_runs_no_collector_again(tmp_path):
 
 
 def test_restart_after_the_targeted_test_runs_it_once(tmp_path):
-    r = rig(tmp_path, diagnose=[{"reproduces": ["db"]}], hypothesis=[CHILD])
+    r = rig(tmp_path, diagnose=[{**RIG, "reproduces": ["db"]}], hypothesis=[CHILD])
     request = r.request()
     crash_at_model(r, Role.REVIEWER)
     report = restart(r, request)
@@ -72,7 +72,7 @@ def test_restart_after_the_targeted_test_runs_it_once(tmp_path):
 def test_restart_after_a_reviewer_verdict_keeps_it_and_the_round(tmp_path, monkeypatch):
     r = rig(
         tmp_path,
-        diagnose=[{"reproduces": ["db"]}] * 3,
+        diagnose=rounds({**RIG, "reproduces": ["db"]}, 3),
         hypothesis=[CHILD] * 3,
         review__root=[False, True],
     )
@@ -91,7 +91,7 @@ def test_restart_after_the_third_verdict_concludes_without_a_fourth_round(
 ):
     r = rig(
         tmp_path,
-        diagnose=[{"reproduces": ["db"]}] * 3,
+        diagnose=rounds({**RIG, "reproduces": ["db"]}, 3),
         hypothesis=[CHILD] * 4,
         review__root=[False] * 4,
     )

@@ -1,7 +1,7 @@
 """Spec 9.1 "Common failures", "Common invariants" and "E2E/regression": MG01, MG08-MG10, GV02-GV06."""
 
 import pytest
-from factory import THREE, Factory
+from factory import INTEGRATION, PARENT, THREE, Factory
 from mg_support import effects, events, l3, roles, used
 
 from navora.contracts.agent import AgentResult
@@ -152,12 +152,18 @@ SCENARIOS = {
     "l3_child_rework": {
         "score": 90,
         "children": THREE,
-        "scripts": {"integration:ui": [False], "diagnose": [{"failures": [["api"]]}]},
+        "scripts": {
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+        },
     },
     "l3_parent_rework": {
         "score": 90,
         "children": THREE,
-        "scripts": {"parent_tests": [False], "diagnose": [{"failures": [["root"]]}]},
+        "scripts": {
+            "parent_tests": [False],
+            "diagnose": [{**PARENT, "failures": [["root"]]}],
+        },
     },
 }
 
@@ -270,7 +276,11 @@ def test_an_l3_failure_is_diagnosed_and_corrected_by_authorized_simulated_rework
     tmp_path,
 ):
     factory = l3(
-        tmp_path, {"integration:ui": [False], "diagnose": [{"failures": [["api"]]}]}
+        tmp_path,
+        {
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+        },
     )
     done = factory.finish(factory.start())
     order = [item.type for item in events(factory, done)]

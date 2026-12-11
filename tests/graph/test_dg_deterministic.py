@@ -3,13 +3,13 @@
 from uuid import uuid4
 
 import pytest
-from dg_rig import COLLECTORS, origin, rig
+from dg_rig import COLLECTORS, RIG, origin, rig, rounds
 
 from navora.contracts.state import Role
 
 
 def test_verified_deterministic_child_cause_makes_no_model_call(tmp_path):
-    r = rig(tmp_path, diagnose=[{"failures": [["api"]]}])
+    r = rig(tmp_path, diagnose=[{**RIG, "failures": [["api"]]}])
     report = r.run()
     assert origin(report) == "child" and report.verified
     assert report.affected_spec_ids == (r.id("api"),)
@@ -19,7 +19,16 @@ def test_verified_deterministic_child_cause_makes_no_model_call(tmp_path):
 
 
 def test_every_affected_child_is_named_from_ownership_evidence(tmp_path):
-    r = rig(tmp_path, diagnose=[{"failures": [["db"], ["ui"], ["db"]]}])
+    r = rig(
+        tmp_path,
+        diagnose=[
+            {
+                **RIG,
+                "tests": ("tests/acceptance", "tests/unit/a", "tests/unit/b"),
+                "failures": [["db"], ["ui"], ["db"]],
+            }
+        ],
+    )
     report = r.run()
     assert origin(report) == "child"
     assert set(report.affected_spec_ids) == {r.id("db"), r.id("ui")}
@@ -40,7 +49,7 @@ def test_every_affected_child_is_named_from_ownership_evidence(tmp_path):
 def test_infrastructure_and_spec_defects_are_told_apart(
     tmp_path, evidence, expected, action, affected
 ):
-    r = rig(tmp_path, diagnose=[evidence])
+    r = rig(tmp_path, diagnose=[{**RIG, **evidence}])
     report = r.run()
     assert origin(report) == expected and report.verified
     assert report.recommended_action == action
@@ -49,7 +58,7 @@ def test_infrastructure_and_spec_defects_are_told_apart(
 
 
 def test_a_deterministic_cause_is_only_a_recommendation(tmp_path):
-    r = rig(tmp_path, diagnose=[{"failures": [["api"]]}])
+    r = rig(tmp_path, diagnose=[{**RIG, "failures": [["api"]]}])
     request = (
         r.request()
     )  # the failure and its runner result are recorded before diagnosis
@@ -63,7 +72,8 @@ def test_a_deterministic_cause_is_only_a_recommendation(tmp_path):
 
 
 def test_each_round_starts_with_deterministic_analysis(tmp_path):
-    r = rig(tmp_path)  # no ownership evidence: every round needs the Researcher
+    # No ownership evidence (an observed, unowned test): every round needs the Researcher.
+    r = rig(tmp_path, diagnose=rounds(RIG, 3))
     report = r.run()
     assert origin(report) == "unknown" and report.round_count == 3
     assert r.timeline == [*COLLECTORS, Role.RESEARCHER] * 3
@@ -73,7 +83,7 @@ def test_no_role_beyond_researcher_and_reviewer_is_used(tmp_path):
     r = rig(
         tmp_path,
         # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
-        diagnose=[{"conflicts": [["db", "api"]], "reproduces": ["db"]}] * 3,
+        diagnose=rounds({**RIG, "conflicts": [["db", "api"]], "reproduces": ["db"]}, 3),
         hypothesis=[{"origin": "child", "affected": ["db"]}] * 3,
     )
     r.run()

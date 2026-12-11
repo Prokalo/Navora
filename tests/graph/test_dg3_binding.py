@@ -3,7 +3,7 @@
 from uuid import UUID
 
 import pytest
-from dg_rig import COLLECTORS, origin, rig
+from dg_rig import COLLECTORS, RIG, origin, rig, rounds
 
 from navora.contracts.execution import ChildCommit
 from navora.contracts.state import Role
@@ -33,7 +33,12 @@ def unresolved(r, report):
 
 
 def test_the_failure_is_found_by_its_failure_id(tmp_path):
-    r = rig(tmp_path, integrated=True, diagnose=[{"failures": [["api"]]}])
+    # DG5: the fixture names failure "a"; "b" asks first and gets nothing.
+    r = rig(
+        tmp_path,
+        integrated=True,
+        diagnose=[{**RIG, "failure": "a", "failures": [["api"]]}],
+    )
     recorded = r.request(key="a")  # failure "a", every field of it
     # The same fields under another key: old code accepted any failure that matched them.
     claim = recorded.model_copy(
@@ -44,7 +49,7 @@ def test_the_failure_is_found_by_its_failure_id(tmp_path):
 
 
 def test_the_request_must_name_every_recorded_child_commit(tmp_path):
-    r = rig(tmp_path, integrated=True, diagnose=[{"failures": [["api"]]}])
+    r = rig(tmp_path, integrated=True, diagnose=[{**RIG, "failures": [["api"]]}])
     both = [commit_of(r, "db"), commit_of(r, "api")]
     # Each item is a genuine child attempt, but the request leaves one out.
     report = r.run(failure={"child_commits": both}, child_commits=(both[0],))
@@ -52,7 +57,7 @@ def test_the_request_must_name_every_recorded_child_commit(tmp_path):
 
 
 def test_the_request_must_carry_the_recorded_evidence(tmp_path):
-    r = rig(tmp_path, integrated=True, diagnose=[{"failures": [["api"]]}])
+    r = rig(tmp_path, integrated=True, diagnose=[{**RIG, "failures": [["api"]]}])
     other = r.services.operation(
         r.run_id, r.root, "get_git_diff", "elsewhere", {"commit_sha": "c1"}
     ).result_ref
@@ -62,7 +67,7 @@ def test_the_request_must_carry_the_recorded_evidence(tmp_path):
 
 def test_ownership_is_checked_before_the_infrastructure_flag(tmp_path):
     # Moved from test_dg_deterministic: a runner flag never outweighs a failure someone owns.
-    r = rig(tmp_path, diagnose=[{"infrastructure": True, "failures": [["api"]]}])
+    r = rig(tmp_path, diagnose=[{**RIG, "infrastructure": True, "failures": [["api"]]}])
     report = r.run()
     assert origin(report) == "unknown" and not report.verified
     assert r.timeline[:5] == [*COLLECTORS, Role.RESEARCHER]
@@ -72,7 +77,10 @@ def test_a_recorded_merge_conflict_is_never_infrastructure(tmp_path):
     r = rig(
         tmp_path,
         integrated=True,
-        diagnose=[{"infrastructure": True}, {"recheck": {"infrastructure": True}}],
+        diagnose=[
+            {**RIG, "infrastructure": True},
+            {**RIG, "round": 2, "recheck": {"infrastructure": True}},
+        ],
         hypothesis=[{"origin": "infrastructure"}] * 3,
         review__root=[True] * 3,
     )
@@ -88,20 +96,30 @@ def test_a_recorded_merge_conflict_is_never_infrastructure(tmp_path):
 
 def test_a_proposed_scope_is_not_proof_of_reproduction(tmp_path):
     # No fixture says the failure reproduces: the old mock echoed the proposal and verified it.
-    r = rig(tmp_path, hypothesis=[CHILD] * 3, review__root=[True] * 3)
+    # DG5: the failure is observed (an unowned test), but no fixture says a scope reproduces.
+    r = rig(
+        tmp_path,
+        diagnose=rounds(RIG, 3),
+        hypothesis=[CHILD] * 3,
+        review__root=[True] * 3,
+    )
     report = r.run()
     assert origin(report) == "unknown" and not report.verified
     assert r.count("run_targeted_test") == 3 and r.count(Role.REVIEWER) == 0
 
 
 def test_a_reproduction_of_another_scope_does_not_verify(tmp_path):
-    r = rig(tmp_path, diagnose=[{"reproduces": ["ui"]}] * 3, hypothesis=[CHILD] * 3)
+    r = rig(
+        tmp_path,
+        diagnose=rounds({**RIG, "reproduces": ["ui"]}, 3),
+        hypothesis=[CHILD] * 3,
+    )
     report = r.run()
     assert origin(report) == "unknown" and r.count(Role.REVIEWER) == 0
 
 
 def test_the_fixture_of_the_recorded_failure_decides(tmp_path):
-    r = rig(tmp_path, diagnose=[{"reproduces": ["db"]}], hypothesis=[CHILD])
+    r = rig(tmp_path, diagnose=[{**RIG, "reproduces": ["db"]}], hypothesis=[CHILD])
     report = r.run()
     assert origin(report) == "child" and report.affected_spec_ids == (r.id("db"),)
 
@@ -110,7 +128,7 @@ def test_the_fixture_of_the_recorded_failure_decides(tmp_path):
 
 
 def test_a_cached_verdict_is_never_given_to_another_failure(tmp_path):
-    r = rig(tmp_path, integrated=True, diagnose=[{"failures": [["api"]]}])
+    r = rig(tmp_path, integrated=True, diagnose=[{**RIG, "failures": [["api"]]}])
     first = r.run()
     assert origin(first) == "child"
     another = r.request(key="k2", commit="c2")  # a new failure ...
@@ -123,7 +141,7 @@ def test_a_cached_verdict_is_never_given_to_another_failure(tmp_path):
 
 
 def test_the_same_failure_gets_its_cached_verdict(tmp_path):
-    r = rig(tmp_path, integrated=True, diagnose=[{"failures": [["api"]]}])
+    r = rig(tmp_path, integrated=True, diagnose=[{**RIG, "failures": [["api"]]}])
     first = r.run()
     steps = len(r.timeline)
     assert r.run() == first and len(r.timeline) == steps
@@ -173,7 +191,9 @@ def operations(r, name):
 
 
 def test_evidence_resolves_only_in_the_round_that_produced_it(tmp_path):
-    r = rig(tmp_path, diagnose=[{"conflicts": [["db", "api"]]}])  # no earlier diagnosis
+    r = rig(
+        tmp_path, diagnose=[{**RIG, "conflicts": [["db", "api"]]}]
+    )  # no earlier diagnosis
     r.run()
     # Round 4 (M7): a diagnostic reference is `digest@operation`, naming its producer.
     op = operations(r, "get_merge_conflicts")[0]

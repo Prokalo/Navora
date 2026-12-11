@@ -3,7 +3,7 @@
 from uuid import uuid4
 
 import pytest
-from dg_rig import origin, rig
+from dg_rig import RIG, origin, rig
 
 from navora.contracts.execution import ChildCommit
 from navora.contracts.state import Status
@@ -40,7 +40,10 @@ def unresolved(r, report):
     assert r.record(report).report == report and r.record(report).rounds == 0
 
 
-FAILURE = {"failures": [["api"]]}  # a deterministic cause, were the request believed
+FAILURE = {
+    **RIG,
+    "failures": [["api"]],
+}  # a deterministic cause, were the request believed
 
 
 def test_a_matching_request_is_accepted_and_names_its_attempt(tmp_path):

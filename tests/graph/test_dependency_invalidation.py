@@ -1,7 +1,7 @@
 """Readiness built on a reworked dependency is withdrawn, transitively, until revalidated."""
 
 import pytest
-from factory import THREE, Factory, child
+from factory import INTEGRATION, THREE, Factory, child
 from helpers import initialize_root
 
 from navora.contracts.state import Action, Complexity, SpecState, Stage, Status
@@ -211,7 +211,10 @@ def test_replay_reaches_the_same_withdrawals(ledger, run_id, family):
 # Running graphs --------------------------------------------------------------
 
 # The integration of `ui` fails and the evidence blames `db`, the root of db <- api <- ui.
-BLAME_DB = {"integration:ui": [False], "diagnose": [{"failures": [["db"]]}]}
+BLAME_DB = {
+    "integration:ui": [False],
+    "diagnose": [{**INTEGRATION, "failures": [["db"]]}],
+}
 RETURN = {
     "action": Action.RETURN_TO_BUILDER,
     "instructions": "Try again",
@@ -364,7 +367,7 @@ def test_independent_children_keep_their_readiness(tmp_path):
         children=(child("db"), child("api", "db"), child("docs")),
         scripts={
             "integration:docs": [False],
-            "diagnose": [{"failures": [["db"]]}],
+            "diagnose": [{**INTEGRATION, "failures": [["db"]]}],
         },
     )
     done = factory.finish(factory.start())
@@ -382,7 +385,10 @@ def test_a_dependent_reworked_once_is_revalidated_again_next_time(tmp_path):
         children=THREE,
         scripts={
             "integration:ui": [False, False],
-            "diagnose": [{"failures": [["db"]]}, {"failures": [["db"]]}],
+            "diagnose": [
+                {**INTEGRATION, "nth": 1, "failures": [["db"]]},
+                {**INTEGRATION, "nth": 2, "failures": [["db"]]},
+            ],
             "tests:api": [True, False],
         },
     )

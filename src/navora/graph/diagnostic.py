@@ -631,7 +631,7 @@ class DiagnosticGraph:
             }
         tests = FailedTests.model_validate(results["get_failed_tests"].output)
         conflicts = Conflicts.model_validate(results["get_merge_conflicts"].output)
-        if not self._reproduces(signature, tests):
+        if not self._reproduces(signature, tests, conflicts):
             return {"evidence": evidence, "finding": NOT_OBSERVED, "owned": False}
         origin, affected, cause = analyze(
             state["parent_id"],
@@ -660,9 +660,20 @@ class DiagnosticGraph:
         }
 
     @staticmethod
-    def _reproduces(signature: Signature, tests: FailedTests) -> bool:
-        """H2: an observation about this failure names every test its failed run reported."""
-        return signature.tests <= {item.test for item in tests.failures}
+    def _reproduces(
+        signature: Signature, tests: FailedTests, conflicts: Conflicts | None = None
+    ) -> bool:
+        """H2: an observation about this failure names every test its failed run reported.
+
+        An observation of nothing at all (no failed test, conflict or signature) reproduces
+        nothing, so it is not evidence about this failure.
+        """
+        seen = (
+            tests.failures
+            or tests.infrastructure
+            or (conflicts and conflicts.conflicts)
+        )
+        return bool(seen) and signature.tests <= {item.test for item in tests.failures}
 
     def _investigate(self, state: DiagnosticState) -> dict:
         run_id, parent_id = UUID(state["run_id"]), UUID(state["parent_id"])

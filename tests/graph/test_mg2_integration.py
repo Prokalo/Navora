@@ -1,7 +1,7 @@
 """MG2 (SPEC-002.6 round 2): integration attempts, evidence-gated delivery, exact failed candidates, plans."""
 
 import pytest
-from factory import child
+from factory import INTEGRATION, PARENT, child
 from mg_support import events, l3, planner_output
 
 from navora.contracts.agent import FailureOrigin
@@ -13,7 +13,10 @@ from navora.graph.diagnostic import DiagnosticGraph
 from navora.graph.evidence_index import LedgerEvidenceIndex
 from navora.graph.master import MasterGraph
 
-FAIL_UI = {"integration:ui": [False], "diagnose": [{"failures": [["db"]]}]}
+FAIL_UI = {
+    "integration:ui": [False],
+    "diagnose": [{**INTEGRATION, "failures": [["db"]]}],
+}
 
 
 def attempts(factory, done):
@@ -103,7 +106,8 @@ def test_a_failed_integration_fails_its_attempt_and_the_next_gets_a_new_sequence
 
 def test_a_parent_rework_moves_the_pinned_base_and_never_reuses_an_attempt(tmp_path):
     factory = l3(
-        tmp_path, {"parent_tests": [False], "diagnose": [{"failures": [["root"]]}]}
+        tmp_path,
+        {"parent_tests": [False], "diagnose": [{**PARENT, "failures": [["root"]]}]},
     )
     done = factory.finish(factory.start())
     first, second = attempts(factory, done)

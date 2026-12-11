@@ -1,6 +1,7 @@
 """Spec 9.1 "IG integration": IG04, IG05, IG06, IG08, IG10, IG11."""
 
 import pytest
+from factory import INTEGRATION, MERGE, PARENT, failures
 from mg_support import effects, events, l3, roles, stages
 
 from navora.contracts.state import Role, Stage, Status
@@ -63,7 +64,17 @@ def test_a_failed_integration_stops_the_suffix_and_records_no_checkpoint(
 ):
     key = "merge_child:api" if suite == "merge_child" else "integration:api"
     factory = l3(
-        tmp_path, {key: [False] * 9, "diagnose": [{"infrastructure": True}] * 9}
+        tmp_path,
+        {
+            key: [False] * 9,
+            "diagnose": failures(
+                {
+                    **(MERGE if suite == "merge_child" else INTEGRATION),
+                    "infrastructure": True,
+                },
+                9,
+            ),
+        },
     )
     paused = factory.start()
     state = factory.state(paused)
@@ -85,7 +96,10 @@ def test_failed_interface_tests_do_not_checkpoint_the_merge_that_preceded_them(
 ):
     factory = l3(
         tmp_path,
-        {"integration:db": [False] * 9, "diagnose": [{"infrastructure": True}] * 9},
+        {
+            "integration:db": [False] * 9,
+            "diagnose": failures({**INTEGRATION, "infrastructure": True}, 9),
+        },
     )
     paused = factory.start()
     assert factory.state(paused).integrations == ()
@@ -115,7 +129,10 @@ def test_parent_tests_run_on_the_full_candidate_before_the_one_parent_delivery(
 def test_failed_parent_tests_prevent_delivery(tmp_path):
     factory = l3(
         tmp_path,
-        {"parent_tests": [False] * 9, "diagnose": [{"infrastructure": True}] * 9},
+        {
+            "parent_tests": [False] * 9,
+            "diagnose": failures({**PARENT, "infrastructure": True}, 9),
+        },
     )
     paused = factory.start()
     assert paused.status == Status.PAUSED
@@ -125,7 +142,11 @@ def test_failed_parent_tests_prevent_delivery(tmp_path):
 
 def test_a_checkpoint_is_reconstructed_from_the_recorded_events(tmp_path):
     factory = l3(
-        tmp_path, {"integration:ui": [False], "diagnose": [{"failures": [["api"]]}]}
+        tmp_path,
+        {
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+        },
     )
     done = factory.finish(factory.start())
     recorded = [
@@ -144,7 +165,11 @@ def test_a_checkpoint_is_reconstructed_from_the_recorded_events(tmp_path):
 
 def test_a_stale_checkpoint_is_dropped_and_cannot_be_recorded(tmp_path):
     factory = l3(
-        tmp_path, {"integration:ui": [False], "diagnose": [{"failures": [["db"]]}]}
+        tmp_path,
+        {
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["db"]]}],
+        },
     )
     done = factory.finish(factory.start())
     first = events(factory, done, "integration.checkpointed")[0]

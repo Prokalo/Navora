@@ -1,7 +1,7 @@
 """Spec 9.1 "MG orchestration": MG03, MG04, MG05, MG06, MG08, IG08 routing and delegation."""
 
 import pytest
-from factory import THREE, Factory, child
+from factory import INTEGRATION, PARENT, THREE, Factory, child, failures
 from mg_support import effects, events, l3, planner_output, roles, stages, used
 
 from navora.contracts.lifecycle import _DELIVERY, stage_path
@@ -112,7 +112,11 @@ def test_a_child_that_is_not_ready_blocks_the_join(tmp_path, cause):
 
 def test_a_stale_child_cannot_join_until_it_is_ready_again(tmp_path):
     factory = l3(
-        tmp_path, {"integration:ui": [False], "diagnose": [{"failures": [["api"]]}]}
+        tmp_path,
+        {
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+        },
     )
     done = factory.finish(factory.start())
     api = factory.spec(done, "api").spec_id
@@ -144,7 +148,10 @@ def test_only_a_validated_root_enters_delivery(tmp_path):
 
     parent = l3(
         tmp_path / "l3",
-        {"parent_tests": [False] * 9, "diagnose": [{"infrastructure": True}] * 9},
+        {
+            "parent_tests": [False] * 9,
+            "diagnose": failures({**PARENT, "infrastructure": True}, 9),
+        },
     )
     assert parent.start().status == Status.PAUSED
     assert effects(parent, "push_branch", "create_pull_request") == []

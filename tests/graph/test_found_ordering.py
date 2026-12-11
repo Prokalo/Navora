@@ -1,7 +1,7 @@
 """Decision 5: unique ordering keys, and explicit invalidation of incompatible checkpoints."""
 
 import pytest
-from factory import THREE, Factory, child
+from factory import INTEGRATION, THREE, Factory, child
 from mg_support import events, l3
 
 from navora.contracts.agent import ChildProposal
@@ -30,7 +30,11 @@ def test_the_integration_order_keys_are_unique():
 
 def test_an_incompatible_checkpoint_is_invalidated_before_reintegration(tmp_path):
     factory = l3(
-        tmp_path, {"integration:ui": [False], "diagnose": [{"failures": [["api"]]}]}
+        tmp_path,
+        {
+            "integration:ui": [False],
+            "diagnose": [{**INTEGRATION, "failures": [["api"]]}],
+        },
     )
     done = factory.finish(factory.start())
     assert done.status == Status.COMPLETED
