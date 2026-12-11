@@ -58,7 +58,8 @@ def fresh(*names):
 def setup(ledger, run_id, intake, tmp_path):
     spec_id = initialize_root(ledger, run_id, intake)
     identity = ExecutionIdentity(
-        project_id=uuid4(),
+        # Live invocation validation now requires the ledger-owned project.
+        project_id=intake.identity.project_id,
         run_id=run_id,
         spec_id=spec_id,
         parent_spec_id=None,

@@ -19,3 +19,7 @@ budgets:                # null = pending calibration (phase 03); real models req
 persistence:
   database: navora.db
   startup_reconciliation: true
+tests:                  # required test ids per suite; the runner reports an outcome for each
+  unit: [tests/unit]
+  integration: [tests/interface]
+  parent: [tests/unit, tests/interface, tests/acceptance]

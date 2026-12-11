@@ -86,6 +86,16 @@ class PlannerInput(Record):
     objective: NonEmptyString
     research_findings: tuple[Finding, ...] = ()
     constraints: Texts = ()
+    requirement_keys: Texts = ()  # the keys the plan must cover (O-06)
+    criterion_keys: Texts = ()
+
+
+class DependencyVersion(Record):
+    """A prerequisite's current version, as the Builder was given it (IG03)."""
+
+    spec_id: UUID4
+    attempt_id: UUID4
+    commit_sha: NonEmptyString
 
 
 class TaskDependency(Record):
@@ -168,6 +178,9 @@ class BuilderInput(Record):
     step_specification: NonEmptyString
     relevant_context: Texts = ()
     review_feedback: tuple[Critique, ...] = ()
+    dependency_versions: tuple[
+        DependencyVersion, ...
+    ] = ()  # exact prerequisite versions
 
 
 class BuilderOutput(Record):

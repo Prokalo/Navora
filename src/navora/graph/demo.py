@@ -46,7 +46,14 @@ def run_demo(path: Path, *, config: Path = Path("config")) -> tuple[str, ...]:
         children=_CHILDREN,
         scripts={
             "integration:ui": [False],
-            "diagnose": [{"failures": [["api"]]}],
+            "diagnose": [  # the failed interface test of `ui`, owned by `api`
+                {
+                    "stage": "integration",
+                    "failed": ("tests/interface",),
+                    "tests": ("tests/interface",),
+                    "failures": [["api"]],
+                }
+            ],
         },
     )
     transport = MockTelegram()

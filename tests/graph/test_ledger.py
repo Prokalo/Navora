@@ -2,7 +2,7 @@ import sqlite3
 from uuid import uuid4
 
 import pytest
-from helpers import initialize_root
+from helpers import initialize_root as _initialize_root
 
 from navora.contracts.execution import (
     Charge,
@@ -22,6 +22,11 @@ from navora.ledger.store import (
     evidence_ref,
 )
 from navora.policy import Policy
+
+
+def initialize_root(*args, **kwargs):
+    """These tests count events and pin the configuration themselves: no fixture pin."""
+    return _initialize_root(*args, pin=False, **kwargs)
 
 
 def start_attempt(
