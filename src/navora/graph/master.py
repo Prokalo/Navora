@@ -11,6 +11,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from navora.contracts.agent import FailureOrigin, PlannerInput, ResearcherInput
+from navora.contracts.diagnosis import DiagnosticRequest
 from navora.contracts.execution import (
     ChildCommit,
     ClassificationError,
@@ -21,6 +22,7 @@ from navora.contracts.execution import (
     dependency_order,
     route,
 )
+from navora.contracts.identity import AttemptIdentity
 from navora.contracts.intake import orchestrator_input
 from navora.contracts.lifecycle import validate_stage
 from navora.contracts.state import (
@@ -29,14 +31,18 @@ from navora.contracts.state import (
     Complexity,
     DecisionStatus,
     DecisionType,
+    ErrorCategory,
+    ExecutionError,
     Role,
     SpecState,
     Stage,
     Status,
 )
 from navora.graph.diagnostic import DiagnosticGraph
+from navora.graph.evidence_index import LedgerEvidenceIndex
 from navora.graph.services import Services
 from navora.graph.spec import SpecGraph, SpecOutcome, rework_key
+from navora.identifiers import derive
 
 NODES = (
     "orchestrate",
@@ -488,13 +494,54 @@ class MasterGraph:
     def _diagnose(self, run_id: UUID, state: MasterState) -> dict:
         root, failure = self._root(run_id), state["failure"]
         recoveries = state.get("recoveries", 0)
+        key = f"{failure['stage']}:{failure['candidate']}:{recoveries}"
+        run = self.s.state(run_id)
+        assert run.run is not None
+        # shortcut: MG2 replaces this with the attempt it opens while integrating and the
+        # failure and evidence it records where the failure happens.
+        if failure["stage"] == "delivery":
+            self.s.record(
+                run_id,
+                "integration.failed",
+                f"delivery:{key}",
+                {"stage": "delivery", "candidate": failure["candidate"]},
+                spec_id=root,
+            )
+        refs = [  # the failing merge, test or check is the root's latest recorded result
+            item.result_ref
+            for item in run.operations.values()
+            if item.spec_id == root and item.result_ref
+        ]
+        attempt = self.s.start_integration(run_id, root, self._base_commit(run_id))
         report = self.diagnostics.run(
             run_id,
             root,
             failure_stage=failure["stage"],
             commit_sha=failure["candidate"],
-            key=f"{failure['stage']}:{failure['candidate']}:{recoveries}",
+            key=key,
+            request=DiagnosticRequest(
+                diagnosis_id=derive(run_id, "diagnosis", key),
+                parent=AttemptIdentity(
+                    project_id=run.run.project_id,
+                    run_id=run_id,
+                    spec_id=root,
+                    parent_spec_id=None,
+                    attempt_id=attempt.attempt_id,
+                ),
+                failure_stage=failure["stage"],
+                error=ExecutionError(
+                    code="integration_failed",
+                    message=f"{failure['stage']} failed",
+                    kind=ErrorCategory.VALIDATION_FAILURE,
+                ),
+                candidate_commit=failure["candidate"],
+                base_commit=attempt.base_commit,
+                evidence_refs=(refs[-1],),
+                config_ref=run.pinned_config_ref(),
+            ),
+            index=LedgerEvidenceIndex(self.s.ledger, run_id),
         )
+        self.s.finish_integration(run_id, attempt, Status.FAILED)
         if report.origin == FailureOrigin.INFRASTRUCTURE:
             # Runtime recovery spends no specification retry, but stays bounded.
             if recoveries >= self.s.policy.factory.retries.runtime:

@@ -7,7 +7,12 @@ import factory as factory_module
 from factory import THREE, Factory
 
 from navora.contracts.agent import FailureOrigin
-from navora.graph.diagnostic import DiagnosticGraph
+from navora.contracts.diagnosis import DiagnosticRequest
+from navora.contracts.identity import AttemptIdentity
+from navora.contracts.state import ExecutionError
+from navora.graph.diagnostic import STAGES, DiagnosticGraph
+from navora.graph.evidence_index import LedgerEvidenceIndex
+from navora.identifiers import derive
 from navora.policy import Policy
 
 COLLECTORS = [
@@ -26,13 +31,75 @@ class Rig:
     services: object
     timeline: list = field(default_factory=list)
 
-    def run(self, key="k", stage="parent_tests", commit="c1", parent=None):
+    def request(self, key="k", stage="parent_tests", commit="c1", failure=(), **forged):
+        """What Master would send: the recorded integration attempt, failure and runner result."""
+        run = self.services.state(self.run_id)
+        if not (stage in STAGES and commit.strip() and key.strip()):
+            commit, key = "unusable", "unusable"  # the graph rejects the call itself
+        attempt = self.services.start_integration(self.run_id, self.root, "main")
+        if failure is not None:  # None: the ledger records no failure
+            self.services.record(
+                self.run_id,
+                "integration.failed",
+                f"{stage}:{key}",
+                {"stage": stage, "candidate": commit, **dict(failure)},
+                spec_id=self.root,
+            )
+        mark = len(self.timeline)  # the runner call is setup, not a diagnosis step
+        tests = self.services.operation(
+            self.run_id,
+            self.root,
+            "run_tests",
+            f"{key}:{commit}",
+            {
+                "suite": "parent",
+                "subject": "parent",
+                "commit_sha": commit,
+                "attempt_id": str(attempt.attempt_id),
+            },
+        )
+        assert tests.error is None, tests.error
+        del self.timeline[mark:]
+        fields = {
+            "diagnosis_id": derive(self.run_id, "diagnosis", key),
+            "parent": AttemptIdentity(
+                project_id=run.run.project_id,
+                run_id=self.run_id,
+                spec_id=self.root,
+                parent_spec_id=None,
+                attempt_id=attempt.attempt_id,
+            ),
+            "failure_stage": stage,
+            "error": ExecutionError(
+                code="tests_failed", message="failed", kind="runtime"
+            ),
+            "candidate_commit": commit,
+            "base_commit": attempt.base_commit,
+            "evidence_refs": (tests.result_ref,),
+            "config_ref": run.pinned_config_ref(),
+        }
+        return DiagnosticRequest(**fields | forged)
+
+    def run(
+        self,
+        key="k",
+        stage="parent_tests",
+        commit="c1",
+        parent=None,
+        request=None,
+        failure=(),
+        **forged,
+    ):
+        """`forged` replaces request fields; the graph must catch every one."""
+        request = request or self.request(key, stage, commit, failure, **forged)
         return DiagnosticGraph(self.services).run(
             self.run_id,
             parent or self.root,
             failure_stage=stage,
             commit_sha=commit,
             key=key,
+            request=request,
+            index=LedgerEvidenceIndex(self.services.ledger, self.run_id),
         )
 
     def id(self, name) -> UUID:
@@ -49,7 +116,7 @@ class Rig:
         return self.timeline.count(step)
 
 
-def rig(tmp_path, *, limits=None, patch=None, **scripts) -> Rig:
+def rig(tmp_path, *, limits=None, patch=None, integrated=False, **scripts) -> Rig:
     """`limits` needs the `patch` (monkeypatch) fixture, so the policy change ends with the test. It maps a dotted path in the policy (e.g. "factory.retries.diagnostic_rounds") to a value."""
     if limits:
         data = factory_module.policy().model_dump()
@@ -61,8 +128,14 @@ def rig(tmp_path, *, limits=None, patch=None, **scripts) -> Rig:
             node[leaf] = value
         patch.setattr(factory_module, "policy", lambda: Policy.model_validate(data))
     # The first child exhausts its reviews, so the run pauses before any integration.
+    # `integrated`: every child is ready (so has a commit) and the second integration fails.
     factory = Factory(
-        tmp_path, score=90, children=THREE, scripts={"review:db": [False] * 3}
+        tmp_path,
+        score=90,
+        children=THREE,
+        scripts=(
+            {"integration:api": [False]} if integrated else {"review:db": [False] * 3}
+        ),
     )
     paused = factory.start()
     for key, value in scripts.items():

@@ -55,8 +55,11 @@ def test_infrastructure_and_spec_defects_are_told_apart(
 
 def test_a_deterministic_cause_is_only_a_recommendation(tmp_path):
     r = rig(tmp_path, diagnose=[{"failures": [["api"]]}])
+    request = (
+        r.request()
+    )  # the failure and its runner result are recorded before diagnosis
     before = r.types()
-    report = r.run()
+    report = r.run(request=request)
     new = r.types()[len(before) :]
     # DG11: no reservation, attempt, readiness change or transition comes from diagnosis.
     assert all(kind.startswith(("diagnosis.", "tool.")) for kind in new), new
