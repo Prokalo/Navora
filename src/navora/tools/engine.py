@@ -271,8 +271,8 @@ class ToolEngine:
         if state.run is None:
             raise PersistenceFailure("Unknown run")
         operation_id = derive(context.run_id, "tool", operation_key)
-        if (
-            state.config_version != self.policy.version
+        if state.config_version is None or (
+            self.bound and state.config_version != self.policy.version
         ):  # decision 4: nothing recorded, nothing run
             return ToolResult(
                 operation_id=operation_id,
