@@ -14,7 +14,7 @@ live in `specs/`, which is not version controlled.
 | 02.3 | Typed tools, registry, validated config | `tools/contracts.py`, `policy.py`, `config/` | **Audited** against SPEC-002.3 revision 1.1, with the deviations below |
 | 02.4 | Executor, permissions, reference tool, mocks | `tools/engine.py`, `tools/git_tags.py` | **Closed** against SPEC-002.4 revision 1.0 on 2026-12-09, with the deferrals below ([closeout](SPEC-002.4-CLOSEOUT.md)) |
 | 02.5 | Agent graph, context builder, budgets, alerts | `graph/agent.py`, `context/` | Implemented early; does not use the 02.2 contracts |
-| 02.6 | Master, spec and diagnostic routing; integration mocks | `graph/master.py`, `spec.py`, `diagnostic.py`, `graph/evidence_index.py` | **Closed offline** against SPEC-002.6 with the open items below ([closeout](SPEC-002.6-CLOSEOUT.md)) |
+| 02.6 | Master, spec and diagnostic routing; integration mocks | `graph/master.py`, `spec.py`, `diagnostic.py`, `graph/evidence_index.py` | **Complete offline** against SPEC-002.6, owner-approved 2026-12-11; frozen matrix in [SPEC-002.6-ACCEPTANCE-MATRIX.md](SPEC-002.6-ACCEPTANCE-MATRIX.md), open items below ([closeout](SPEC-002.6-CLOSEOUT.md)) |
 | 02.7 | Retries, reservations, watchdogs | `graph/retry.py`, `watchdog.py` | Implemented early; not audited |
 | 02.8 | Human gate, mock Telegram, resume | `human.py` | Implemented early; open policies below |
 | 02.9 | Event sourcing, projections, checkpoints, reconciliation | `ledger/`, `graph/recovery.py`, `graph/runtime.py` | Implemented early; two event streams remain |

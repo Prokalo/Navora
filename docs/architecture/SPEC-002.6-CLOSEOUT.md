@@ -1,6 +1,6 @@
 # SPEC-002.6 closeout: master, spec and diagnostic graphs
 
-**Status: see "Completion statement" at the end.** Offline only. A passing mock run is not
+**Status: complete offline; see "Completion statement".** Offline only. A passing mock run is not
 production readiness. Deferred work stays deferred (02.7 retry engine and reservations, 02.8
 human gate, 02.9 durable events, 03 providers, 05 worktrees, 06 delivery).
 
@@ -167,8 +167,11 @@ specifications (retry accounting, 02.7; durable round records, 02.9).
   digests of the unreleased `run_tests` 1.1.0 moved with its schema.
 
 ## Completion statement
-The final verdict, the independent review of the exact final commit, and the gate and demo results
-are recorded in the report that accompanies the commit, not in this document.
+**SPEC-002.6 is complete offline** (owner-approved 2026-12-11). Validated on commit `3ef8f4b`: `make all`
+passes (1660 tests, 96% branch coverage) and both offline demos pass. One independent review against
+the frozen matrix found no confirmed violation. Policy-authorized automatic retries need no fixture
+authorization (real accounting: 02.7); per-round durable records belong to 02.9. A mock success is not
+production readiness.
 
 ### Intentional offline limits (not contractual violations)
 | Item | Why | Closes in |
