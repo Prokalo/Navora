@@ -92,9 +92,9 @@ requirement, not a risk accepted.
 
 | ID | Obligation |
 |---|---|
-| O-04 | Use `AgentExecutionGraphState` and sanitized channel serialization. |
-| O-05 | Bind each invocation to its attempt with `InvocationBinding` and accept results through `accept_agent_result`. |
-| O-06 | Give the Planner the requirement and criterion keys, so that it can state coverage. |
+| O-04 | **Closed (02.6).** `AgentExecutionGraphState` is validated on the live path and serializes through `dump_channels`. |
+| O-05 | **Closed (02.6).** Each invocation carries an `InvocationBinding`; fresh and cached results pass `accept_agent_result`. |
+| O-06 | **Closed (02.6).** `PlannerInput` carries the requirement and criterion keys. |
 
 ### 02.6 Routing and integration
 
@@ -108,8 +108,8 @@ Status after SPEC-002.6 (details and tests in the [closeout](SPEC-002.6-CLOSEOUT
 | O-10 | Closed | Readiness is granted only through `validate_readiness`, including revalidation and crash recovery. |
 | O-11 | Closed | `IntegrationAttemptState` is a separate lineage with a pinned base commit; checkpoints record `attempt_id` and `predecessor_ref`. The parent's readiness is a gate result, not a ledger record. |
 | O-12 | Closed | Delivery is gated by `check_integration` and `check_delivery`, and re-checked before merge and deploy. |
-| O-13 | Partly closed | `accept_spec_result` guards every success. Master still consumes `SpecOutcome` and the projection, not `SpecExecutionState` or `MasterGraphState`. |
-| O-14 | Partly closed | `DiagnosticRequest`, `DiagnosticRound` and `accept_diagnostic_result` are in the running path. Rounds are not persisted as their own ledger events, and `RetryBudgetState` is built at conclusion (02.7, O-17). |
+| O-13 | Closed | `SpecExecutionRequest` is the input of each attempt, `accept_spec_result` validates the result before Master advances, and `SpecExecutionState` and `MasterGraphState` are validated at entry and re-entry. |
+| O-14 | Closed with a limit | `DiagnosticRequest`, `DiagnosticRound`, `DiagnosticGraphState` and `accept_diagnostic_result` are in the running path, and cached reports are re-checked. Rounds are kept with the verdict, not as their own ledger events, and `RetryBudgetState` is built at conclusion (02.7, O-17). |
 | O-15 | Mostly closed | Master operation errors and spec role/runner errors route through `execution.route`. The revalidation runner-error branch only labels its route. |
 
 ### 02.7 Retries and watchdogs

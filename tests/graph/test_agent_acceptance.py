@@ -1473,6 +1473,9 @@ def test_ta_live_agent_channels_round_trip_redacted_with_correlated_tools(
         )
 
 
+@pytest.mark.parametrize(
+    "world", [Complexity.L3], indirect=True
+)  # only an L3 plan decomposes
 def test_ta_planner_mock_uses_scoped_requirement_and_criterion_keys(world):
     request = world.request(Role.PLANNER)
     request = request.model_copy(

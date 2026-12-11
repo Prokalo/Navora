@@ -120,27 +120,43 @@ Test files are under `tests/graph/`. Round 1 tables below name the tests that ex
 | GV11 | Future-service boundaries tested, not implemented | retry/human/watchdog interfaces are exercised through the existing mocks only |
 
 
+## Round 5: typed boundaries and attributed fixtures
+- **Diagnostic fixtures (simulated-evidence integrity).** Every `diagnose` and `targeted` fixture must
+  declare the recorded failure it describes (stage plus failure id or failed test/operation identity);
+  an unattributed fixture is a typed error. A fixture is consumed once, per (failure, round); there is
+  no "first asker wins" matching and nothing is filled in from the request or the recorded failure.
+  Missing, unrelated, ambiguous or inconsistent observations leave the round unobserved and the
+  diagnosis unresolved with no model call. Master cites the failed delivery gate's result in
+  `integration.failed`.
+- **Spec boundary (MG03, MG10, O-13).** `SpecExecutionRequest` is built and recorded before any role
+  runs; `SpecExecutionResult` is validated by `accept_spec_result` before Master advances, for success,
+  settled failures and reuse of a completed attempt; `MasterGraphState` and `SpecExecutionState` are
+  validated from ledger records at entry and re-entry; cached diagnoses are re-checked against their
+  request, rounds and evidence before they are returned.
+- **Agent boundary (SG03, O-04/O-05).** Each invocation carries an `InvocationBinding` (identity, role,
+  pinned config, selected attempt); `accept_agent_result` runs on fresh and cached results; live
+  `AgentExecutionGraphState` is validated and round-trips through `dump_channels`; an invocation with no
+  binding evidence is routed to reconciliation, not trusted.
+- **Artifact chain (SG04, O-06).** Planner keys come from the scoped intake or child contract;
+  research, plan and implementation are carried by exact refs resolved through the evidence index;
+  `normalize_plan` runs before the L2 Builder; rework reuses an earlier plan only if the recorded
+  request is compatible; the Reviewer reviews the recorded implementation by its version.
+- **Dependency boundary (IG03).** Master derives a typed dependency snapshot from current readiness,
+  Spec verifies it before dispatch, the Builder receives it, and readiness compares the recorded
+  snapshot with independently resolved readiness; revalidation records the versions it checked.
+
 ## Completion statement
-**Complete offline, with the open items below.** Three independent Codex reviews (21, then 9, then 4
-findings) and four implementation rounds preceded this statement. Each finding was reproduced against
-code before it was fixed, and each fix has a test that fails on the old code. Passing tests alone do not
-establish this: the reviews are the evidence for the gates, and the third review's last four findings are
-addressed below.
+The final verdict, the independent review of the exact final commit, and the gate and demo results
+are recorded in the report that accompanies the commit, not in this document.
 
-Fixed after the third review: unowned failures no longer vanish from a child-only attribution; an
-interface test must follow the merge it tests; a runtime Tool Engine also refuses tool pins the run did
-not record. The third review's other findings are open and listed here.
-
-### Open items (accepted for offline 02.6, to be closed with the phases named)
-| Item | Why it stays | Closes in |
+### Intentional offline limits (not contractual violations)
+| Item | Why | Closes in |
 |---|---|---|
-| Offline collector fixtures can still classify a failure (unkeyed fixtures match the first investigation that asks, and fill in the failed test names). The mock world cannot independently observe a failure. | Needs real collectors that read the failing run. | 03 (real providers/sandbox) |
-| Targeted-test results carry only `commit_sha`, `spec_ids` and `reproduced`, so they cannot name the failed test; reproduction is credited via the same round's collectors. | Needs a `TargetedRequest/Result` schema change (published tool contract). | 03 |
-| Delivery diagnosis finds the failed gate by ledger lookup (last gate on the candidate before the failure); Master's `integration.failed` for delivery cites the passing parent test. | Master should record the failed gate's ref (small follow-up, needs a decision on the event shape). | next patch |
+| Collectors, runners and targeted tests are mocks; they cannot observe a real failure. Their fixtures are now explicitly attributed and fail closed, but they remain scripted. | Real collectors read a failing run; the spec defers real providers/sandbox. | 03 |
+| Targeted-test results carry only `commit_sha`, `spec_ids` and `reproduced`; reproduction is credited through the same round's collectors. | Needs a published tool-schema change. | 03 |
+| Diagnostic rounds are stored with the verdict, not as separate ledger events; the diagnostic `RetryBudgetState` is built at conclusion. | Durable events and budgets belong to 02.9 and 02.7. | 02.7, 02.9 |
 | A retry inside a single `ToolEngine.execute` call has no pre-dispatch eligibility hook (resume paths are gated). | Needs an engine callback; serialized offline workflow only. | 02.7 / 06 |
-| Spec technical halt: a crash between `attempt.finished` and `error.detected` resumes as a typed halt but loses the original cause and route. | Needs an atomic two-event write (02.9). | 02.9 |
-| Crash matrix can lose the failure event and its crash point together. | Test-harness strengthening. | 02.10 |
-| `SpecExecutionState`, `MasterGraphState`, `InvocationBinding`/`accept_agent_result`, L2 plan normalization, typed dependency-version snapshot in the Builder input (MG03, MG10, SG03, SG04, IG03). | Structural adoption of the typed graph-state boundary; the runtime gates enforce the same invariants meanwhile. | 02.7-02.9 |
-| Raw `ToolEngine(...)` constructed outside `Runtime` is unbound (policy and pins not compared with the run's). | Tests and trusted in-process callers only; `Runtime` always binds. | 02.10 |
-
-The last review verdict on the final tree is recorded in the pull request, not here.
+| A crash between `attempt.finished` and `error.detected` of a Spec technical halt resumes as a typed halt but loses the original cause and route. | Needs an atomic two-event write. | 02.9 |
+| A raw `ToolEngine(...)` built outside `Runtime` is unbound; `Runtime` always binds policy and pins. | Trusted in-process callers and tests only. | 02.10 |
+| Legacy attempts without a recorded request and with prerequisites halt as unverified instead of using authorized revalidation. | Fails closed; old ledgers still replay. | 02.8 |
+| The L3 parent-rework Builder no longer receives the root decomposition steps as context. | Only L2 consumes a plan. | 02.8 (revise and replan) |
