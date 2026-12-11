@@ -250,7 +250,7 @@ def check_integration(
     if (len(checkpoint.children) > 1) != (predecessor is not None):
         raise EvidenceError("An incremental checkpoint names its predecessor")
     if predecessor is not None and (
-        checkpoint.predecessor_ref is None
+        checkpoint.predecessor_ref != predecessor.integrated_commit
         or predecessor.parent_spec_id != checkpoint.parent_spec_id
         or predecessor.base_commit != checkpoint.base_commit
         or predecessor.children != checkpoint.children[:-1]

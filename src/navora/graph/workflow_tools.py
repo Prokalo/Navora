@@ -69,6 +69,8 @@ class TestRunReport(TestReport):
         names = [item.test_id for item in self.outcomes]
         if len(set(names)) != len(names):
             raise ValueError("Each test is reported once")
+        if self.passed and not self.outcomes:
+            raise ValueError("A passing report carries the outcomes it was asked for")
         if self.outcomes and self.passed != all(
             item.status == TestStatus.PASSED for item in self.outcomes
         ):
@@ -85,6 +87,17 @@ class MergeChildRequest(Record):
 class MergeChildResult(Record):
     merged: bool
     integrated_commit: str | None = None
+
+    @model_validator(mode="after")
+    def validate_candidate(self) -> Self:
+        """A merge names the commit it produced, and a refused one names none."""
+        if self.merged != bool(
+            self.integrated_commit and self.integrated_commit.strip()
+        ):
+            raise ValueError(
+                "A merge names its integrated commit, and only a merge does"
+            )
+        return self
 
 
 class Candidate(Record):
@@ -246,6 +259,9 @@ _VERSIONS = {TestRun: "1.1.0"}  # every other operation is at 1.0.0
 
 # Bound when neither the policy nor the run's pins choose among published versions.
 CURRENT = (ToolIdentity(name="run_tests", version="1.1.0"),)
+
+# What a run recorded before tool pins existed was bound to: run_tests had one version.
+HISTORICAL = (ToolIdentity(name="run_tests", version="1.0.0"),)
 
 _EFFECTS = {
     Risk.T1: SideEffect.READ_ONLY,

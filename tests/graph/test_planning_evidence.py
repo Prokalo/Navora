@@ -376,7 +376,9 @@ def family():
         children=(entry["db"], entry["api"]),
         integrated_commit=b.COMMIT,
         evidence_refs=("e2",),
-        predecessor_ref="checkpoint:1",
+        # F5: a predecessor is named by its integrated commit, as Master records it; the old
+        # placeholder "checkpoint:1" named nothing and is now rejected (test_found3_boundaries).
+        predecessor_ref="m1",
     )
     return parent_id, parent, kids, readiness, first, second
 

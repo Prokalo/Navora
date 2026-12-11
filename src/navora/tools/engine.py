@@ -123,6 +123,11 @@ _LEGACY = _error(
     "legacy_operation",
     "Recorded before its resources were bound; a human must verify the effect",
 )
+_UNPINNED = _error(
+    ErrorCategory.AUTHORIZATION_DENIED,
+    "configuration_unpinned",
+    "The run never pinned its configuration, so nothing is executed for it",
+)
 _UNVERIFIABLE = _error(
     ErrorCategory.UNCERTAIN_SIDE_EFFECT,
     "reconciliation_denied",
@@ -254,9 +259,18 @@ class ToolEngine:
         self, context: ToolContext, call: ToolCall, *, operation_key: str
     ) -> ToolResult:
         """`operation_key` is the caller's logical position; replaying it never repeats an effect."""
-        if self.ledger.state(context.run_id).run is None:
+        state = self.ledger.state(context.run_id)
+        if state.run is None:
             raise PersistenceFailure("Unknown run")
         operation_id = derive(context.run_id, "tool", operation_key)
+        if state.config_version is None:  # decision 4: nothing recorded, nothing run
+            return ToolResult(
+                operation_id=operation_id,
+                call_id=call.call_id,
+                name=call.name,
+                status=ToolStatus.DENIED,
+                error=_UNPINNED,
+            )
         with self._claim(operation_id) as held:
             if not held:
                 return ToolResult(
@@ -422,6 +436,9 @@ class ToolEngine:
 
     def settle(self, run_id, operation_id) -> ToolStatus:
         """Reconcile one interrupted operation from its recorded request, without executing it."""
+        self.ledger.state(
+            run_id
+        ).pinned_config_ref()  # decision 4; raises, records nothing
         with self._claim(operation_id) as held:
             operation = self.ledger.state(run_id).operations[str(operation_id)]
             if not held or operation.status not in _INTERRUPTED:

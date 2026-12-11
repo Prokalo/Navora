@@ -10,6 +10,7 @@ from uuid import UUID
 
 import pytest
 import tool_harness as harness
+from helpers import pin_config
 from pydantic import Field
 from tool_harness import Crash, Done, Spy, policy, read_tool, refused, run, write_tool
 
@@ -510,6 +511,10 @@ def legacy(tmp_path):
     ledger = Ledger(
         tmp_path / "legacy.db", clock=lambda: datetime(2026, 1, 1, tzinfo=UTC)
     )
+    # These tests are about operations recorded before resources were bound. The dump also
+    # predates config pins, which the engine now requires (decision 4, test_found3_boundaries),
+    # so the fixture pins it; without the pin the engine denies everything (tested there).
+    pin_config(ledger, UUID(ids["run"]))
     spy = Spy()
     engine = ToolEngine(ledger, ToolRegistry((write_tool(spy),)), policy())
     context = ToolContext(

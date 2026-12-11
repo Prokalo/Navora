@@ -29,12 +29,12 @@ from navora.graph.models import ModelAdapter
 from navora.graph.recovery import ReconciliationReport, reconcile, run_lock, unsettled
 from navora.graph.retry import RetryEngine
 from navora.graph.services import Services
-from navora.graph.workflow_tools import CURRENT, Backend, workflow_tools
+from navora.graph.workflow_tools import CURRENT, HISTORICAL, Backend, workflow_tools
 from navora.human import HumanGate, HumanReply, Notifier, Transport
 from navora.ledger.projection import UnpinnedConfiguration
 from navora.ledger.store import Ledger, PersistenceFailure
 from navora.policy import Policy
-from navora.tools.contracts import ToolRegistry, load_revocations
+from navora.tools.contracts import ToolIdentity, ToolRegistry, load_revocations
 from navora.tools.engine import ToolEngine, ToolHold
 from navora.tools.git_tags import fetch_git_tags
 from navora.tools.retrieval import retrieval_tools
@@ -111,7 +111,12 @@ class Runtime:
         saver.setup()
         return saver
 
-    def services(self, policy: Policy, pins: dict | None = None) -> Services:
+    def services(
+        self,
+        policy: Policy,
+        pins: dict | None = None,
+        defaults: tuple[ToolIdentity, ...] = CURRENT,
+    ) -> Services:
         notifier = Notifier(self.ledger, self.transport)
         limits = policy.tools.timeouts.read_only
         registry = ToolRegistry(
@@ -136,7 +141,7 @@ class Runtime:
             repository=self.repository,
             workspaces=self.workspaces,
             sandbox=True,  # simulated: every controlled-execution binding is a mock
-            defaults=CURRENT,
+            defaults=defaults,
         )
         agents = AgentGraph(
             self.ledger,
@@ -176,11 +181,12 @@ class Runtime:
     def run_services(self, run_id: UUID) -> Services:
         """Services bound to what the run pinned: its configuration and its tool versions."""
         policy = self.pinned_policy(run_id)
-        # Runs created before T14 recorded no tool pins and bind by their configuration.
-        return self.services(
-            policy,
-            self.ledger.find(run_id, "config.pinned", "config").data.get("tools"),
-        )
+        # Runs created before T14 recorded no tool pins and bind by their configuration,
+        # with the tool versions that existed then.
+        pinned = self.ledger.find(run_id, "config.pinned", "config")
+        pins = pinned.data.get("tools") if pinned else None
+        pins = pins if isinstance(pins, dict) else None
+        return self.services(policy, pins, CURRENT if pins else HISTORICAL)
 
     def intake(
         self,
