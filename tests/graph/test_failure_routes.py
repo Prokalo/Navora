@@ -265,7 +265,8 @@ def test_ambiguous_conflict_uses_researcher_test_and_reviewer(tmp_path):
         tmp_path,
         {
             "merge_child:api": [False],
-            "diagnose": [{"conflicts": [["db", "api"]]}],
+            # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
+            "diagnose": [{"conflicts": [["db", "api"]], "reproduces": ["db"]}],
             "hypothesis": [{"origin": "child", "affected": ["db"]}],
         },
     )

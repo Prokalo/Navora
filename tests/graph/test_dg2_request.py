@@ -140,7 +140,9 @@ def test_child_commits_must_be_the_recorded_child_attempts(tmp_path, change):
 def test_recorded_child_commits_are_accepted(tmp_path):
     r = rig(tmp_path, integrated=True, diagnose=[FAILURE])
     commits = (child_commit(r, "db"), child_commit(r, "api"))
-    assert origin(r.run(child_commits=commits)) == "child"
+    # Round 3 (F3): the request must equal the recorded failure's full child set.
+    recorded = {"child_commits": list(commits)}
+    assert origin(r.run(child_commits=commits, failure=recorded)) == "child"
 
 
 def test_a_child_commit_that_contradicts_the_attempts_checkpoint(tmp_path):

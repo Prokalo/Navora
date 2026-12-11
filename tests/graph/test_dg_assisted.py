@@ -11,7 +11,8 @@ AMBIGUOUS = {"conflicts": [["db", "api"]]}  # one conflict, two owners: not attr
 def test_insufficient_evidence_runs_researcher_then_test_then_reviewer(tmp_path):
     r = rig(
         tmp_path,
-        diagnose=[AMBIGUOUS],
+        # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
+        diagnose=[{**AMBIGUOUS, "reproduces": ["db"]}],
         hypothesis=[{"origin": "child", "affected": ["db"]}],
     )
     report = r.run()
@@ -28,7 +29,8 @@ def test_insufficient_evidence_runs_researcher_then_test_then_reviewer(tmp_path)
 def test_several_verified_children_are_all_identified(tmp_path):
     r = rig(
         tmp_path,
-        diagnose=[{"conflicts": [["db", "ui"]]}],
+        # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
+        diagnose=[{"conflicts": [["db", "ui"]], "reproduces": ["db", "ui"]}],
         hypothesis=[{"origin": "child", "affected": ["db", "ui"]}],
     )
     report = r.run()
@@ -38,7 +40,8 @@ def test_several_verified_children_are_all_identified(tmp_path):
 
 
 def test_a_parent_hypothesis_is_verified_the_same_way(tmp_path):
-    r = rig(tmp_path, hypothesis=[{"origin": "parent"}])
+    # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
+    r = rig(tmp_path, diagnose=[{"reproduces": []}], hypothesis=[{"origin": "parent"}])
     report = r.run()
     assert origin(report) == "parent" and report.recommended_action == "parent_rework"
     assert r.count("run_targeted_test") == 1 and r.count(Role.REVIEWER) == 1
@@ -48,6 +51,8 @@ def test_a_reviewer_rejection_leaves_the_cause_unresolved(tmp_path):
     r = rig(
         tmp_path,
         hypothesis=[{"origin": "child", "affected": ["db"]}] * 3,
+        # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
+        diagnose=[{"reproduces": ["db"]}] * 3,
         review__root=[False] * 3,
     )
     report = r.run()

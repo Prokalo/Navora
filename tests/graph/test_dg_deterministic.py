@@ -33,13 +33,8 @@ def test_every_affected_child_is_named_from_ownership_evidence(tmp_path):
         ({"infrastructure": True}, "infrastructure", "runtime_recovery", ()),
         ({"failures": [["root"]]}, "parent", "parent_rework", ()),
         ({"failures": [["api"]]}, "child", "targeted_rework", ("api",)),
-        # A spec defect is never read as infrastructure, whatever else is reported.
-        (
-            {"infrastructure": True, "failures": [["api"]]},
-            "infrastructure",
-            "runtime_recovery",
-            (),
-        ),
+        # Round 3 (F3): an infrastructure flag beside owned failures is no longer accepted;
+        # that case moved to test_dg3_binding.py::test_ownership_is_checked_before_the_infrastructure_flag.
     ],
 )
 def test_infrastructure_and_spec_defects_are_told_apart(
@@ -77,7 +72,8 @@ def test_each_round_starts_with_deterministic_analysis(tmp_path):
 def test_no_role_beyond_researcher_and_reviewer_is_used(tmp_path):
     r = rig(
         tmp_path,
-        diagnose=[{"conflicts": [["db", "api"]]}] * 3,
+        # Round 3 (F3): the targeted test reproduces only what the failure's fixture says.
+        diagnose=[{"conflicts": [["db", "api"]], "reproduces": ["db"]}] * 3,
         hypothesis=[{"origin": "child", "affected": ["db"]}] * 3,
     )
     r.run()
