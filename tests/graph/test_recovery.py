@@ -101,18 +101,22 @@ def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario):
     baseline_dir = tmp_path / "baseline"
     baseline_dir.mkdir()
     baseline = Factory(baseline_dir, crash=counter, **SCENARIOS[scenario])
-    expected = summary(baseline, drive(baseline))
+    done = drive(baseline)
+    expected = summary(baseline, done)
     assert expected["status"] == Status.COMPLETED
     kinds = {point.split(":")[0] for point in counter.seen}
-    # MG3: scenarios with a failed integration step also crash between recording the
-    # failure and finishing its attempt (`integration_failed:recorded`).
-    assert kinds - {"integration_failed"} == {
+    # A recorded integration failure must exercise the failure-write crash window.
+    required = {
         "before_execution",
         "after_effect",
         "after_result",
         "after_model",
         "before_checkpoint",
     }
+    if baseline.events(done, "integration.failed"):
+        required.add("integration_failed")
+        assert "integration_failed:recorded" in counter.seen
+    assert kinds == required
     assert max(expected["effects"].values()) >= 1
 
     for number, point in enumerate(counter.seen, start=1):
