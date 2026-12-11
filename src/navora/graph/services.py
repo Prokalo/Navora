@@ -60,6 +60,7 @@ class Services:
         stage: Stage | None = None,
         diagnosis_id: UUID | None = None,
         clarifications: tuple[str, ...] = (),
+        attempt_id: UUID | None = None,  # the attempt this invocation belongs to (SG03)
     ) -> AgentResult:
         """Invoke a role at a stable logical position, asking again only once a clarification arrives."""
         state = self.state(run_id)
