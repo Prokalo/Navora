@@ -294,8 +294,10 @@ class DiagnosticGraph:
         if (
             attempt is None
             or attempt != run.current_integration(parent_id)
-            or attempt.status not in {Status.RUNNING, Status.FAILED}
-        ):
+            or attempt.status
+            not in {Status.RUNNING, Status.FAILED}
+            | ({Status.COMPLETED} if request.failure_stage != "integration" else set())
+        ):  # parent tests and delivery run after integration completed
             return "Request names no current integration attempt of this parent"
         if request.base_commit != attempt.base_commit:
             return "Request base is not the base the integration attempt pinned"
