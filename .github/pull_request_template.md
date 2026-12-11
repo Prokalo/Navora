@@ -1,6 +1,6 @@
 ## Spec ID
 
-<!-- Enter the spec ID, for example SPEC-002.5. -->
+<!-- Enter the spec ID, for example SPEC-002.5, or N/A if not tied to a spec. -->
 
 ## Context
 
