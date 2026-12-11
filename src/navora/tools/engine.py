@@ -18,6 +18,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from navora.config import ConfigurationError
 from navora.contracts.execution import OperationRecord, ReplayPolicy, ToolStatus
 from navora.contracts.state import (
     TERMINAL,
@@ -128,6 +129,11 @@ _UNPINNED = _error(
     "configuration_unpinned",
     "The run never pinned its configuration, so nothing is executed for it",
 )
+_MISMATCHED = _error(
+    ErrorCategory.AUTHORIZATION_DENIED,
+    "configuration_mismatch",
+    "The engine's policy is not the configuration this run pinned",
+)
 _UNVERIFIABLE = _error(
     ErrorCategory.UNCERTAIN_SIDE_EFFECT,
     "reconciliation_denied",
@@ -231,12 +237,14 @@ class ToolEngine:
         workspaces: Path | None = None,
         sandbox: bool = False,
         defaults: tuple[ToolIdentity, ...] = (),
+        bound: bool = False,
     ):
         """`repository` and `workspaces` are the assigned roots; without them the caller is trusted.
 
         `defaults` choose a version for names the policy leaves open; the policy wins.
+        `bound` (set by `Runtime`) requires each run's pinned configuration to be this policy.
         """
-        self.monotonic, self.alert = monotonic, alert
+        self.monotonic, self.alert, self.bound = monotonic, alert, bound
         self.ledger, self.policy = ledger, policy
         chosen = {item.name for item in policy.tools.versions}
         self.registry = registry.freeze(
@@ -263,13 +271,15 @@ class ToolEngine:
         if state.run is None:
             raise PersistenceFailure("Unknown run")
         operation_id = derive(context.run_id, "tool", operation_key)
-        if state.config_version is None:  # decision 4: nothing recorded, nothing run
+        if (
+            state.config_version != self.policy.version
+        ):  # decision 4: nothing recorded, nothing run
             return ToolResult(
                 operation_id=operation_id,
                 call_id=call.call_id,
                 name=call.name,
                 status=ToolStatus.DENIED,
-                error=_UNPINNED,
+                error=_UNPINNED if state.config_version is None else _MISMATCHED,
             )
         with self._claim(operation_id) as held:
             if not held:
@@ -436,9 +446,11 @@ class ToolEngine:
 
     def settle(self, run_id, operation_id) -> ToolStatus:
         """Reconcile one interrupted operation from its recorded request, without executing it."""
-        self.ledger.state(
+        pinned = self.ledger.state(
             run_id
         ).pinned_config_ref()  # decision 4; raises, records nothing
+        if self.bound and pinned != self.policy.version:
+            raise ConfigurationError(_MISMATCHED.message)
         with self._claim(operation_id) as held:
             operation = self.ledger.state(run_id).operations[str(operation_id)]
             if not held or operation.status not in _INTERRUPTED:

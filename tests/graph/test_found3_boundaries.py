@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from test_found_legacy import legacy, unchanged  # noqa: F401
 from test_planning_evidence import family
 
+from navora.config import ConfigurationError
 from navora.contracts.evidence import EvidenceError, check_integration
 from navora.contracts.execution import IntegrationCheckpoint, ToolStatus
 from navora.contracts.state import ErrorCategory
@@ -176,3 +177,46 @@ def test_a_predecessor_ref_must_name_the_predecessor_checkpoint():
     missing = IntegrationCheckpoint(**{**second.model_dump(), "predecessor_ref": None})
     with pytest.raises(EvidenceError):
         check_integration(missing, predecessor=first, **context)
+
+
+def test_a_runtime_engine_refuses_a_policy_the_run_did_not_pin(tmp_path):
+    factory = Factory(tmp_path)
+    outcome = factory.start()
+    run_id = outcome.run_id
+    data = factory.runtime.policy.model_dump()
+    data["factory"]["retries"]["runtime"] = 0
+    other = type(factory.runtime.policy).model_validate(data)
+    assert other.version != factory.runtime.ledger.state(run_id).config_version
+    engine = factory.runtime.services(other).engine
+    head = factory.runtime.ledger.head(run_id)
+    root = factory.state(outcome).run.root_spec_id
+    result = engine.execute(
+        ToolContext(
+            run_id=run_id,
+            spec_id=root,
+            actor=Actor.CONTROLLER,
+            repository=factory.runtime.repository,
+            workflow_authorized=True,
+        ),
+        ToolCall(call_id="k", name="run_tests", arguments={}),
+        operation_key="mismatch",
+    )
+    assert result.status == ToolStatus.DENIED
+    assert result.error.code == "configuration_mismatch"
+    assert factory.runtime.ledger.head(run_id) == head  # nothing recorded
+    with pytest.raises(ConfigurationError):
+        engine.settle(run_id, uuid4())
+
+
+@pytest.mark.parametrize("suite", ["parent", "integration"])
+def test_a_leaf_cannot_be_ready_on_another_suites_report(suite):
+    """Review: a genuine report of another suite for the leaf's own commit is not the leaf's gate."""
+    import builders as b
+    from test_planning_evidence import leaf
+
+    from navora.contracts.evidence import validate_readiness
+
+    arguments = leaf()
+    arguments["test"] = b.tests(arguments["identity"], arguments["index"], suite=suite)
+    with pytest.raises(EvidenceError, match="unit suite"):
+        validate_readiness(**arguments)

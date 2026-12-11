@@ -498,7 +498,14 @@ class SpecGraph:
             event = self.s.ledger.find(
                 run_id, "error.detected", str(attempt.attempt_id)
             )
-            assert event is not None  # a technical failure is always recorded with it
+            if event is None:  # crashed between `attempt.finished` and its cause
+                event = self.s.record(
+                    run_id,
+                    "error.detected",
+                    str(attempt.attempt_id),
+                    {"reason": "Technical failure; its cause was not recorded"},
+                    spec_id=attempt.spec_id,
+                )
             return SpecOutcome(
                 kind="halted",
                 attempt_id=attempt.attempt_id,

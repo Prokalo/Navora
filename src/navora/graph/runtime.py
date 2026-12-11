@@ -142,6 +142,7 @@ class Runtime:
             workspaces=self.workspaces,
             sandbox=True,  # simulated: every controlled-execution binding is a mock
             defaults=defaults,
+            bound=True,
         )
         agents = AgentGraph(
             self.ledger,

@@ -300,6 +300,8 @@ def validate_readiness(
         _check_review(review, identity, attempt.commit_sha, config_ref, index)
     if parent and test.suite != "parent":
         raise EvidenceError("A parent requires its full test suite")
+    if not parent and test.suite != "unit":
+        raise EvidenceError("A leaf specification requires its unit suite")
     _check_tests(test, identity, attempt.commit_sha, config_ref, index)
     current = {
         item.spec_id: ChildCommit(
@@ -380,6 +382,8 @@ def check_delivery(
             )
     elif review is None:
         raise EvidenceError("Independent review is required")
+    elif test.suite != "unit":
+        raise EvidenceError("A leaf specification requires its unit suite")
     if review is not None:
         _check_review(review, identity, readiness.commit_sha, config_ref, index)
     _check_tests(test, identity, readiness.commit_sha, config_ref, index)
