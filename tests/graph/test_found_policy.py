@@ -108,8 +108,10 @@ def test_a_run_without_a_test_policy_asks_for_no_tests(tmp_path):
     data["factory"].pop("tests")
     factory.runtime.policy = type(factory.runtime.policy).model_validate(data)
     done = factory.finish(factory.start())
-    [(request, report)] = recorded(factory, done, "run_tests")
-    assert request["tests"] == [] and report["outcomes"] == []
+    # SG2: no pinned test policy, no tests and no readiness (fail closed).
+    assert not recorded(factory, done, "run_tests")
+    assert done.status != Status.COMPLETED and factory.count("push_branch") == 0
+    assert not factory.state(done).ready(factory.attempts(done, "root")[-1].spec_id)
 
 
 def test_a_report_must_agree_with_its_outcomes():
@@ -141,4 +143,4 @@ def test_a_run_pinned_to_run_tests_1_0_0_keeps_its_contract(tmp_path):
     assert set(request) == {"suite", "subject", "commit_sha"}
     assert set(report) == {"passed", "failures"}
     # Without per-test outcomes there is no verifiable evidence, so delivery fails closed.
-    assert done.status == Status.BLOCKED and factory.count("push_branch") == 0
+    assert done.status == Status.PAUSED and factory.count("push_branch") == 0

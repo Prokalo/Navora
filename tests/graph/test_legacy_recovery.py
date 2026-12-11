@@ -168,12 +168,10 @@ def test_an_exhausted_child_continues_with_a_human_grant(old):
     assert not readiness(old, "exhausted_child", "api").ready
     assert readiness(old, "exhausted_child", "ui").needs_revalidation
     done = old.finish(old.reply(paused, **RETURN))
-    assert done.status == Status.COMPLETED
-    assert readiness(old, "exhausted_child", "ui").ready
-    assert (
-        len(old.attempts(done, "ui")) == 1
-        and spec(old, "exhausted_child", "ui").retries_used == 0
-    )
+    # SG2: this run pinned no test policy, so no spec can be made ready again (fail closed).
+    assert done.status == Status.PAUSED
+    assert not readiness(old, "exhausted_child", "ui").ready
+    assert spec(old, "exhausted_child", "ui").retries_used == 0
 
 
 def test_a_dependent_left_ready_by_the_old_rules_is_marked_stale(old):

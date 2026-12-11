@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 
 import pytest
-from factory import THREE, Factory
+from factory import THREE
 from found_support import TESTS, factory_with_tests, policy_with_tests
 
 from navora.contracts.evidence import (
@@ -17,6 +17,7 @@ from navora.contracts.identity import AttemptIdentity
 from navora.contracts.state import Role
 from navora.graph.evidence_index import LedgerEvidenceIndex
 from navora.identifiers import commit_id, derive
+from navora.policy import Policy
 
 
 def run(tmp_path, **options):
@@ -157,18 +158,13 @@ def test_tests_run_under_another_policy_are_not_this_policys_evidence(tmp_path):
 
 
 def test_a_run_that_pinned_no_test_policy_has_no_test_evidence(tmp_path):
-    factory = Factory(tmp_path)
-    data = factory.runtime.policy.model_dump()
-    data["factory"].pop("tests")
-    factory.runtime.policy = type(factory.runtime.policy).model_validate(data)
-    done = factory.finish(factory.start())
-    index = LedgerEvidenceIndex(factory.runtime.ledger, done.run_id)
+    # The Spec Graph no longer runs tests without a policy, so ask for the evidence of a
+    # run that had one under a policy that has none.
+    factory, done, index = run(tmp_path)
     attempt = factory.attempts(done, "root")[-1]
     assert index.resolve(unit_ref(factory, done, attempt)) is not None
     with pytest.raises(EvidenceError, match="pinned test policy"):
-        index.test_evidence(
-            unit_ref(factory, done, attempt), factory.runtime.pinned_policy(done.run_id)
-        )
+        index.test_evidence(unit_ref(factory, done, attempt), Policy())
 
 
 def test_identical_outcomes_still_have_distinct_references(tmp_path):

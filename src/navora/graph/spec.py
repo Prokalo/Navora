@@ -16,8 +16,19 @@ from navora.contracts.agent import (
     ReviewerInput,
     ReviewerOutput,
 )
-from navora.contracts.evidence import EvidenceKind, EvidenceRecord
-from navora.contracts.execution import SpecAttemptState, Trigger
+from navora.contracts.evidence import (
+    EvidenceError,
+    EvidenceKind,
+    TestEvidence,
+    validate_readiness,
+)
+from navora.contracts.execution import (
+    ChildCommit,
+    SpecAttemptState,
+    SpecReadinessState,
+    Trigger,
+    route,
+)
 from navora.contracts.handoffs import EntryMode, SpecExecutionRequest
 from navora.contracts.identity import AttemptIdentity
 from navora.contracts.intake import SpecIntake
@@ -27,11 +38,13 @@ from navora.contracts.state import (
     Action,
     Complexity,
     ErrorCategory,
+    ExecutionError,
     Record,
     Role,
     Stage,
     Status,
 )
+from navora.graph.evidence_index import LedgerEvidenceIndex
 from navora.graph.handoffs import FailureIntent, accept_spec_result
 from navora.graph.services import Services
 from navora.identifiers import commit_id, derive
@@ -54,13 +67,6 @@ class SpecGraphState(TypedDict, total=False):
     artifacts: tuple[str, ...]
     review_ref: str
     outcome: SpecOutcome
-
-
-class _Evidence(dict[str, EvidenceRecord]):
-    """The trusted index: only references the ledger attributes to one attempt."""
-
-    def resolve(self, ref: str) -> EvidenceRecord | None:
-        return self.get(ref)
 
 
 def rework_key(attempt_id) -> str:
@@ -263,7 +269,31 @@ class SpecGraph:
                 return SpecOutcome(
                     kind="halted", attempt_id=attempt_id, reason=report.error.message
                 )
-            if report.output["passed"]:
+            try:  # O-10: readiness is only ever built by `validate_readiness`
+                index = LedgerEvidenceIndex(self.s.ledger, run_id)
+                test = self._test_evidence(index, report.result_ref)
+                if test.passed:
+                    review_ref = next(
+                        ref
+                        for ref in attempt.evidence_refs
+                        if (found := index.resolve(ref))
+                        and found.kind == EvidenceKind.REVIEW
+                    )
+                    self._ready(
+                        run,
+                        index,
+                        attempt,
+                        test,
+                        index.review_evidence(review_ref),
+                        readiness.revision + 1,
+                    )
+            except (EvidenceError, StopIteration) as error:
+                return SpecOutcome(
+                    kind="halted",
+                    attempt_id=attempt_id,
+                    reason=f"evidence rejected: {error}",
+                )
+            if test.passed:
                 self.s.record(
                     run_id,
                     "readiness.granted",
@@ -507,6 +537,8 @@ class SpecGraph:
         attempt_id = state["attempt_id"]
         if halted := self._enter(state, Stage.TEST):
             return halted
+        if self.s.policy.factory.tests is None:  # no deterministic tests, no readiness
+            return self._halt(state, "The pinned configuration has no test policy")
         spec = self.s.state(run_id).spec(spec_id)
         sha = commit_id(attempt_id)
         report = self.s.operation(
@@ -515,7 +547,8 @@ class SpecGraph:
             "run_tests",
             attempt_id,
             {
-                "suite": "unit",
+                # a parent's rework attempt is gated by the parent suite (O-10)
+                "suite": "parent" if spec.complexity == Complexity.L3 else "unit",
                 "subject": spec.spec_name,
                 "commit_sha": sha,
                 "attempt_id": attempt_id,
@@ -523,11 +556,17 @@ class SpecGraph:
         )
         if report.error:
             return self._halt(state, f"tests could not run: {report.error.message}")
-        if not report.output["passed"]:
+        try:
+            test = self._test_evidence(
+                LedgerEvidenceIndex(self.s.ledger, run_id), report.result_ref
+            )
+        except EvidenceError as error:
+            return self._halt(state, f"evidence rejected: {error}")
+        if not test.passed:
             return self._gate_failed(state, "tests", (report.result_ref,))
-        accepted = self._accept(state, sha, report.result_ref)
-        if isinstance(accepted, FailureIntent):
-            return self._halt(state, f"evidence rejected: {accepted.error.message}")
+        ready = self._accept(state, sha, report.result_ref)
+        if isinstance(ready, FailureIntent):
+            return self._halt(state, f"evidence rejected: {ready.error.message}")
         self.s.record(
             run_id,
             "attempt.finished",
@@ -537,10 +576,7 @@ class SpecGraph:
                 "status": Status.COMPLETED,
                 "commit_sha": sha,
                 "artifact_refs": state["artifacts"],
-                "evidence_refs": [
-                    *accepted.review_evidence_refs,
-                    *accepted.test_evidence_refs,
-                ],
+                "evidence_refs": ready.evidence_refs,
             },
             spec_id=spec_id,
         )
@@ -555,83 +591,113 @@ class SpecGraph:
             self.s.move(run_id, spec_id, f"{attempt_id}:ready", status=Status.COMPLETED)
         return {"outcome": SpecOutcome(kind="validated", attempt_id=attempt_id)}
 
-    def _accept(self, state, sha: str, test_ref: str | None):
-        """SG-N07: pass this attempt's results through `accept_spec_result`.
+    def _test_evidence(self, index: LedgerEvidenceIndex, ref) -> TestEvidence:
+        """Outcomes come from the runner's recorded report under the pinned test policy."""
+        return index.test_evidence(str(ref), self.s.policy)
 
-        The index holds only what the ledger attributes to this attempt's own
-        Builder, an approving Reviewer and its tests, each pinned to the exact commit.
-        """
-        run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
-        attempt_id = UUID(state["attempt_id"])
-        run = self.s.state(run_id)
-        assert run.run is not None
-        project_id = run.run.project_id
-        spec, attempt = run.spec(spec_id), run.attempts[state["attempt_id"]]
-        config = run.pinned_config_ref()
-
-        def agent_ref(role: Role) -> str | None:
-            task = derive(run_id, "task", f"{attempt_id}:{role.value}")
-            found = [
-                item
-                for item in run.results.values()
-                if item.identity.task_id == task
-                and item.error is None
-                and (
-                    role != Role.REVIEWER
-                    or isinstance(item.output, ReviewerOutput)
-                    and item.output.passed
-                )
-            ]
-            return (
-                run.executions[str(found[-1].identity.execution_id)].result_ref
-                if found
-                else None
+    def _agent_ref(self, run, attempt_id, role: Role) -> str | None:
+        """This attempt's own result of a role; an unapproving Reviewer is no evidence."""
+        task = derive(run.run.run_id, "task", f"{attempt_id}:{role.value}")
+        found = [
+            item
+            for item in run.results.values()
+            if item.identity.task_id == task
+            and item.error is None
+            and (
+                role != Role.REVIEWER
+                or isinstance(item.output, ReviewerOutput)
+                and item.output.passed
             )
-
-        operation = run.operations.get(
-            str(derive(run_id, "tool", f"run_tests:{attempt_id}"))
+        ]
+        return (
+            run.executions[str(found[-1].identity.execution_id)].result_ref
+            if found
+            else None
         )
-        if operation is None or operation.result_ref != test_ref:
-            test_ref = None
-        refs = {
-            EvidenceKind.ARTIFACT: agent_ref(Role.BUILDER),
-            EvidenceKind.REVIEW: agent_ref(Role.REVIEWER),
-            EvidenceKind.TEST: test_ref,
-        }
-        index = _Evidence()
-        for kind, ref in refs.items():
-            if ref:
-                self.s.ledger.evidence(ref)  # present and unaltered
-                index[ref] = EvidenceRecord(
-                    ref=ref,
-                    kind=kind,
-                    project_id=project_id,
-                    run_id=run_id,
-                    spec_id=spec_id,
-                    version=ref,
-                    attempt_id=attempt_id,
-                    commit_sha=sha,
-                    config_ref=config,
-                )
-        identity = AttemptIdentity(
-            project_id=project_id,
-            run_id=run_id,
+
+    def _identity(self, run, spec_id, attempt_id) -> AttemptIdentity:
+        spec = run.spec(spec_id)
+        return AttemptIdentity(
+            project_id=run.run.project_id,
+            run_id=run.run.run_id,
             spec_id=spec_id,
             parent_spec_id=spec.parent_spec_id,
             attempt_id=attempt_id,
         )
+
+    def _ready(self, run, index, attempt, test, review, revision):
+        """The only way readiness is built (O-10): dependencies come from their readiness records."""
+        spec_id = attempt.spec_id
+        child = run.child_specs.get(str(spec_id))
+        needs = child.dependency_ids if child else ()
+        deps = tuple(run.readiness[str(item)] for item in needs)
+        return validate_readiness(
+            identity=self._identity(run, spec_id, attempt.attempt_id),
+            spec=run.spec(spec_id),
+            attempt=attempt,
+            test=test,
+            config_ref=run.pinned_config_ref(),
+            workspace_ref=str(self.s.workspaces / str(spec_id)),
+            index=index,
+            validated_at=self.s.ledger.clock(),
+            review=review,
+            dependency_ids=needs,
+            dependencies=deps,
+            built_on=tuple(
+                ChildCommit(
+                    spec_id=item.spec_id,
+                    attempt_id=item.attempt_id,
+                    commit_sha=item.commit_sha,
+                )
+                for item in deps
+                if item.ready
+            ),
+            revision=revision,
+        )
+
+    def _accept(self, state, sha: str, test_ref) -> SpecReadinessState | FailureIntent:
+        """SG-N07: the attempt's results pass `accept_spec_result` and then `validate_readiness`.
+
+        Builder, Reviewer and runner records come from the ledger's index; nothing a
+        model or the Builder claims is an input. Any failed gate is a `FailureIntent`.
+        """
+        try:
+            return self._validated(state, sha, test_ref)
+        except EvidenceError as error:
+            failure = ExecutionError(
+                code="handoff_rejected",
+                message=str(error),
+                kind=ErrorCategory.AUTHORIZATION_DENIED,
+            )
+            return FailureIntent(error=failure, route=route(failure))
+
+    def _validated(self, state, sha: str, test_ref) -> SpecReadinessState:
+        index = LedgerEvidenceIndex(self.s.ledger, UUID(state["run_id"]))
+        test = self._test_evidence(index, test_ref)
+        run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
+        attempt_id = UUID(state["attempt_id"])
+        run = self.s.state(run_id)
+        attempt = run.attempts[state["attempt_id"]]
+        refs = {
+            EvidenceKind.ARTIFACT: self._agent_ref(run, attempt_id, Role.BUILDER),
+            EvidenceKind.REVIEW: self._agent_ref(run, attempt_id, Role.REVIEWER),
+            EvidenceKind.TEST: str(test_ref),
+        }
+        if not refs[EvidenceKind.REVIEW]:
+            raise EvidenceError("Independent review is required")
+        identity = self._identity(run, spec_id, attempt_id)
         rework = attempt.permit != "initial"
         request = SpecExecutionRequest(
             identity=identity,
-            spec=spec,
+            spec=run.spec(spec_id),
             spec_revision=evidence_ref(self._specification(state)),
             entry_mode=EntryMode.REWORK if rework else EntryMode.INITIAL,
             workspace_ref=str(self.s.workspaces / str(spec_id)),
             acceptance_criteria=self._criteria(state),
-            config_ref=config,
+            config_ref=run.pinned_config_ref(),
             authorization_ref=attempt.permit if rework else None,
         )
-        return accept_spec_result(
+        accepted = accept_spec_result(
             {
                 "identity": identity,
                 "status": Status.COMPLETED,
@@ -649,24 +715,38 @@ class SpecGraph:
             current_attempt_id=run.attempts_for(spec_id)[-1].attempt_id,
             index=index,
         )
+        if isinstance(accepted, FailureIntent):
+            raise EvidenceError(accepted.error.message)
+        review = index.review_evidence(str(refs[EvidenceKind.REVIEW]))
+        done = attempt.model_copy(
+            update={"status": Status.COMPLETED, "commit_sha": sha}
+        )
+        ready = self._ready(
+            run, index, done, test, review, run.readiness[str(spec_id)].revision + 1
+        )
+        # Every required test cites the one runner report: keep each reference once.
+        return ready.model_copy(
+            update={"evidence_refs": tuple(dict.fromkeys(ready.evidence_refs))}
+        )
 
     def _criteria(self, state) -> tuple[AcceptanceCriterion, ...]:
-        """Typed criteria for a root; children and legacy intakes only record their texts."""
+        """The typed criteria of the intake; a child gets those its plan assigned it. Never invented."""
         run = self.s.state(state["run_id"])
-        if state["spec_id"] not in run.child_specs and isinstance(
-            run.intake, SpecIntake
-        ):
-            return run.intake.acceptance_criteria
+        if not isinstance(run.intake, SpecIntake):
+            raise EvidenceError("Typed acceptance criteria are required")
         child = run.child_specs.get(state["spec_id"])
-        return tuple(
-            AcceptanceCriterion(
-                key=f"A{number}",
-                text=text,
-                requirement_keys=(child.requirement_keys if child else ())
-                or ("unspecified",),
-            )
-            for number, text in enumerate(self._specification(state)[1], 1)
+        if child is None:
+            return run.intake.acceptance_criteria
+        chosen = tuple(
+            item
+            for item in run.intake.acceptance_criteria
+            if item.key in child.criterion_keys
         )
+        if not chosen or len(chosen) != len(set(child.criterion_keys)):
+            raise EvidenceError(
+                "The child specification has no typed acceptance criteria"
+            )
+        return chosen
 
     def _gate_failed(self, state, stage: str, evidence: tuple[str, ...] = ()) -> dict:
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
