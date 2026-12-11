@@ -24,6 +24,7 @@ from navora.contracts.evidence import (
 )
 from navora.contracts.execution import (
     ChildCommit,
+    Route,
     SpecAttemptState,
     SpecReadinessState,
     Trigger,
@@ -56,6 +57,9 @@ class SpecOutcome(Record):
     attempt_id: UUID | None = None
     round_key: str | None = None
     reason: str | None = None
+    route: str | None = (
+        None  # SG08: the `execution.route` a failure took, when it has one
+    )
 
 
 class SpecGraphState(TypedDict, total=False):
@@ -154,17 +158,17 @@ class SpecGraph:
                 authorization = rework_key(attempt_id)
             elif attempt.status == Status.COMPLETED:
                 readiness = run.readiness[str(spec_id)]
-                if (
-                    readiness.attempt_id != attempt_id
-                ):  # interrupted between finishing and recording it
-                    self.s.record(
-                        run_id,
-                        "readiness.granted",
-                        str(attempt_id),
-                        {"attempt_id": attempt_id},
-                        spec_id=spec_id,
-                    )
-                if readiness.attempt_id != attempt_id or readiness.ready:
+                if readiness.attempt_id != attempt_id:
+                    # Interrupted between finishing and recording readiness: F8, re-verify first.
+                    if stop := self._recover(run_id, spec_id, attempt):
+                        return {"outcome": stop}
+                    run = self.s.state(run_id)
+                    readiness = run.readiness[str(spec_id)]
+                    if readiness.attempt_id != attempt_id:
+                        return {"outcome": self._unverified(attempt, "no readiness")}
+                if readiness.ready:
+                    # ... or between readiness and the child's final status transition.
+                    self._finish_child(run_id, spec_id, attempt_id)
                     return {
                         "outcome": SpecOutcome(kind="validated", attempt_id=attempt_id)
                     }
@@ -231,6 +235,64 @@ class SpecGraph:
             )
         return {"attempt_id": str(attempt_id), "authorization": authorization}
 
+    @staticmethod
+    def _unverified(attempt: SpecAttemptState, why: str) -> SpecOutcome:
+        return SpecOutcome(
+            kind="halted",
+            attempt_id=attempt.attempt_id,
+            reason=f"The completed attempt's evidence cannot be verified: {why}",
+        )
+
+    def _recover(
+        self, run_id: UUID, spec_id: UUID, attempt: SpecAttemptState
+    ) -> SpecOutcome | None:
+        """A completed attempt without readiness is granted only after its stored evidence verifies.
+
+        The same `_accept` path as a fresh attempt runs over the recorded runner and
+        review results; a legacy attempt whose evidence cannot be verified halts.
+        """
+        if self.s.policy.factory.tests is None:
+            return self._unverified(
+                attempt, "the pinned configuration has no test policy"
+            )
+        index = LedgerEvidenceIndex(self.s.ledger, run_id)
+        test_ref = next(
+            (
+                ref
+                for ref in attempt.evidence_refs
+                if (found := index.resolve(ref)) and found.kind == EvidenceKind.TEST
+            ),
+            None,
+        )
+        if attempt.commit_sha is None or test_ref is None:
+            return self._unverified(attempt, "no recorded commit or runner report")
+        ready = self._accept(
+            {
+                "run_id": str(run_id),
+                "spec_id": str(spec_id),
+                "attempt_id": str(attempt.attempt_id),
+            },
+            attempt.commit_sha,
+            test_ref,
+        )
+        if isinstance(ready, FailureIntent):
+            return self._unverified(attempt, ready.error.message)
+        if tuple(ready.evidence_refs) != tuple(attempt.evidence_refs):
+            return self._unverified(attempt, "the stored references differ")
+        self.s.record(
+            run_id,
+            "readiness.granted",
+            str(attempt.attempt_id),
+            {"attempt_id": attempt.attempt_id},
+            spec_id=spec_id,
+        )
+        return None
+
+    def _finish_child(self, run_id: UUID, spec_id: UUID, attempt_id: UUID) -> None:
+        """A child ends COMPLETED once ready; recorded once, so repeating it is harmless."""
+        if self.s.state(run_id).spec(spec_id).parent_spec_id is not None:
+            self.s.move(run_id, spec_id, f"{attempt_id}:ready", status=Status.COMPLETED)
+
     def _revalidate(
         self, run_id: UUID, spec_id: UUID, attempt: SpecAttemptState
     ) -> SpecOutcome | None:
@@ -267,7 +329,10 @@ class SpecGraph:
             )
             if report.error:
                 return SpecOutcome(
-                    kind="halted", attempt_id=attempt_id, reason=report.error.message
+                    kind="halted",
+                    attempt_id=attempt_id,
+                    reason=report.error.message,
+                    route=route(report.error),
                 )
             try:  # O-10: readiness is only ever built by `validate_readiness`
                 index = LedgerEvidenceIndex(self.s.ledger, run_id)
@@ -342,19 +407,40 @@ class SpecGraph:
         )
         if result.error is None:
             return result.output, None
-        if result.error.kind == ErrorCategory.MISSING_INFORMATION:
-            asked = f"{attempt_id}:{role.value}:{result.identity.execution_id}"
-            return None, {
-                "outcome": SpecOutcome(
-                    kind="needs_input",
-                    attempt_id=attempt_id,
-                    round_key=asked,
-                    reason=result.error.message,
-                )
-            }
-        return None, self._halt(
-            state, f"{role.value}: {result.error.kind}: {result.error.message}"
+        return None, self._stop(
+            state,
+            result.error,
+            f"{role.value}: {result.error.kind}: {result.error.message}",
+            stage.value.lower(),
+            f"{attempt_id}:{role.value}:{result.identity.execution_id}",
         )
+
+    def _stop(
+        self, state, error: ExecutionError, reason: str, stage: str, asked: str
+    ) -> dict:
+        """SG08: a failed role or runner goes where `execution.route` sends its category.
+
+        Rework only for a defect, a question for missing information, an open attempt
+        for a spent runtime retry or an uncertain effect (resuming repeats the same
+        operation, which the engine reconciles), and a closed technical halt otherwise.
+        """
+        path, attempt_id = route(error), state["attempt_id"]
+        if path == Route.CLARIFY:
+            outcome = SpecOutcome(
+                kind="needs_input",
+                attempt_id=attempt_id,
+                round_key=asked,
+                reason=error.message,
+            )
+        elif path == Route.SPEC_REWORK:
+            return self._gate_failed(state, stage)
+        elif path in {Route.RUNTIME_RETRY, Route.RECONCILE}:
+            outcome = SpecOutcome(
+                kind="halted", attempt_id=attempt_id, reason=reason, route=path
+            )
+        else:
+            return self._halt(state, reason, path)
+        return {"outcome": outcome}
 
     def _enter(self, state, stage: Stage) -> dict | None:
         """Move to a stage only along the lifecycle path; only authorized rework may go back."""
@@ -380,7 +466,7 @@ class SpecGraph:
         self.s.move(UUID(run_id), UUID(spec_id), key, stage=stage)
         return None
 
-    def _halt(self, state, reason: str) -> dict:
+    def _halt(self, state, reason: str, path: Route | None = None) -> dict:
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
         attempt_id = state["attempt_id"]
         self.s.record(
@@ -395,10 +481,16 @@ class SpecGraph:
             spec_id=spec_id,
         )
         self.s.record(
-            run_id, "error.detected", attempt_id, {"reason": reason}, spec_id=spec_id
+            run_id,
+            "error.detected",
+            attempt_id,
+            {"reason": reason, **({"route": path} if path else {})},
+            spec_id=spec_id,
         )
         return {
-            "outcome": SpecOutcome(kind="halted", attempt_id=attempt_id, reason=reason)
+            "outcome": SpecOutcome(
+                kind="halted", attempt_id=attempt_id, reason=reason, route=path
+            )
         }
 
     def _failed(self, run_id: UUID, attempt: SpecAttemptState) -> SpecOutcome:
@@ -406,10 +498,12 @@ class SpecGraph:
             event = self.s.ledger.find(
                 run_id, "error.detected", str(attempt.attempt_id)
             )
+            assert event is not None  # a technical failure is always recorded with it
             return SpecOutcome(
                 kind="halted",
                 attempt_id=attempt.attempt_id,
-                reason=event.data["reason"],
+                reason=str(event.data["reason"]),
+                route=str(event.data["route"]) if "route" in event.data else None,
             )
         return SpecOutcome(
             kind="exhausted",
@@ -555,7 +649,13 @@ class SpecGraph:
             },
         )
         if report.error:
-            return self._halt(state, f"tests could not run: {report.error.message}")
+            return self._stop(
+                state,
+                report.error,
+                f"tests could not run: {report.error.message}",
+                "tests",
+                f"{attempt_id}:tests:{report.error.code}",
+            )
         try:
             test = self._test_evidence(
                 LedgerEvidenceIndex(self.s.ledger, run_id), report.result_ref
@@ -587,8 +687,7 @@ class SpecGraph:
             {"attempt_id": attempt_id},
             spec_id=spec_id,
         )
-        if spec.parent_spec_id is not None:
-            self.s.move(run_id, spec_id, f"{attempt_id}:ready", status=Status.COMPLETED)
+        self._finish_child(run_id, spec_id, UUID(attempt_id))
         return {"outcome": SpecOutcome(kind="validated", attempt_id=attempt_id)}
 
     def _test_evidence(self, index: LedgerEvidenceIndex, ref) -> TestEvidence:
@@ -613,6 +712,27 @@ class SpecGraph:
             run.executions[str(found[-1].identity.execution_id)].result_ref
             if found
             else None
+        )
+
+    def _rebuilt_after_review(self, run_id: UUID, attempt_id: UUID, review_ref: str):
+        """SG06: a Builder that ran again after the review makes the reviewed commit stale.
+
+        One attempt owns one build; new work after approval needs a new attempt, whose
+        evidence is bound to its own commit.
+        """
+        task = str(derive(run_id, "task", f"{attempt_id}:{Role.BUILDER.value}"))
+        events = self.s.ledger.events(run_id)
+        reviewed = next(
+            event.sequence
+            for event in events
+            if event.type == "agent.completed"
+            and event.data["result_ref"] == review_ref
+        )
+        return any(
+            event.type == "agent.started"
+            and event.data["task_id"] == task
+            and event.sequence > reviewed
+            for event in events
         )
 
     def _identity(self, run, spec_id, attempt_id) -> AttemptIdentity:
@@ -685,6 +805,10 @@ class SpecGraph:
         }
         if not refs[EvidenceKind.REVIEW]:
             raise EvidenceError("Independent review is required")
+        if self._rebuilt_after_review(
+            run_id, attempt_id, str(refs[EvidenceKind.REVIEW])
+        ):
+            raise EvidenceError("The implementation changed after it was reviewed")
         identity = self._identity(run, spec_id, attempt_id)
         rework = attempt.permit != "initial"
         request = SpecExecutionRequest(
