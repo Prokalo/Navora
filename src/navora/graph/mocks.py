@@ -24,6 +24,7 @@ parent itself). `targeted` entries are `{stage, failure|failed, round, reproduce
 from collections import defaultdict
 from uuid import uuid4
 
+from navora.contracts.agent import PlannerInput
 from navora.contracts.evidence import TestStatus
 from navora.contracts.state import Role
 from navora.graph import workflow_tools as ops
@@ -459,28 +460,39 @@ class MockModel:
             ]
         return output
 
-    def _children(self, request) -> list[dict]:
+    def _children(self, request, payload: PlannerInput) -> list[dict]:
         """Each child states its own acceptance criteria and, by default, covers every key (O-07)."""
         assert self.world.ledger is not None
         intake = self.world.ledger.state(request.run_id).intake
+        # The pre-boundary Master caller supplies no keys. Its offline decomposition
+        # fixtures still need intake coverage when running this track independently.
         keys = {
-            "requirement_keys": [
-                item.key
-                for item in getattr(intake, "requirements", ())
-                if hasattr(item, "key")
-            ],
-            "criterion_keys": [
-                item.key
-                for item in getattr(intake, "acceptance_criteria", ())
-                if hasattr(item, "key")
-            ],
+            "requirement_keys": list(payload.requirement_keys),
+            "criterion_keys": list(payload.criterion_keys),
         }
+        if not any(keys.values()):
+            keys = {
+                name: [
+                    item.key
+                    for item in getattr(intake, field, ())
+                    if hasattr(item, "key")
+                ]
+                for name, field in (
+                    ("requirement_keys", "requirements"),
+                    ("criterion_keys", "acceptance_criteria"),
+                )
+            }
         return [
             {"acceptance_criteria": [f"{child['key']} works"], **keys, **child}
             for child in self.world.children
         ]
 
     def _planner(self, request, label):
+        payload = PlannerInput.model_validate_json(
+            next(
+                item.content for item in request.context if item.ref == "specification"
+            )
+        )
         return {
             "steps": [
                 {
@@ -488,10 +500,12 @@ class MockModel:
                     "task_name": "implement",
                     "objective": "implement",
                     "success_criteria": ["done"],
+                    "requirement_keys": list(payload.requirement_keys),
+                    "criterion_keys": list(payload.criterion_keys),
                 }
             ],
             "success_criteria": ["done"],
-            "children": self._children(request),
+            "children": self._children(request, payload),
         }
 
     def _builder(self, request, label):

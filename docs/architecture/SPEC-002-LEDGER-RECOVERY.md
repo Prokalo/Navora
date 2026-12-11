@@ -210,3 +210,16 @@ These do not record which repository and workspace they were allowed to touch.
   HUMAN_APPROVAL to DEPLOY for a merged change (D10). `RUNTIME_RECOVERY` allows an L3
   parent to re-enter INTEGRATE from a later stage without a retry reservation.
   `FAIL_CLOSED` is the cause that blocks. `validate_stage` takes `renewal=`.
+
+## Agent invocation evidence (SPEC-002.6)
+
+New Agent starts record the trusted invocation binding and a fingerprint of the
+scoped input. Graph entry, cache reuse and graph return validate the binding
+against the run's pinned configuration and the selected attempt when supplied.
+The Agent graph has no persisted channel checkpoint. Its channel serializer
+redacts the versioned view when a caller needs to export it.
+
+Historical Agent events still replay. A cached or unfinished invocation with no
+recorded binding produces an `invocation_unverifiable` failure on the existing
+reconciliation route. Projection rebuild preserves the original evidence and
+cannot recover a missing invocation binding.

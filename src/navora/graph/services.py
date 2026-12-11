@@ -5,8 +5,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from navora.contracts.agent import AgentInput, AgentResult, RoleInput, Workspace
+from navora.contracts.agent import (
+    AgentInput,
+    AgentResult,
+    BuilderInput,
+    OrchestratorInput,
+    PlannerInput,
+    ResearcherInput,
+    RoleInput,
+    Workspace,
+)
 from navora.contracts.execution import IntegrationAttemptState, integration_attempt_id
+from navora.contracts.handoffs import InvocationBinding
 from navora.contracts.identity import ExecutionIdentity
 from navora.contracts.lifecycle import (
     Cause,
@@ -64,57 +74,54 @@ class Services:
     ) -> AgentResult:
         """Invoke a role at a stable logical position, asking again only once a clarification arrives."""
         state = self.state(run_id)
-        question = 0
-        while True:
-            previous = state.results.get(
-                str(derive(run_id, "execution", key, question))
+        assert state.run is not None
+        spec = state.specs.get(str(spec_id))
+        workspace = self.workspaces / str(spec_id)
+        for question in range(len(clarifications) + 1):
+            scoped_payload = payload
+            answers = clarifications[:question]
+            if answers and isinstance(
+                payload, (OrchestratorInput, ResearcherInput, PlannerInput)
+            ):
+                scoped_payload = payload.model_copy(
+                    update={"constraints": (*payload.constraints, *answers)}
+                )
+            elif answers and isinstance(payload, BuilderInput):
+                scoped_payload = payload.model_copy(
+                    update={"relevant_context": (*payload.relevant_context, *answers)}
+                )
+            identity = ExecutionIdentity(
+                project_id=state.run.project_id,
+                run_id=run_id,
+                spec_id=spec_id,
+                parent_spec_id=spec.parent_spec_id if spec else None,
+                task_id=derive(run_id, "task", key),
+                agent_id=derive("agent", role),
+                execution_id=derive(run_id, "execution", key, question),
+            )
+            result = self.agents.run(
+                AgentInput(
+                    identity=identity,
+                    role=role,
+                    payload=scoped_payload,
+                    workspace=Workspace(path=workspace),
+                ),
+                binding=InvocationBinding(
+                    identity=identity,
+                    role=role,
+                    config_ref=state.pinned_config_ref(),
+                    attempt_id=attempt_id,
+                ),
+                task_name=f"{role.value}: {spec.spec_name if spec else 'intake'}",
+                stage=stage,
+                diagnosis_id=diagnosis_id,
             )
             if (
-                previous is None
-                or previous.error is None
-                or previous.error.kind != ErrorCategory.MISSING_INFORMATION
-                or question >= len(clarifications)
+                result.error is None
+                or result.error.kind != ErrorCategory.MISSING_INFORMATION
             ):
-                break
-            question += 1
-        spec = state.specs.get(str(spec_id))
-        if clarifications and question and "constraints" in type(payload).model_fields:
-            payload = payload.model_copy(
-                update={"constraints": (*payload.constraints, *clarifications)}
-            )
-        elif (
-            clarifications
-            and question
-            and "relevant_context" in type(payload).model_fields
-        ):
-            payload = payload.model_copy(
-                update={
-                    "relevant_context": (*payload.relevant_context, *clarifications)
-                }
-            )
-        identity = ExecutionIdentity(
-            project_id=state.run.project_id,
-            run_id=run_id,
-            spec_id=spec_id,
-            parent_spec_id=spec.parent_spec_id if spec else None,
-            task_id=derive(run_id, "task", key),
-            agent_id=derive("agent", role),
-            execution_id=derive(run_id, "execution", key, question),
-        )
-        workspace = self.workspaces / str(spec_id)
-        workspace.mkdir(parents=True, exist_ok=True)
-        request = AgentInput(
-            identity=identity,
-            role=role,
-            payload=payload,
-            workspace=Workspace(path=workspace),
-        )
-        return self.agents.run(
-            request,
-            task_name=f"{role.value}: {spec.spec_name if spec else 'intake'}",
-            stage=stage,
-            diagnosis_id=diagnosis_id,
-        )
+                return result
+        return result
 
     def operation(
         self,
