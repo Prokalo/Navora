@@ -16,7 +16,8 @@ deferred work.
 
 - Read the relevant spec and check the active code path before changing workflow
   behavior. Local specs live under `specs/` when present. The tracked roadmap and
-  closeout notes in `docs/architecture/` describe implementation status.
+  closeout notes in `docs/architecture/` and `graphify-out/GRAPH_REPORT.md` describe implementation status.
+  and codebase.
 - Follow the existing typed contracts in `src/navora/contracts/`, graph routing
   in `src/navora/graph/`, SQLite ledger in `src/navora/ledger/`, and tool authority
   checks in `src/navora/tools/`. Keep changes focused and reuse existing models,
