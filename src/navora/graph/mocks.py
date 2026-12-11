@@ -3,11 +3,14 @@
 Scripts are FIFO lists under a key; an empty script means success. Keys use
 specification names, e.g. `review:api`, `tests:ui`, `integration:db`, `ci`.
 
-`diagnose` holds one fixture per diagnostic round. A fixture is bound to the investigation
-(so to the recorded failure) and round that first asks, and every collector, recheck and
-targeted test of that round answers from it: `failures`/`conflicts` (owner names),
+`diagnose` holds one fixture per diagnostic round. A fixture may name the recorded failure
+it describes (`failure`: its failure_id, `stage`); only that failure's investigation takes it.
+Once taken it is bound to that investigation and round, and every collector, recheck and
+targeted test of the round answers from it: `failures`/`conflicts` (owner names),
 `infrastructure`, `recheck` (what a second `get_failed_tests` observes) and `reproduces`
 (the scopes whose failure a targeted test reproduces; `[]` is the parent itself).
+`failures` observe the tests the recorded failure's runner report failed, unless `tests`
+names others: an observation that does not carry the failed test is not about that failure.
 """
 
 from collections import defaultdict
@@ -17,7 +20,7 @@ from navora.contracts.evidence import TestStatus
 from navora.contracts.state import Role
 from navora.graph import workflow_tools as ops
 from navora.graph.models import ModelRequest, ModelResponse, Usage
-from navora.identifiers import commit_id
+from navora.identifiers import commit_id, derive
 from navora.ledger.store import Ledger
 from navora.tools.contracts import NOT_EXECUTED
 
@@ -112,14 +115,55 @@ class MockWorld:
         )
         return (str(context.diagnosis_id), record.rounds) if record else None
 
+    def _failure(self, context) -> dict:
+        """The recorded integration failure this operation's investigation answers."""
+        assert self.ledger is not None
+        for item in self.ledger.events(context.run_id):
+            if (
+                item.type == "integration.failed"
+                and "failure_id" in item.data
+                and derive(context.run_id, "diagnosis", item.data["failure_id"])
+                == context.diagnosis_id
+            ):
+                return item.data
+        return {}
+
+    def _signature(self, context) -> list[str]:
+        """The tests the recorded failure's runner report failed."""
+        assert self.ledger is not None
+        tests: list[str] = []
+        for ref in self._failure(context).get("evidence_refs", ()):
+            report = self.ledger.evidence(str(ref))
+            if isinstance(report, dict) and "outcomes" in report:
+                tests += [
+                    item.test_id
+                    for item in ops.TestRunReport.model_validate(report).outcomes
+                    if item.status == TestStatus.FAILED
+                ]
+        return tests
+
     def _evidence(self, context) -> dict:
-        """The fixture of the asking investigation's round; outside one there is nothing to observe."""
+        """The fixture of the asking investigation's round; outside one there is nothing to observe.
+
+        A fixture that names another failure or stage is left for the investigation it describes.
+        """
         key = self._round(context)
         if key is None:
             return {}
         if key not in self.bound:
+            failure = self._failure(context)
             script = self.scripts["diagnose"]
-            self.bound[key] = script.pop(0) if script else {}
+            found = next(
+                (
+                    index
+                    for index, item in enumerate(script)
+                    if item.get("failure", failure.get("failure_id"))
+                    == failure.get("failure_id")
+                    and item.get("stage", failure.get("stage")) == failure.get("stage")
+                ),
+                None,
+            )
+            self.bound[key] = {} if found is None else script.pop(found)
         return self.bound[key]
 
     def _get_failed_tests(self, context, arguments, label):
@@ -128,13 +172,24 @@ class MockWorld:
             self.asked[key] += 1
         if key is not None and self.asked[key] > 1:  # the graph's recheck, same round
             evidence = evidence.get("recheck", evidence)
+        owners = list(evidence.get("failures", ()))
+        failed = evidence.get("tests", self._signature(context))
+        # Each failed test is observed, owned by the fixture's owner when it names one.
+        names = [
+            *failed,
+            *(f"test_{index}" for index in range(len(failed), len(owners))),
+        ]
         return ops.FailedTests(
             failures=tuple(
                 ops.Failure(
-                    test=f"test_{index}",
-                    owner_spec_ids=self.ids(context.run_id, owners),
+                    test=name,
+                    owner_spec_ids=(
+                        self.ids(context.run_id, owners[index])
+                        if index < len(owners)
+                        else ()
+                    ),
                 )
-                for index, owners in enumerate(evidence.get("failures", ()))
+                for index, name in enumerate(names)
             ),
             infrastructure=evidence.get("infrastructure", False),
         )

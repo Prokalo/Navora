@@ -175,19 +175,32 @@ def operations(r, name):
 def test_evidence_resolves_only_in_the_round_that_produced_it(tmp_path):
     r = rig(tmp_path, diagnose=[{"conflicts": [["db", "api"]]}])  # no earlier diagnosis
     r.run()
-    first = operations(r, "get_merge_conflicts")[0].result_ref  # round 1's conflict
+    # Round 4 (M7): a diagnostic reference is `digest@operation`, naming its producer.
+    op = operations(r, "get_merge_conflicts")[0]
+    first = f"{op.result_ref}@{op.operation_id}"  # round 1's conflict
     assert index(r, "k", 1).resolve(first) is not None
     assert index(r, "k", 2).resolve(first) is None
     assert index(r, "k", 1, commit="c2").resolve(first) is None
 
 
 def test_identical_payloads_resolve_to_their_own_producer(tmp_path):
+    # Round 4 (M7): the bytes repeat every round, but each producer's reference is its own.
     r = rig(tmp_path)  # no earlier diagnosis
     r.run()
     diffs = operations(r, "get_git_diff")
     assert len({op.result_ref for op in diffs}) == 1  # the same bytes every round
-    versions = [
-        index(r, "k", n).resolve(diffs[0].result_ref).version for n in (1, 2, 3)
-    ]
-    assert versions == [str(op.operation_id) for op in diffs]
-    assert index(r, "other", 1).resolve(diffs[0].result_ref) is None
+    refs = [f"{op.result_ref}@{op.operation_id}" for op in diffs]
+    assert len(set(refs)) == 3  # ... under three different references
+    for number, ref in enumerate(refs, 1):
+        record = index(r, "k", number).resolve(ref)
+        assert record is not None and record.version == str(
+            diffs[number - 1].operation_id
+        )
+        assert record.ref == ref
+        # The same bytes produced in another round never stand in for this round's reference.
+        for other in set(refs) - {ref}:
+            assert index(r, "k", number).resolve(other) is None
+    assert index(r, "other", 1).resolve(refs[0]) is None
+    assert (
+        index(r, "k", 1).resolve(diffs[0].result_ref) is None
+    )  # a bare digest names none
