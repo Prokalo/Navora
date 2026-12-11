@@ -63,8 +63,8 @@ jobs:
               content = re.sub(r"^[ \t]*[-*+] \[[ xX]\]", "", content, flags=re.MULTILINE)
               if not any(char.isalnum() for char in content):
                   errors.append(f"Fill in the '{name}' section from the PR template.")
-              elif name == "spec id" and not re.search(r"\bSPEC-[0-9]+(?:\.[0-9]+)*\b", content):
-                  errors.append("Include a spec ID such as SPEC-002.5 in the 'spec id' section.")
+              elif name == "spec id" and not re.search(r"\b(?:SPEC-[0-9]+(?:\.[0-9]+)*|N/A|NONE|CHORE)\b", content, re.IGNORECASE):
+                   errors.append("Include a spec ID such as SPEC-002.5 (or N/A if not tied to a spec) in the 'spec id' section.") 
 
           if errors:
               raise SystemExit("\n".join(errors))
