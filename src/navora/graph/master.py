@@ -21,6 +21,7 @@ from navora.contracts.evidence import (
     EvidenceError,
     EvidenceKind,
     check_delivery,
+    check_integration,
     validate_readiness,
 )
 from navora.contracts.execution import (
@@ -31,6 +32,7 @@ from navora.contracts.execution import (
     IntegrationCheckpoint,
     Route,
     SpecAttemptState,
+    ToolStatus,
     Trigger,
     classify,
     dependency_order,
@@ -56,6 +58,7 @@ from navora.contracts.state import (
 )
 from navora.graph.diagnostic import DiagnosticGraph
 from navora.graph.evidence_index import LedgerEvidenceIndex
+from navora.graph.recovery import unsettled
 from navora.graph.services import Services, TransitionRejected
 from navora.graph.spec import SpecGraph, SpecOutcome, rework_key
 from navora.identifiers import derive
@@ -70,6 +73,7 @@ NODES = (
     "parent_tests",
     "diagnose",
     "parent_rework",
+    "resume_spec",
     "deliver",
     "checks",
     "approval",
@@ -113,7 +117,9 @@ class MasterGraph:
                 name, lambda state: state["next"], [*NODES, END]
             )
         graph.add_edge(START, "orchestrate")
-        self.graph = graph.compile(checkpointer=checkpointer)
+        self.graph = graph.compile(
+            checkpointer=checkpointer, interrupt_before=["resume_spec"]
+        )
 
     def _node(self, name: str):
         method = getattr(self, f"_{name}")
@@ -217,6 +223,46 @@ class MasterGraph:
             clarifications=tuple(state.get("clarifications", {}).get(str(spec_id), ())),
         )
 
+    def _spec_boundary(
+        self, run_id: UUID, spec_id: UUID, outcome: SpecOutcome, resume: str
+    ) -> dict:
+        category = {
+            Route.DENY: ErrorCategory.AUTHORIZATION_DENIED,
+            Route.BLOCK: ErrorCategory.PERSISTENCE_FAILURE,
+            Route.RUNTIME_RETRY: ErrorCategory.TRANSIENT_FAILURE,
+            Route.RECONCILE: ErrorCategory.UNCERTAIN_SIDE_EFFECT,
+        }.get(outcome.route)
+        if category is None:
+            return self._stopped(spec_id, outcome, resume)
+        error = ExecutionError(
+            code=f"spec_{outcome.route}",
+            message=outcome.reason or f"Spec stopped at {outcome.route}",
+            kind=category,
+        )
+        if outcome.route == Route.RECONCILE:
+            key = f"unresolved:spec:{outcome.attempt_id}:{self.s.ledger.head(run_id)}"
+            self.s.record(
+                run_id,
+                "error.detected",
+                key,
+                {"code": error.code, "category": error.kind, "reason": error.message},
+                spec_id=spec_id,
+            )
+            self.s.run_status(
+                run_id, Status.PAUSED, key, error.message, cause=Cause.RECONCILIATION
+            )
+            return {"next": "resume_spec", "failure": {"resume": resume}}
+        blocked = outcome.route in {Route.DENY, Route.BLOCK}
+        update = self._halted(
+            error.message, Status.BLOCKED if blocked else Status.PAUSED, error
+        )
+        update["failure"]["spec_id"] = str(spec_id)
+        return update
+
+    def _resume_spec(self, run_id: UUID, state: MasterState) -> dict:
+        # The static interruption lets Runtime settle operations before re-entering Spec.
+        return {"next": state["failure"]["resume"]}
+
     def _stopped(self, spec_id: UUID, outcome: SpecOutcome, resume: str) -> dict:
         """Route an unvalidated specification outcome. An unknown outcome is never retried."""
         if outcome.kind not in {"needs_input", "exhausted"}:
@@ -242,7 +288,7 @@ class MasterGraph:
         root = self._root(run_id)
         outcome = self._run_spec(run_id, root, state)
         if outcome.kind != "validated":
-            return self._stopped(root, outcome, "execute")
+            return self._spec_boundary(run_id, root, outcome, "execute")
         return {
             "next": "deliver",
             "candidate": self.s.state(run_id)
@@ -451,6 +497,15 @@ class MasterGraph:
                 continue
             outcome = self._run_spec(run_id, child.spec_id, state)
             if outcome.kind != "validated":
+                if outcome.route in {
+                    Route.DENY,
+                    Route.BLOCK,
+                    Route.RUNTIME_RETRY,
+                    Route.RECONCILE,
+                }:
+                    return self._spec_boundary(
+                        run_id, child.spec_id, outcome, "children"
+                    )
                 finished = (
                     self.s.state(run_id).spec(child.spec_id).status == Status.COMPLETED
                 )
@@ -514,7 +569,11 @@ class MasterGraph:
         root = self._root(run_id)
         ordered = self._ordered_children(run_id)
         run = self.s.state(run_id)
-        if not all(run.ready(child.spec_id) for child in ordered):
+        if not all(
+            run.ready(child.spec_id)
+            and run.spec(child.spec_id).status == Status.COMPLETED
+            for child in ordered
+        ):
             return {"next": "children"}
         if self.s.policy.factory.tests is None:
             return self._unverifiable(
@@ -557,6 +616,16 @@ class MasterGraph:
             ):
                 break
             keep = step + 1
+        latest = run.current_integration(root)
+        # A discarded step cannot be replayed under the same attempt and operation keys.
+        if (
+            latest
+            and latest.status not in TERMINAL
+            and any(
+                item.attempt_id == latest.attempt_id for item in run.integrations[keep:]
+            )
+        ):
+            self.s.finish_integration(run_id, latest, Status.CANCELLED)
         # Incompatible checkpoints are dropped as a recorded fact before anything re-runs.
         self.s.invalidate_integration(
             run_id,
@@ -748,10 +817,14 @@ class MasterGraph:
         review = index.review_evidence(reviews[-1])
         test = index.test_evidence(tests[-1], self.s.policy)
         version = (spec_id, readiness.attempt_id, readiness.commit_sha)
-        if any(
-            (item.spec_id, item.attempt_id, item.commit_sha) != version
-            for item in (review, test)
-        ) or not (review.result.passed and test.passed):
+        if (
+            test.suite != "unit"
+            or any(
+                (item.spec_id, item.attempt_id, item.commit_sha) != version
+                for item in (review, test)
+            )
+            or not (review.result.passed and test.passed)
+        ):
             raise EvidenceError("Readiness evidence does not prove this ready version")
         return review, test
 
@@ -766,41 +839,93 @@ class MasterGraph:
         exactly this step: its base or predecessor, child version, attempt and commit.
         """
         head = previous.integrated_commit if previous else checkpoint.base_commit
-        if checkpoint.attempt_id is None or len(checkpoint.evidence_refs) != 2:
+        run = index.state
+        attempt = run.integration_attempts.get(str(checkpoint.attempt_id))
+        if (
+            attempt is None
+            or (attempt.parent_spec_id, attempt.base_commit)
+            != (checkpoint.parent_spec_id, checkpoint.base_commit)
+            or len(checkpoint.evidence_refs) != 2
+            or checkpoint.predecessor_ref != (previous and previous.integrated_commit)
+        ):
             return False
-        if checkpoint.predecessor_ref != (previous and previous.integrated_commit):
-            return False
+        child = checkpoint.children[-1]
         merge_ref, test_ref = checkpoint.evidence_refs
-        run = self.s.state(run_id)
-        # Merge results are content-addressed: a re-merge of the same step (e.g. after
-        # infrastructure recovery) shares the ref, so any recorded request may match.
-        asked = []
+        config = run.pinned_config_ref()
         try:
             test = index.test_evidence(test_ref, self.s.policy)
+            report = self.s.ledger.evidence(test_ref)
             merged = self.s.ledger.evidence(merge_ref)
-            for item in run.operations.values():
-                if (item.result_ref, item.name, item.spec_id) != (
-                    merge_ref,
-                    "merge_child",
-                    checkpoint.parent_spec_id,
-                ):
-                    continue
-                request = self.s.ledger.find(
-                    run_id, "tool.requested", str(item.operation_id)
-                )
-                if request is not None:
-                    asked.append(
-                        self.s.ledger.evidence(str(request.data["arguments_ref"]))
-                    )
-        except EvidenceError, IntegrityFailure:
-            return False
-        step = {"base_commit": head, "child_commit": checkpoint.children[-1].commit_sha}
-        return (
-            any(
-                isinstance(item, dict) and step.items() <= item.items()
-                for item in asked
+            if not isinstance(report, dict):
+                return False
+            test_request = self.s.ledger.find(
+                run_id, "tool.requested", str(report["operation_id"])
             )
-            and isinstance(merged, dict)
+            if test_request is None:
+                return False
+            key = str(test_request.data["call_id"])
+            # Both calls share the step key recorded by the checkpoint event.
+            prefix = f"{attempt.sequence}:{head}:{child.commit_sha}:"
+            if not key.startswith(prefix) or not key[len(prefix) :].isdecimal():
+                return False
+            recorded = self.s.ledger.find(
+                run_id,
+                "integration.checkpointed",
+                f"{key}:{checkpoint.integrated_commit}",
+            )
+            if (
+                recorded is None
+                or recorded.spec_id != checkpoint.parent_spec_id
+                or recorded.config_version != config
+                or IntegrationCheckpoint.model_validate(recorded.data["checkpoint"])
+                != checkpoint
+            ):
+                return False
+            for name, ref in (("merge_child", merge_ref), ("run_tests", test_ref)):
+                operation_id = derive(run_id, "tool", f"{name}:{key}")
+                operation = run.operations.get(str(operation_id))
+                request = self.s.ledger.find(
+                    run_id, "tool.requested", str(operation_id)
+                )
+                if (
+                    operation is None
+                    or operation.status != ToolStatus.COMPLETED
+                    or (operation.name, operation.spec_id, operation.result_ref)
+                    != (name, checkpoint.parent_spec_id, ref)
+                    or request is None
+                    or request.config_version != config
+                    or request.sequence >= recorded.sequence
+                    or request.data["call_id"] != key
+                ):
+                    return False
+                completed = self.s.ledger.find(
+                    run_id, "tool.completed", f"{operation_id}:{operation.revision - 1}"
+                )
+                if (
+                    completed is None
+                    or completed.operation_id != operation_id
+                    or completed.config_version != config
+                    or completed.data["result_ref"] != ref
+                    or not request.sequence < completed.sequence < recorded.sequence
+                ):
+                    return False
+                arguments = self.s.ledger.evidence(str(request.data["arguments_ref"]))
+                if name == "merge_child" and arguments != {
+                    "base_commit": head,
+                    "child_commit": child.commit_sha,
+                    "child_spec_id": str(child.spec_id),
+                }:
+                    return False
+                if name == "run_tests" and (
+                    request != test_request
+                    or not isinstance(arguments, dict)
+                    or arguments.get("subject") != run.spec(child.spec_id).spec_name
+                ):
+                    return False
+        except EvidenceError, IntegrityFailure, KeyError, TypeError, ValueError:
+            return False
+        return (
+            isinstance(merged, dict)
             and merged.get("merged") is True
             and merged.get("integrated_commit") == checkpoint.integrated_commit
             and (test.spec_id, test.attempt_id, test.commit_sha, test.suite)
@@ -810,7 +935,7 @@ class MasterGraph:
                 checkpoint.integrated_commit,
                 "integration",
             )
-            and test.config_ref == run.pinned_config_ref()
+            and test.config_ref == config
             and test.passed
         )
 
@@ -1086,7 +1211,7 @@ class MasterGraph:
         root = self._root(run_id)
         outcome = self._run_spec(run_id, root, state)
         if outcome.kind != "validated":
-            return self._stopped(root, outcome, "parent_rework")
+            return self._spec_boundary(run_id, root, outcome, "parent_rework")
         return {"next": "integrate"}
 
     # Delivery -------------------------------------------------------------
@@ -1129,22 +1254,32 @@ class MasterGraph:
                 checkpoint = found[-1]
                 position = run.integrations.index(checkpoint)
                 predecessor = run.integrations[position - 1] if position else None
-                # Every checkpoint up to the candidate must be proven by its own evidence.
-                if not all(
-                    self._checkpoint_verified(
-                        run_id,
-                        index,
-                        item,
-                        run.integrations[step - 1] if step else None,
-                    )
-                    for step, item in enumerate(run.integrations[: position + 1])
-                ):
-                    raise EvidenceError("A checkpoint's evidence does not verify")
                 children = self._ordered_children(run_id)
+                child_readiness = {
+                    item.spec_id: run.readiness[str(item.spec_id)] for item in children
+                }
                 for item in children:
+                    if run.spec(item.spec_id).status != Status.COMPLETED:
+                        raise EvidenceError("A required child has not completed")
                     self._ready_evidence(
-                        index, item.spec_id, run.readiness[str(item.spec_id)]
+                        index, item.spec_id, child_readiness[item.spec_id]
                     )
+                if checkpoint.base_commit != self._pinned_base(run_id):
+                    raise EvidenceError(
+                        "The candidate is no longer on the current base"
+                    )
+                previous = None
+                for item in run.integrations[: position + 1]:
+                    check_integration(
+                        item,
+                        parent=spec,
+                        children=children,
+                        readiness=child_readiness,
+                        predecessor=previous,
+                    )
+                    if not self._checkpoint_verified(run_id, index, item, previous):
+                        raise EvidenceError("A checkpoint's evidence does not verify")
+                    previous = item
                 # shortcut: the integration attempt stands in for the parent's attempt record.
                 finished = SpecAttemptState(
                     attempt_id=attempt.attempt_id,
@@ -1356,15 +1491,37 @@ class MasterGraph:
     def _still_eligible(
         self, run_id: UUID, state: MasterState, name: str, key: str
     ) -> dict | None:
-        """Re-check the exact candidate before an effect is first dispatched, on every entry.
-
-        An effect already requested is left to the engine to reconcile, never re-gated.
-        """
-        if (
-            str(derive(run_id, "tool", f"{name}:{key}"))
-            in self.s.state(run_id).operations
-        ):
-            return None
+        """Settle uncertainty without dispatch, then gate any possible new effect."""
+        operation_id = derive(run_id, "tool", f"{name}:{key}")
+        operation = self.s.state(run_id).operations.get(str(operation_id))
+        if operation is not None:
+            status = (
+                self.s.engine.settle(run_id, operation_id)
+                if unsettled(operation)
+                else operation.status
+            )
+            if status in {
+                ToolStatus.RUNNING,
+                ToolStatus.VALIDATING,
+                ToolStatus.RECONCILING,
+                ToolStatus.PAUSED,
+            }:
+                return self._halted(
+                    f"reconciliation required: {name}",
+                    Status.PAUSED,
+                    ExecutionError(
+                        code="unresolved_effect",
+                        message=f"The {name} effect could not be verified",
+                        kind=ErrorCategory.UNCERTAIN_SIDE_EFFECT,
+                        operation_id=operation_id,
+                    ),
+                )
+            if status not in {
+                ToolStatus.REQUESTED,
+                ToolStatus.AUTHORIZED,
+                ToolStatus.RETRYING,
+            }:
+                return None
         if error := self._eligibility(run_id, state):
             return self._operation_failed(
                 run_id, error, f"{name} eligibility", "halt", state
@@ -1409,6 +1566,10 @@ class MasterGraph:
                     "next": "rework",
                     "failure": {"stage": "delivery", "candidate": candidate},
                 }
+        if stop := self._still_eligible(
+            run_id, state, "merge_pull_request", str(approval)
+        ):
+            return stop
         merge = self.s.operation(
             run_id,
             root,
@@ -1700,7 +1861,7 @@ class MasterGraph:
                     if name in failure
                 },
             },
-            spec_id=root,
+            spec_id=UUID(failure["spec_id"]) if "spec_id" in failure else root,
         )
         status = Status(failure["status"])
         cause = Cause.FAIL_CLOSED if status == Status.BLOCKED else Cause.INTERVENTION
