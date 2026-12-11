@@ -220,3 +220,31 @@ def test_a_leaf_cannot_be_ready_on_another_suites_report(suite):
     arguments["test"] = b.tests(arguments["identity"], arguments["index"], suite=suite)
     with pytest.raises(EvidenceError, match="unit suite"):
         validate_readiness(**arguments)
+
+
+def test_a_runtime_engine_refuses_tool_pins_the_run_did_not_record(tmp_path):
+    factory = Factory(tmp_path)
+    outcome = factory.start()
+    run_id = outcome.run_id
+    policy = factory.runtime.ledger.state(run_id).config
+    same = type(factory.runtime.policy).model_validate(policy)
+    recorded = factory.runtime.ledger.find(run_id, "config.pinned", "config").data[
+        "tools"
+    ]
+    fewer = {name: pin for name, pin in recorded.items() if name != "run_tests"}
+    engine = factory.runtime.services(same, fewer).engine
+    head = factory.runtime.ledger.head(run_id)
+    result = engine.execute(
+        ToolContext(
+            run_id=run_id,
+            spec_id=factory.state(outcome).run.root_spec_id,
+            actor=Actor.CONTROLLER,
+            repository=factory.runtime.repository,
+            workflow_authorized=True,
+        ),
+        ToolCall(call_id="k", name="run_tests", arguments={}),
+        operation_key="pins",
+    )
+    assert result.status == ToolStatus.DENIED
+    assert result.error.code == "configuration_mismatch"
+    assert factory.runtime.ledger.head(run_id) == head

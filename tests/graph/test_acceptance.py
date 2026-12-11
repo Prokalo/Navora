@@ -101,7 +101,9 @@ def test_an_approval_cannot_be_spent_twice(tmp_path):
     waiting = factory.start()
     again = factory.reply(waiting)  # the approved merge fails and the work is redone
     assert again.pending.type == "APPROVAL"
-    services = factory.runtime.services(factory.runtime.pinned_policy(again.run_id))
+    services = factory.runtime.run_services(
+        again.run_id
+    )  # the run's own policy and tool pins
     state = factory.state(again)
     spent = state.decisions[str(waiting.pending.decision_id)]
     result = services.operation(
@@ -122,7 +124,9 @@ def test_an_approval_cannot_be_spent_twice(tmp_path):
 def test_diagnostic_tests_need_an_open_investigation(tmp_path):
     factory = Factory(tmp_path)
     waiting = factory.start()
-    services = factory.runtime.services(factory.runtime.pinned_policy(waiting.run_id))
+    services = factory.runtime.run_services(
+        waiting.run_id
+    )  # the run's own policy and tool pins
     result = services.operation(
         waiting.run_id,
         factory.spec(waiting, "root").spec_id,

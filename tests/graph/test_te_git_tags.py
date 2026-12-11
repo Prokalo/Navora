@@ -148,5 +148,7 @@ def test_ac14_subprocess_deadline_respects_the_quiet_limit(tmp_path, monkeypatch
         actor=Actor.BUILDER,
         repository=runtime.repository,
     )
-    run(runtime.services(runtime.policy).engine, context, "fetch_git_tags")
+    run(
+        runtime.run_services(run_id).engine, context, "fetch_git_tags"
+    )  # the run's own pins
     assert deadlines and all(item is not None and item <= 30 for item in deadlines)

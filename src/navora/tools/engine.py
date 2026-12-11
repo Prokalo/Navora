@@ -245,6 +245,7 @@ class ToolEngine:
         `bound` (set by `Runtime`) requires each run's pinned configuration to be this policy.
         """
         self.monotonic, self.alert, self.bound = monotonic, alert, bound
+        self.pins = pins
         self.ledger, self.policy = ledger, policy
         chosen = {item.name for item in policy.tools.versions}
         self.registry = registry.freeze(
@@ -263,6 +264,14 @@ class ToolEngine:
         self.repository = Path(repository).resolve() if repository is not None else None
         self.workspaces = Path(workspaces).resolve() if workspaces is not None else None
 
+    def _matches_pin(self, run_id: UUID, version: str) -> bool:
+        """A bound engine runs a run only under its pinned policy and pinned tool versions."""
+        recorded = self.ledger.find(run_id, "config.pinned", "config")
+        tools = recorded.data.get("tools") if recorded else None
+        return version == self.policy.version and (
+            tools if isinstance(tools, dict) else None
+        ) == (self.pins or None)
+
     def execute(
         self, context: ToolContext, call: ToolCall, *, operation_key: str
     ) -> ToolResult:
@@ -272,7 +281,7 @@ class ToolEngine:
             raise PersistenceFailure("Unknown run")
         operation_id = derive(context.run_id, "tool", operation_key)
         if state.config_version is None or (
-            self.bound and state.config_version != self.policy.version
+            self.bound and not self._matches_pin(context.run_id, state.config_version)
         ):  # decision 4: nothing recorded, nothing run
             return ToolResult(
                 operation_id=operation_id,
@@ -449,7 +458,7 @@ class ToolEngine:
         pinned = self.ledger.state(
             run_id
         ).pinned_config_ref()  # decision 4; raises, records nothing
-        if self.bound and pinned != self.policy.version:
+        if self.bound and not self._matches_pin(run_id, pinned):
             raise ConfigurationError(_MISMATCHED.message)
         with self._claim(operation_id) as held:
             operation = self.ledger.state(run_id).operations[str(operation_id)]

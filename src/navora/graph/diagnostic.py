@@ -193,19 +193,19 @@ def analyze(
     Ownership is checked first: a signature never outweighs a failure someone owns, and a
     recorded merge conflict is a repository fact, never an infrastructure fault.
     """
-    owners = [
-        item
-        for item in (
-            *(item.owner_spec_ids for item in tests.failures),
-            *(item.spec_ids for item in conflicts.conflicts),
-        )
-        if item  # a failure nobody owns attributes nothing
+    every = [
+        *(item.owner_spec_ids for item in tests.failures),
+        *(item.spec_ids for item in conflicts.conflicts),
     ]
+    owners = [
+        item for item in every if item
+    ]  # a failure nobody owns attributes nothing
     if tests.infrastructure:
         if owners or merge_conflict:
             return FailureOrigin.UNKNOWN, (), CONTRADICTED
         return FailureOrigin.INFRASTRUCTURE, (), "Infrastructure failure signature"
-    if not owners or any(len(set(item)) != 1 for item in owners):
+    if not every or len(owners) != len(every) or any(len(set(i)) != 1 for i in owners):
+        # one unowned failure leaves the attribution of the whole run ambiguous
         return FailureOrigin.UNKNOWN, (), "Ownership evidence is absent or ambiguous"
     implicated = {item[0] for item in owners}
     if implicated == {parent_id}:

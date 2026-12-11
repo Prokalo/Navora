@@ -302,3 +302,32 @@ def test_a_discarded_checkpoint_on_an_open_attempt_gets_a_new_attempt(
     (invalidated,) = factory.events(ready, "integration.invalidated")
     assert invalidated.data["keep"] == 0
     assert factory.finish(ready).status == Status.COMPLETED
+
+
+def test_checkpoint_rejects_an_interface_test_recorded_before_its_merge(
+    tmp_path, monkeypatch
+):
+    """Review 3: the interface test must be requested after the merge it tests completed."""
+    factory, waiting, _ = at_approval(tmp_path)
+    master = graph(factory, waiting)
+    run_id = waiting.run_id
+    checkpoint = factory.state(waiting).integrations[0]
+    index = LedgerEvidenceIndex(master.s.ledger, run_id)
+    assert master._checkpoint_verified(run_id, index, checkpoint, None)
+    find = Ledger.find
+
+    def early_test(self, rid, kind, key):
+        event = find(self, rid, kind, key)
+        if (
+            kind == "tool.requested"
+            and event is not None
+            and event.data.get("call_id", "").count(":") >= 3
+            and "run_tests" in str(event.data.get("name", "run_tests"))
+        ):
+            op = self.state(rid).operations.get(str(event.operation_id))
+            if op is not None and op.name == "run_tests":
+                return event.model_copy(update={"sequence": 0})
+        return event
+
+    monkeypatch.setattr(Ledger, "find", early_test)
+    assert not master._checkpoint_verified(run_id, index, checkpoint, None)

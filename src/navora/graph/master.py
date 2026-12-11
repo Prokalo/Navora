@@ -881,6 +881,7 @@ class MasterGraph:
                 != checkpoint
             ):
                 return False
+            sequences: dict[str, tuple[int, int]] = {}
             for name, ref in (("merge_child", merge_ref), ("run_tests", test_ref)):
                 operation_id = derive(run_id, "tool", f"{name}:{key}")
                 operation = run.operations.get(str(operation_id))
@@ -909,6 +910,7 @@ class MasterGraph:
                     or not request.sequence < completed.sequence < recorded.sequence
                 ):
                     return False
+                sequences[name] = (request.sequence, completed.sequence)
                 arguments = self.s.ledger.evidence(str(request.data["arguments_ref"]))
                 if name == "merge_child" and arguments != {
                     "base_commit": head,
@@ -922,6 +924,8 @@ class MasterGraph:
                     or arguments.get("subject") != run.spec(child.spec_id).spec_name
                 ):
                     return False
+            if sequences["merge_child"][1] >= sequences["run_tests"][0]:
+                return False  # the interface test must follow the merge it tests
         except EvidenceError, IntegrityFailure, KeyError, TypeError, ValueError:
             return False
         return (

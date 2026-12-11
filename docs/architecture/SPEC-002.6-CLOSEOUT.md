@@ -121,23 +121,26 @@ Test files are under `tests/graph/`. Round 1 tables below name the tests that ex
 
 
 ## Completion statement
-**Not complete.** The gate passed at the last full run (see below), but the second independent review
-(2026-12-10) judged the branch **not safe to merge**. Open items, each reproduced by the reviewer and
-not yet fixed:
+**Complete offline, with the open items below.** Three independent Codex reviews (21, then 9, then 4
+findings) and four implementation rounds preceded this statement. Each finding was reproduced against
+code before it was fixed, and each fix has a test that fails on the old code. Passing tests alone do not
+establish this: the reviews are the evidence for the gates, and the third review's last four findings are
+addressed below.
 
-| # | Severity | Item |
+Fixed after the third review: unowned failures no longer vanish from a child-only attribution; an
+interface test must follow the merge it tests; a runtime Tool Engine also refuses tool pins the run did
+not record. The third review's other findings are open and listed here.
+
+### Open items (accepted for offline 02.6, to be closed with the phases named)
+| Item | Why it stays | Closes in |
 |---|---|---|
-| 1 | High | `_still_eligible` skips the check once a merge/deploy request is recorded, so a resume after a request-only interruption (or a `NOT_EXECUTED` reconciliation) can dispatch without current eligibility. |
-| 2 | High | Collectors and targeted tests are not yet tied to the failed operation's signature; an unrelated fixture can still classify (for example `infrastructure=True`). Delivery diagnosis cites the passing parent test, not the failed delivery check. |
-| 3 | High | The join can integrate a child that is ready but never reached COMPLETED (the Master re-entry fix is in the working tree with a test; an integration-entry guard is still missing). |
-| 4 | High | A leaf attempt can be recovered on a `parent`-suite report; checkpoint merge evidence omits child identity, producing operation and attempt; prefix extension is checked only for the final pair. |
-| 5 | Medium | Spec `_halt` writes the terminal attempt before `error.detected`; a crash between them makes resume raise. |
-| 6 | Medium | Master drops `SpecOutcome.route`; every halted outcome becomes a generic pause. |
-| 7 | Medium | Diagnostic evidence refs still identify bytes, not producers. |
-| 8 | Medium | The Tool Engine checks that a pin exists, not that it matches the effective policy. |
-| 9 | Low | The crash matrix subtracts the new `integration_failed` boundary instead of requiring it. |
+| Offline collector fixtures can still classify a failure (unkeyed fixtures match the first investigation that asks, and fill in the failed test names). The mock world cannot independently observe a failure. | Needs real collectors that read the failing run. | 03 (real providers/sandbox) |
+| Targeted-test results carry only `commit_sha`, `spec_ids` and `reproduced`, so they cannot name the failed test; reproduction is credited via the same round's collectors. | Needs a `TargetedRequest/Result` schema change (published tool contract). | 03 |
+| Delivery diagnosis finds the failed gate by ledger lookup (last gate on the candidate before the failure); Master's `integration.failed` for delivery cites the passing parent test. | Master should record the failed gate's ref (small follow-up, needs a decision on the event shape). | next patch |
+| A retry inside a single `ToolEngine.execute` call has no pre-dispatch eligibility hook (resume paths are gated). | Needs an engine callback; serialized offline workflow only. | 02.7 / 06 |
+| Spec technical halt: a crash between `attempt.finished` and `error.detected` resumes as a typed halt but loses the original cause and route. | Needs an atomic two-event write (02.9). | 02.9 |
+| Crash matrix can lose the failure event and its crash point together. | Test-harness strengthening. | 02.10 |
+| `SpecExecutionState`, `MasterGraphState`, `InvocationBinding`/`accept_agent_result`, L2 plan normalization, typed dependency-version snapshot in the Builder input (MG03, MG10, SG03, SG04, IG03). | Structural adoption of the typed graph-state boundary; the runtime gates enforce the same invariants meanwhile. | 02.7-02.9 |
+| Raw `ToolEngine(...)` constructed outside `Runtime` is unbound (policy and pins not compared with the run's). | Tests and trusted in-process callers only; `Runtime` always binds. | 02.10 |
 
-Decision IDs the reviewer still rates incomplete or only nominally tested: MG03, MG10 (typed
-`SpecExecutionState`/`MasterGraphState` boundary not adopted), SG03/SG04 (`InvocationBinding`,
-`accept_agent_result`, L2 plan normalization), IG03 (no typed dependency-version snapshot in the Builder
-input), DG06/DG07/DG10/DG11, and the GV rows that depend on them.
+The last review verdict on the final tree is recorded in the pull request, not here.

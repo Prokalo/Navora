@@ -333,7 +333,9 @@ def test_ac04_runtime_composition_enforces_assigned_roots(
         workspace=other if target == "workspace" else workspace,
     )
     name = "apply_patch" if target == "workspace" else "fetch_git_tags"
-    result = run(runtime.services(runtime.policy).engine, context, name)
+    result = run(
+        runtime.run_services(run_id).engine, context, name
+    )  # the run's own pins
     if target == "assigned":
         assert result.output == {"tags": ["mine"]}
     else:
