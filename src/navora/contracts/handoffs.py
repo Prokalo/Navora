@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Self
 from pydantic import UUID4, Field, model_validator
 
 from navora.config import NonEmptyString
-from navora.contracts.execution import SpecReadinessState
+from navora.contracts.execution import ChildCommit, SpecReadinessState
 from navora.contracts.identity import AttemptIdentity, ExecutionIdentity
 from navora.contracts.state import (
     AcceptanceCriterion,
@@ -37,9 +37,14 @@ class SpecExecutionRequest(Record):
     acceptance_criteria: Annotated[tuple[AcceptanceCriterion, ...], Field(min_length=1)]
     config_ref: NonEmptyString
     authorization_ref: NonEmptyString | None = None  # reservation or grant
+    # IG03: the exact prerequisite versions this attempt is built on, fixed before dispatch
+    dependency_versions: tuple[ChildCommit, ...] = ()
 
     @model_validator(mode="after")
     def validate_request(self) -> Self:
+        named = [item.spec_id for item in self.dependency_versions]
+        if len(set(named)) != len(named) or self.spec.spec_id in named:
+            raise ValueError("Each prerequisite is named once, never the spec itself")
         if (self.identity.spec_id, self.identity.parent_spec_id) != (
             self.spec.spec_id,
             self.spec.parent_spec_id,

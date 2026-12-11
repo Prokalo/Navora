@@ -310,6 +310,14 @@ class DiagnosticGraph:
             record is not None and record.report and bound is None
         ):  # a pre-binding verdict cannot show which failure it answered
             raise ValueError("This investigation belongs to another failure")
+        # MG10: the investigation enters as a valid `DiagnosticGraphState` of this request.
+        validate_channels(
+            DiagnosticGraphState,
+            {
+                "request": request,
+                "budget": self._budget(request, record.rounds if record else 0),
+            },
+        )
         state = self.graph.invoke(
             {
                 "run_id": str(run_id),
@@ -326,11 +334,78 @@ class DiagnosticGraph:
         )
         return state["report"]
 
+    def _budget(self, request: DiagnosticRequest, consumed: int) -> RetryBudgetState:
+        return RetryBudgetState(
+            kind=BudgetKind.DIAGNOSTIC,
+            scope_kind=ScopeKind.DIAGNOSIS,
+            scope_id=request.diagnosis_id,
+            limit=self.s.policy.factory.retries.diagnostic_rounds,
+            consumed=consumed,
+        )
+
+    def _cached(self, state: DiagnosticState, report: DiagnosticResult) -> dict:
+        """MG03: a recorded verdict is accepted again before it is returned.
+
+        It must still answer the recorded failure this request names, with the rounds it
+        recorded and evidence that resolves now. Anything unprovable is unresolved.
+        """
+        if report.parent_attempt_id is None:
+            return {"report": report}  # recorded as unresolved: it answers nothing
+        run_id = UUID(state["run_id"])
+        concluded = self.s.ledger.find(
+            run_id, "diagnosis.concluded", state["diagnosis_id"]
+        )
+        failure = self._failure(state)
+        signature = (
+            None if isinstance(failure, str) else self._signature(state, failure)
+        )
+        why = failure if isinstance(failure, str) else signature
+        try:
+            recorded = concluded.data.get("rounds") if concluded else None
+            rounds = tuple(
+                DiagnosticRound.model_validate(item)
+                for item in (recorded if isinstance(recorded, list) else ())
+            )
+        except ValidationError:
+            rounds, why = (), "The recorded rounds are unreadable"
+        if not isinstance(why, str):
+            assert isinstance(signature, Signature)
+            accepted = accept_diagnostic_result(
+                report,
+                request=state["request"],
+                known_children=frozenset(UUID(i) for i in self._children(state)),
+                rounds=rounds,
+                index=self._evidence(
+                    {**state, "round": report.round_count or 0, "signature": signature}
+                ),
+                round_limit=self.s.policy.factory.retries.diagnostic_rounds,
+            )
+            if not isinstance(accepted, FailureIntent):
+                return {"report": accepted}
+            why = accepted.error.message
+        # Not recorded again: the verdict stays in the ledger, it is only not trusted.
+        return {
+            "report": report.model_copy(
+                update={
+                    "origin": FailureOrigin.UNKNOWN,
+                    "root_cause": f"The recorded attribution no longer verifies: {why}",
+                    "affected_spec_ids": (),
+                    "unaffected_spec_ids": tuple(
+                        UUID(i) for i in self._children(state)
+                    ),
+                    "unaffected_complete": True,
+                    "evidence_refs": (),
+                    "recommended_action": ACTION_FOR_ORIGIN[FailureOrigin.UNKNOWN],
+                    "verified": False,
+                }
+            )
+        }
+
     def _open(self, state: DiagnosticState) -> dict:
         run_id = UUID(state["run_id"])
         record = self.s.state(run_id).diagnoses.get(state["diagnosis_id"])
         if record is not None and record.report:
-            return {"report": record.report}
+            return self._cached(state, record.report)
         if record is None:
             self.s.record(
                 run_id,
@@ -371,9 +446,11 @@ class DiagnosticGraph:
         run_id = UUID(state["run_id"])
         run, candidate = self.s.state(run_id), state["commit_sha"]
         tests, checks = set(), []
-        for ref in failure.data.get("evidence_refs") or ():
+        refs = failure.data.get("evidence_refs") or ()
+        for ref in refs:
+            digest, _, producer = str(ref).partition("@")
             try:
-                content = self.s.ledger.evidence(str(ref))
+                content = self.s.ledger.evidence(digest)
             except IntegrityFailure:
                 continue
             if not isinstance(content, dict):
@@ -391,56 +468,19 @@ class DiagnosticGraph:
                     if item.status == TestStatus.FAILED
                 }
             elif content.get("passed") is False:
-                checks += [
-                    cite(item.operation_id, str(ref))
-                    for item in run.operations.values()
-                    if item.name in CHECKS and item.result_ref == ref
-                ]
-        if state["failure_stage"] == "delivery" and not checks:
-            # shortcut: Master records the passing parent test as a delivery failure's evidence,
-            # so the failed gate is the last one on this candidate before the event. A gate that
-            # passed contradicts the failure; no gate result at all is an operation that errored
-            # (push, pull request or the gate itself), whose error is the failure. Remove once
-            # Master records the failed operation itself (REPORT4: master.py need).
-            checks, ran = self._last_failed_check(run_id, failure, candidate)
-            if ran and not checks:
-                return "The recorded failure names no failed delivery check"
+                # Master cites the failed gate by its producer; equal bytes name no gate.
+                operation = run.operations.get(producer)
+                if (
+                    operation is not None
+                    and operation.name in CHECKS
+                    and operation.result_ref == digest
+                ):
+                    checks.append(str(ref))
+        if state["failure_stage"] == "delivery" and refs and not checks:
+            # A cited result that is no failed gate contradicts the failure. No evidence at
+            # all is an operation that errored (push or pull request), whose error is the failure.
+            return "The recorded failure names no failed delivery check"
         return Signature(frozenset(tests), tuple(dict.fromkeys(checks)))
-
-    def _last_failed_check(
-        self, run_id: UUID, failure, candidate: str
-    ) -> tuple[list[str], bool]:
-        """The last failed gate on this candidate before the failure, and whether any gate ran."""
-        events = self.s.ledger.events(run_id)
-        run, found, ran = self.s.state(run_id), [], False
-        asked = {
-            str(item.operation_id): item
-            for item in events
-            if item.type == "tool.requested"
-        }
-        for item in events[: events.index(failure)]:
-            operation = run.operations.get(str(item.operation_id))
-            if item.type != "tool.completed" or operation is None:
-                continue
-            if operation.name not in CHECKS or operation.result_ref is None:
-                continue
-            try:
-                arguments = self.s.ledger.evidence(
-                    str(asked[str(item.operation_id)].data["arguments_ref"])
-                )
-                content = self.s.ledger.evidence(operation.result_ref)
-            except IntegrityFailure, KeyError:
-                continue
-            if not (
-                isinstance(arguments, dict)
-                and isinstance(content, dict)
-                and arguments.get("commit_sha") == candidate
-            ):
-                continue
-            ran = True
-            if content.get("passed") is False:
-                found = [cite(operation.operation_id, operation.result_ref)]
-        return found, ran
 
     def _failure(self, state: DiagnosticState):
         """DG-N01: the recorded failure event this request describes, or why it describes none.
@@ -946,25 +986,22 @@ class DiagnosticGraph:
             DiagnosticGraphState,
             {
                 "request": request,
-                "budget": RetryBudgetState(
-                    kind=BudgetKind.DIAGNOSTIC,
-                    scope_kind=ScopeKind.DIAGNOSIS,
-                    scope_id=request.diagnosis_id,
-                    limit=retries.diagnostic_rounds,
-                    consumed=len(rounds),
-                ),
+                "budget": self._budget(request, len(rounds)),
                 "rounds": rounds,
                 "result": report,
             },
         )
-        return self._record_report(state, report)
+        return self._record_report(state, report, rounds)
 
-    def _record_report(self, state, report: DiagnosticResult) -> DiagnosticResult:
+    def _record_report(
+        self, state, report: DiagnosticResult, rounds=()
+    ) -> DiagnosticResult:
         self.s.record(
             UUID(state["run_id"]),
             "diagnosis.concluded",
             state["diagnosis_id"],
-            {"report": report},
+            # the rounds let a later reader accept the verdict again (MG03)
+            {"report": report, "rounds": rounds},
             spec_id=UUID(state["parent_id"]),
         )
         return report

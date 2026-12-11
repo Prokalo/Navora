@@ -38,11 +38,16 @@ class LedgerEvidenceIndex:
         self.state = ledger.state(run_id)
         self._results: dict[str, list[LedgerEvent]] = defaultdict(list)
         self._requests: dict[str, LedgerEvent] = {}
+        self._started: dict[str, int] = (
+            {}
+        )  # execution -> sequence of its `agent.started`
         for event in ledger.events(run_id):
             if event.type in {"tool.completed", "agent.completed"}:
                 self._results[str(event.data["result_ref"])].append(event)
             elif event.type == "tool.requested":
                 self._requests[str(event.operation_id)] = event
+            elif event.type == "agent.started":
+                self._started[str(event.data["execution_id"])] = event.sequence
 
     def resolve(self, ref: str) -> EvidenceRecord | None:
         found = self._lookup(ref)
@@ -135,6 +140,48 @@ class LedgerEvidenceIndex:
             event.data["result_ref"],
         )
         return record, result, None
+
+    def role_result(
+        self,
+        ref: str,
+        role: Role,
+        *,
+        attempt_id,
+        config_ref: str,
+        upstream: str | None = None,
+    ) -> AgentResult:
+        """SG04: a role's recorded result from exactly this attempt's own invocation.
+
+        It must be recorded once, intact, by the attempt's task for that role under the
+        pinned configuration and, given `upstream`, started only after that result was
+        recorded: a plan is bound to the research it was given.
+        """
+        events = self._results.get(ref, [])
+        try:
+            result = (
+                AgentResult.model_validate(self.ledger.evidence(ref))
+                if len(events) == 1 and events[0].type == "agent.completed"
+                else None
+            )
+        except IntegrityFailure, ValidationError:
+            result = None
+        task = derive(self.run_id, "task", f"{attempt_id}:{role.value}")
+        if (
+            result is None
+            or (result.role, result.identity.task_id) != (role, task)
+            or result.error is not None
+            or result.output is None
+            or events[0].config_version != config_ref
+        ):
+            raise EvidenceError(f"No recorded {role.value} result of this attempt")
+        if upstream is not None:
+            before = self._results.get(upstream, [])
+            started = self._started.get(str(result.identity.execution_id))
+            if len(before) != 1 or started is None or before[0].sequence > started:
+                raise EvidenceError(
+                    f"The {role.value} result was not built on the recorded input"
+                )
+        return result
 
     def test_evidence(self, ref: str, policy: Policy) -> TestEvidence:
         """Required tests from the pinned policy; outcomes only from the runner's report."""

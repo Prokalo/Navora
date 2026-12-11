@@ -106,9 +106,25 @@ def test_a_delivery_diagnosis_cites_the_failed_check_not_the_parent_test(tmp_pat
         diagnose=[{**RIG, "stage": "delivery", "failures": [["api"]]}],
     )
     check = failed_check(r)
-    report = r.run(stage="delivery")  # the event cites the passing parent test
+    ref = cite(check.operation_id, check.result_ref)
+    # Round 5: Master records the failed gate itself, so the event cites it (it used to cite
+    # the passing parent test and the graph searched the ledger for the gate).
+    report = r.run(
+        stage="delivery", failure={"evidence_refs": [ref]}, evidence_refs=(ref,)
+    )
     assert origin(report) == "child" and report.verified
-    assert cite(check.operation_id, check.result_ref) in report.evidence_refs
+    assert ref in report.evidence_refs
+
+
+def test_a_delivery_failure_citing_the_passing_parent_test_is_not_diagnosed(tmp_path):
+    # The old recording: no lookup on the ledger turns it into the failed gate any more.
+    r = rig(
+        tmp_path,
+        integrated=True,
+        diagnose=[{**RIG, "stage": "delivery", "failures": [["api"]]}],
+    )
+    failed_check(r)
+    unresolved(r, r.run(stage="delivery"), steps=[])
 
 
 def passing_check(r, commit="c1"):
@@ -146,7 +162,28 @@ def test_a_delivery_operation_that_errored_has_no_check_to_cite(tmp_path):
         integrated=True,
         diagnose=[{**RIG, "stage": "delivery", "failures": [["api"]]}],
     )
-    report = r.run(stage="delivery", failure={"message": "push refused"})
+    # Round 5: such a failure carries no evidence (Master cites only a failed gate), so the
+    # request names the prerequisites' evidence, as Master's `_request` does.
+    run = r.factory.state(r)
+    children = run.integrations[-1].children
+    deps = tuple(
+        dict.fromkeys(
+            ref
+            for item in children
+            for ref in run.readiness[str(item.spec_id)].evidence_refs
+        )
+    )
+    report = r.run(
+        stage="delivery",
+        failure={
+            "message": "push refused",
+            "evidence_refs": [],
+            "child_commits": [item.model_dump(mode="json") for item in children],
+        },
+        child_commits=children,
+        evidence_refs=deps,
+        dependency_refs=deps,
+    )
     assert origin(report) == "child" and report.verified
 
 

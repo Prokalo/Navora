@@ -39,7 +39,7 @@ from navora.contracts.execution import (
     route,
 )
 from navora.contracts.identity import AttemptIdentity
-from navora.contracts.intake import orchestrator_input
+from navora.contracts.intake import SpecIntake, orchestrator_input
 from navora.contracts.lifecycle import Cause
 from navora.contracts.planning import PlanError, normalize_plan
 from navora.contracts.state import (
@@ -56,11 +56,13 @@ from navora.contracts.state import (
     Stage,
     Status,
 )
-from navora.graph.diagnostic import DiagnosticGraph
+from navora.graph.channels import MasterGraphState, validate_channels
+from navora.graph.diagnostic import DiagnosticGraph, cite
 from navora.graph.evidence_index import LedgerEvidenceIndex
+from navora.graph.handoffs import FailureIntent, accept_spec_result
 from navora.graph.recovery import unsettled
 from navora.graph.services import Services, TransitionRejected
-from navora.graph.spec import SpecGraph, SpecOutcome, rework_key
+from navora.graph.spec import SpecGraph, SpecOutcome, current_versions, rework_key
 from navora.identifiers import derive
 from navora.ledger.store import IntegrityFailure
 
@@ -130,7 +132,12 @@ class MasterGraph:
                 run_id
             ).pinned_config_ref()  # decision 4: refuse, record nothing
             try:
-                update = self._adapt(run_id, name, state) or method(run_id, state)
+                invalid = name != "halt" and self._invalid(run_id)
+                update = (
+                    self._halted(invalid, Status.BLOCKED)
+                    if invalid
+                    else self._adapt(run_id, name, state) or method(run_id, state)
+                )
             except TransitionRejected as error:
                 if name == "halt":
                     raise
@@ -139,6 +146,38 @@ class MasterGraph:
             return {**update, "cursor": self.s.ledger.head(run_id)}
 
         return node
+
+    def _invalid(self, run_id: UUID) -> str | None:
+        """MG10: every entry and re-entry sees a valid `MasterGraphState`, rebuilt from the ledger.
+
+        A run accepted before typed intake has no such view; its records still replay.
+        """
+        run = self.s.state(run_id)
+        if not isinstance(run.intake, SpecIntake):
+            return None
+        assert run.run is not None
+        root = run.specs.get(str(run.run.root_spec_id))
+        view: dict = {
+            "intake": run.intake,
+            "run": run.run,
+            "config_ref": run.pinned_config_ref(),
+        }
+        if root is not None:
+            known = (root.spec_id, *root.child_spec_ids)
+            view |= {
+                "root": root,
+                "child_specs": tuple(
+                    run.child_specs[str(i)] for i in root.child_spec_ids
+                ),
+                "children": tuple(run.specs[str(i)] for i in root.child_spec_ids),
+                "readiness": tuple(run.readiness[str(i)] for i in known),
+                "integration_checkpoints": run.integrations,
+            }
+        try:
+            validate_channels(MasterGraphState, view)
+        except KeyError, ValueError:
+            return "The run's records do not form a valid Master state"
+        return None
 
     def _project(self, run_id: UUID) -> UUID:
         run = self.s.state(run_id).run
@@ -216,12 +255,82 @@ class MasterGraph:
     # Specification execution ---------------------------------------------
 
     def _run_spec(self, run_id, spec_id, state) -> SpecOutcome:
-        return self.spec_graph.run(
+        dependencies = self._dependencies(run_id, spec_id)
+        outcome = self.spec_graph.run(
             run_id,
             spec_id,
             authorization=state.get("authorizations", {}).get(str(spec_id), "initial"),
             clarifications=tuple(state.get("clarifications", {}).get(str(spec_id), ())),
+            dependencies=dependencies,
         )
+        return self._accept_spec(run_id, spec_id, outcome, dependencies)
+
+    def _dependencies(self, run_id: UUID, spec_id: UUID) -> tuple[ChildCommit, ...]:
+        """IG03: the current version of each declared prerequisite, from its validated readiness."""
+        run = self.s.state(run_id)
+        child = run.child_specs.get(str(spec_id))
+        return current_versions(run, child.dependency_ids if child else ())
+
+    def _accept_spec(
+        self, run_id: UUID, spec_id: UUID, outcome: SpecOutcome, dependencies
+    ) -> SpecOutcome:
+        """MG03: Master routes only on a result it accepted against the request it names.
+
+        A rejected result becomes a denied halt, so nothing advances on it.
+        """
+
+        def rejected(why: str) -> SpecOutcome:
+            return SpecOutcome(
+                kind="halted",
+                attempt_id=outcome.attempt_id,
+                reason=f"Specification result rejected: {why}",
+                route=Route.DENY,
+            )
+
+        request, result = outcome.request, outcome.result
+        if request is None or result is None:
+            # Without an attempt there is nothing to accept; it is never a success.
+            if outcome.kind != "validated" and outcome.attempt_id is None:
+                return outcome
+            return rejected("no verifiable result")
+        run = self.s.state(run_id)
+        assert run.run is not None
+        named = request.identity
+        if (
+            named.project_id,
+            named.run_id,
+            named.spec_id,
+            named.attempt_id,
+            request.config_ref,
+        ) != (
+            run.run.project_id,
+            run_id,
+            spec_id,
+            outcome.attempt_id,
+            run.pinned_config_ref(),
+        ):
+            return rejected("the request is not this delegation's")
+        accepted = accept_spec_result(
+            result,
+            request=request,
+            current_attempt_id=run.attempts_for(spec_id)[-1].attempt_id,
+            index=LedgerEvidenceIndex(self.s.ledger, run_id),
+        )
+        if isinstance(accepted, FailureIntent):
+            return rejected(accepted.error.message)
+        if (outcome.kind == "validated") != (accepted.status == Status.COMPLETED):
+            return rejected("the outcome contradicts its result")
+        expected = {"needs_input": Route.CLARIFY, "exhausted": Route.SPEC_REWORK}.get(
+            outcome.kind, outcome.route
+        )
+        if accepted.error is not None and expected not in {None, route(accepted.error)}:
+            return rejected("the route contradicts the result's error")
+        if accepted.status == Status.COMPLETED and (
+            accepted.readiness is None
+            or set(accepted.readiness.dependency_versions) != set(dependencies)
+        ):
+            return rejected("readiness is not bound to the current prerequisites")
+        return outcome.model_copy(update={"result": accepted})
 
     def _spec_boundary(
         self, run_id: UUID, spec_id: UUID, outcome: SpecOutcome, resume: str
@@ -289,12 +398,8 @@ class MasterGraph:
         outcome = self._run_spec(run_id, root, state)
         if outcome.kind != "validated":
             return self._spec_boundary(run_id, root, outcome, "execute")
-        return {
-            "next": "deliver",
-            "candidate": self.s.state(run_id)
-            .attempts[str(outcome.attempt_id)]
-            .commit_sha,
-        }
+        assert outcome.result is not None  # accepted by `_accept_spec`
+        return {"next": "deliver", "candidate": outcome.result.commit_sha}
 
     def _decompose(self, run_id: UUID, state: MasterState) -> dict:
         run = self.s.state(run_id)
@@ -325,10 +430,15 @@ class MasterGraph:
         if early:
             self._stage(run_id, state, "parent:plan", Stage.PLAN)
         assert intake is not None and isinstance(research.output, ResearcherOutput)
+        keys = lambda items: tuple(i.key for i in items if hasattr(i, "key"))
         asked = PlannerInput(
             objective=intake.objective,
             research_findings=research.output.findings,
             constraints=(*constraints, "Decompose into L1/L2 child specifications"),
+            requirement_keys=keys(
+                intake.requirements
+            ),  # O-06: what the plan must cover
+            criterion_keys=keys(getattr(intake, "acceptance_criteria", ())),
         )
         plan = self.s.agent(
             run_id,
@@ -436,7 +546,11 @@ class MasterGraph:
         if where == Route.SPEC_REWORK and "candidate" in state and node == "deliver":
             return {
                 "next": "rework",
-                "failure": {"stage": "delivery", "candidate": state["candidate"]},
+                "failure": {
+                    "stage": "delivery",
+                    "candidate": state["candidate"],
+                    "refs": list(error.evidence_refs),
+                },
             }
         denied = where in {Route.BLOCK, Route.DENY}
         if denied and attempt and attempt.status not in TERMINAL:
@@ -1390,7 +1504,7 @@ class MasterGraph:
             state["candidate"],
             self._turn(state),
         )
-        passed = True
+        passed, failed = True, []
         for name, stage in (
             ("greptile_review", Stage.GREPTILE_REVIEW),
             ("run_ci_checks", Stage.CI_CONFLICT_CHECK),
@@ -1404,6 +1518,9 @@ class MasterGraph:
                     run_id, result.error, f"required check {name}", "deliver", state
                 )
             passed &= result.output["passed"]
+            if (result.output or {}).get("passed") is False:  # cite the failed gate
+                assert result.result_ref is not None
+                failed.append(cite(result.operation_id, result.result_ref))
         self.s.record(
             run_id,
             "delivery.updated",
@@ -1414,7 +1531,11 @@ class MasterGraph:
         if not passed:
             return {
                 "next": "rework",
-                "failure": {"stage": "delivery", "candidate": candidate},
+                "failure": {
+                    "stage": "delivery",
+                    "candidate": candidate,
+                    "refs": failed,
+                },
             }
         return {"next": "approval"}
 
@@ -1695,7 +1816,7 @@ class MasterGraph:
                 state["failure"]["candidate"],
                 f"{state['failure']['candidate']}:{state.get('recoveries', 0)}",
                 checkpoint.children,
-                (state["test_ref"],),
+                tuple(state["failure"].get("refs", ())),
                 "A delivery gate failed",
             )
         attempt = self.s.state(run_id).attempts_for(root)[-1]

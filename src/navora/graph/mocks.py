@@ -26,7 +26,7 @@ from uuid import uuid4
 
 from navora.contracts.agent import PlannerInput
 from navora.contracts.evidence import TestStatus
-from navora.contracts.state import Role
+from navora.contracts.state import Complexity, Role
 from navora.graph import workflow_tools as ops
 from navora.graph.models import ModelRequest, ModelResponse, Usage
 from navora.identifiers import commit_id, derive
@@ -209,15 +209,15 @@ class MockWorld:
     def _identity(self, context) -> set[str]:
         """What the recorded failure failed: its failed tests, or the failed operation it cites.
 
-        A delivery failure that cites no failed operation (Master records the passing parent
-        test) falls back to the last failed gate on the candidate before it, as the graph does.
+        Master cites a failed delivery gate as `digest@operation`, so only that producer counts.
         """
         assert self.ledger is not None
         event, run = self._event(context), self.ledger.state(context.run_id)
         assert event is not None
         names = set(self._signature(context))
         for ref in event.data.get("evidence_refs", ()):
-            content = self._content(ref)
+            digest, _, producer = str(ref).partition("@")
+            content = self._content(digest)
             if (
                 isinstance(content, dict)
                 and "outcomes" not in content
@@ -226,32 +226,9 @@ class MockWorld:
                 names |= {
                     item.name
                     for item in run.operations.values()
-                    if item.result_ref == str(ref)
+                    if item.result_ref == digest
+                    and producer in {"", str(item.operation_id)}
                 }
-        if names or event.data.get("stage") != "delivery":
-            return names
-        events = self.ledger.events(context.run_id)
-        asked = {
-            str(item.operation_id): item
-            for item in events
-            if item.type == "tool.requested"
-        }
-        for item in events[: events.index(event)]:
-            operation = run.operations.get(str(item.operation_id))
-            if item.type != "tool.completed" or operation is None:
-                continue
-            if operation.name not in ("greptile_review", "run_ci_checks"):
-                continue
-            arguments = self._content(
-                asked[str(item.operation_id)].data["arguments_ref"]
-            )
-            result = self._content(operation.result_ref)
-            if (
-                isinstance(arguments, dict)
-                and isinstance(result, dict)
-                and arguments.get("commit_sha") == event.data.get("candidate")
-            ):
-                names = {operation.name} if result.get("passed") is False else set()
         return names
 
     def _matches(
@@ -488,11 +465,15 @@ class MockModel:
         ]
 
     def _planner(self, request, label):
+        assert self.world.ledger is not None
         payload = PlannerInput.model_validate_json(
             next(
                 item.content for item in request.context if item.ref == "specification"
             )
         )
+        # Only an L3 plan decomposes; an L2 plan must pass `normalize_plan` without children.
+        spec = self.world.ledger.state(request.run_id).specs.get(str(request.spec_id))
+        decompose = spec is not None and spec.complexity == Complexity.L3
         return {
             "steps": [
                 {
@@ -505,7 +486,7 @@ class MockModel:
                 }
             ],
             "success_criteria": ["done"],
-            "children": self._children(request, payload),
+            "children": self._children(request, payload) if decompose else [],
         }
 
     def _builder(self, request, label):
