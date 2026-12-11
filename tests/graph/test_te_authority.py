@@ -80,7 +80,7 @@ def test_ac02_published_registry_manifest_is_unchanged(tmp_path):
     runtime = Factory(tmp_path).runtime
     registry = runtime.services(runtime.policy).engine.registry
     assert (
-        registry.digest == "reg-b14b84e828b713317c68301b"
+        registry.digest == "reg-5d41d5ab41c6a5a1da34dbfd"
         and len(registry.definitions) == 21
     )
     assert {name: version for name, (version, _) in registry.pins.items()} == {

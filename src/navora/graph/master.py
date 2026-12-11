@@ -1251,7 +1251,13 @@ class MasterGraph:
             index=LedgerEvidenceIndex(self.s.ledger, run_id),
         )
         known = frozenset(self.s.state(run_id).spec(root).child_spec_ids)
-        if not self._answers(request, report, known):
+        recorded_report = self.s.state(run_id).diagnoses.get(str(request.diagnosis_id))
+        if not self._answers(request, report, known) or (
+            # MG03: only the verdict the Diagnostic Graph accepted and recorded can charge
+            # a retry or restart runtime recovery; anything else may only escalate.
+            report.origin != FailureOrigin.UNKNOWN
+            and (recorded_report is None or recorded_report.report != report)
+        ):
             return self._halted(
                 "the diagnosis does not answer the recorded failure", Status.BLOCKED
             )
@@ -1680,6 +1686,7 @@ class MasterGraph:
                     state,
                 )
             if not recheck.output["passed"]:
+                assert recheck.result_ref is not None  # a result that failed the gate
                 self.s.record(
                     run_id,
                     "delivery.updated",
@@ -1689,7 +1696,11 @@ class MasterGraph:
                 )
                 return {
                     "next": "rework",
-                    "failure": {"stage": "delivery", "candidate": candidate},
+                    "failure": {
+                        "stage": "delivery",
+                        "candidate": candidate,
+                        "refs": [cite(recheck.operation_id, recheck.result_ref)],
+                    },
                 }
         if stop := self._still_eligible(
             run_id, state, "merge_pull_request", str(approval)
@@ -1710,9 +1721,14 @@ class MasterGraph:
                 return {"next": "approval"}
             return self._operation_failed(run_id, merge.error, "merge", "merge", state)
         if not merge.output["merged"]:
+            assert merge.result_ref is not None  # the refusal is a recorded result
             return {
                 "next": "rework",
-                "failure": {"stage": "delivery", "candidate": candidate},
+                "failure": {
+                    "stage": "delivery",
+                    "candidate": candidate,
+                    "refs": [cite(merge.operation_id, merge.result_ref)],
+                },
             }
         self.s.record(
             run_id,

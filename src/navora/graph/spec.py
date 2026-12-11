@@ -45,7 +45,7 @@ from navora.contracts.handoffs import (
 )
 from navora.contracts.identity import AttemptIdentity
 from navora.contracts.intake import SpecIntake
-from navora.contracts.lifecycle import validate_stage
+from navora.contracts.lifecycle import Cause, validate_stage
 from navora.contracts.planning import NormalizedPlan, PlanError, normalize_plan
 from navora.contracts.state import (
     AcceptanceCriterion,
@@ -302,6 +302,11 @@ class SpecGraph:
                 spec_id,
                 f"resume:{attempt_id}:{len(state['clarifications'])}",
                 status=Status.RUNNING,
+                cause=(
+                    Cause.DECISION_RESOLVED
+                    if state["clarifications"]
+                    else Cause.RECONCILIATION
+                ),
             )
         return {
             "attempt_id": str(attempt_id),
@@ -427,8 +432,16 @@ class SpecGraph:
 
     def _finish_child(self, run_id: UUID, spec_id: UUID, attempt_id: UUID) -> None:
         """A child ends COMPLETED once ready; recorded once, so repeating it is harmless."""
-        if self.s.state(run_id).spec(spec_id).parent_spec_id is not None:
-            self.s.move(run_id, spec_id, f"{attempt_id}:ready", status=Status.COMPLETED)
+        run = self.s.state(run_id)
+        if run.spec(spec_id).parent_spec_id is not None:
+            self.s.move(
+                run_id,
+                spec_id,
+                f"{attempt_id}:ready",
+                status=Status.COMPLETED,
+                cause=Cause.GATE_PASSED,
+                evidence=tuple(run.readiness[str(spec_id)].evidence_refs),
+            )
 
     def _revalidate(
         self, run_id: UUID, spec_id: UUID, attempt: SpecAttemptState
@@ -450,7 +463,13 @@ class SpecGraph:
         )
         failure = f"revalidation:{attempt_id}"
         if readiness.needs_revalidation:
-            key = f"{attempt_id}:{readiness.revision}"
+            child = run.child_specs.get(str(spec_id))
+            # IG03: the runner is given the exact versions it must compose, and reports them back.
+            checked = current_versions(run, child.dependency_ids if child else ())
+            key = (
+                f"{attempt_id}:{readiness.revision}:"
+                + derive(*(item.model_dump_json() for item in checked)).hex[:12]
+            )
             report = self.s.operation(
                 run_id,
                 spec_id,
@@ -462,17 +481,25 @@ class SpecGraph:
                     "commit_sha": attempt.commit_sha,
                     "validation_revision": readiness.revision,
                     "attempt_id": str(attempt_id),
+                    "dependencies": [item.model_dump(mode="json") for item in checked],
                 },
             )
             if report.error:
+                if (
+                    route(report.error) == Route.CLARIFY
+                ):  # missing information asks a human
+                    return SpecOutcome(
+                        kind="needs_input",
+                        attempt_id=attempt_id,
+                        round_key=str(report.error.operation_id or report.error.code),
+                        reason=report.error.message,
+                    )
                 return SpecOutcome(
                     kind="halted",
                     attempt_id=attempt_id,
                     reason=report.error.message,
                     route=route(report.error),
                 )
-            child = run.child_specs.get(str(spec_id))
-            checked = current_versions(run, child.dependency_ids if child else ())
             try:  # O-10: readiness is only ever built by `validate_readiness`
                 index = LedgerEvidenceIndex(self.s.ledger, run_id)
                 test = self._test_evidence(index, report.result_ref)
@@ -620,8 +647,21 @@ class SpecGraph:
                 )
             except ValueError as error:
                 return self._halt(state, str(error))
-        self.s.move(UUID(run_id), UUID(spec_id), key, stage=stage)
+        self.s.move(
+            UUID(run_id),
+            UUID(spec_id),
+            key,
+            stage=stage,
+            cause=Cause.DISPATCH,
+            authorization=self._permit(run, run.attempts[attempt_id].permit),
+        )
         return None
+
+    @staticmethod
+    def _permit(run, permit: str) -> str | None:
+        """The reservation that authorizes a rework attempt; an initial attempt has none."""
+        reservation = run.reservations.get(permit)
+        return str(reservation.reservation_id) if reservation else None
 
     def _channels(self, state) -> dict:
         """The canonical `SpecExecutionState` of this attempt, built from its request and the ledger."""
@@ -1238,11 +1278,19 @@ class SpecGraph:
             spec_id=spec_id,
         )
         key = rework_key(attempt_id)
-        if self.s.retries.reserve(run_id, key, (spec_id,)) is None:
+        reservation = self.s.retries.reserve(run_id, key, (spec_id,))
+        if reservation is None:
             return {
                 "outcome": self._failed(
                     run_id, self.s.state(run_id).attempts[attempt_id]
                 )
             }
-        self.s.move(run_id, spec_id, f"{key}:retrying", status=Status.RETRYING)
+        self.s.move(
+            run_id,
+            spec_id,
+            f"{key}:retrying",
+            status=Status.RETRYING,
+            cause=Cause.AUTHORIZED_RETRY,
+            authorization=str(reservation.reservation_id),
+        )
         return {"authorization": key, "attempt_id": "", "clarifications": ()}

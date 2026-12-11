@@ -92,6 +92,7 @@ class LedgerEvidenceIndex:
             operation.result_ref != event.data["result_ref"]
             or report.operation_id != operation.operation_id
             or report.commit_sha != request.commit_sha
+            or report.dependencies != request.dependencies
             or not self._attempt_of(request.attempt_id, operation.spec_id)
         ):
             return None

@@ -7,8 +7,9 @@ specification names, e.g. `review:api`, `tests:ui`, `integration:db`, `ci`.
 the failure it describes: its `stage` and either `failure` (the failure_id) or `failed` (the
 failed tests, or the failed operation of a delivery or merge failure), plus optionally
 `candidate`, `round` (default 1: a fixture per round of one failure) and `nth` (which of the
-run's recorded failures it is; unset, any). The first two rounds of one failure and two
-failures of the same stage and test would otherwise be indistinguishable. A fixture without attribution is rejected with
+run's recorded failures it is; unset, the first unless `failure` names it). A fixture never matches "any occurrence": the
+first two rounds of one failure and two failures of the same stage and test are told apart only
+by `round` and `nth`. A fixture without attribution is rejected with
 `UnattributedFixture` when it is scripted. Only the investigation whose recorded failure
 matches takes it, in the round it names; it is then bound to that (failure, round), recorded
 in `consumed`, and never reused. No match, or two matches, binds nothing and is recorded in
@@ -141,6 +142,7 @@ class MockWorld:
             failures=failures,
             operation_id=context.operation_id,
             commit_sha=arguments.commit_sha,
+            dependencies=arguments.dependencies,
             outcomes=tuple(
                 ops.TestCase(
                     test_id=test_id,
@@ -236,7 +238,8 @@ class MockWorld:
     ):
         return (
             item["stage"] == failure.get("stage")
-            and item.get("nth", nth) == nth
+            # an unset ordinal is the first failure, unless the fixture names the failure itself
+            and item.get("nth", nth if "failure" in item else 1) == nth
             and item.get("round", 1) == number
             and item.get("failure", failure.get("failure_id"))
             == failure.get("failure_id")

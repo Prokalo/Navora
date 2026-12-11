@@ -59,6 +59,12 @@ SCENARIOS = {
 }
 
 
+FAILING = {
+    "l3_diagnosis",
+    "l3_revalidation",
+}  # their runs record an integration failure
+
+
 def drive(factory, crash=None):
     """Run to completion, restarting the process whenever it dies."""
     outcome = None
@@ -116,9 +122,13 @@ def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario):
         "after_model",
         "before_checkpoint",
     }
-    if baseline.events(done, "integration.failed"):
+    # Declared by the scenario, not read from the event whose absence it must catch.
+    if scenario in FAILING:
         required.add("integration_failed")
+        assert baseline.events(done, "integration.failed")
         assert "integration_failed:recorded" in counter.seen
+    else:
+        assert not baseline.events(done, "integration.failed")
     assert kinds == required
     assert max(expected["effects"].values()) >= 1
 

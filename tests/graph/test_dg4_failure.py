@@ -156,7 +156,8 @@ def test_a_failed_check_of_another_candidate_is_not_the_failure(tmp_path):
 
 
 def test_a_delivery_operation_that_errored_has_no_check_to_cite(tmp_path):
-    # A push or pull request that errored ran no gate: its error is the failure.
+    # A push or pull request that errored ran no gate: there is nothing observable to
+    # reproduce, so no cause is verified (SPEC-002.6 s7: validate referenced evidence).
     r = rig(
         tmp_path,
         integrated=True,
@@ -184,7 +185,7 @@ def test_a_delivery_operation_that_errored_has_no_check_to_cite(tmp_path):
         evidence_refs=deps,
         dependency_refs=deps,
     )
-    assert origin(report) == "child" and report.verified
+    unresolved(r, report, steps=[])
 
 
 # M7: a citation names its producer ------------------------------------------------------

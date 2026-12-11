@@ -9,7 +9,7 @@ from pydantic import UUID4, model_validator
 
 from navora.config import NonEmptyString
 from navora.contracts.evidence import TestStatus
-from navora.contracts.execution import ReplayPolicy
+from navora.contracts.execution import ChildCommit, ReplayPolicy
 from navora.contracts.state import Record
 from navora.tools.contracts import (
     Actor,
@@ -46,6 +46,8 @@ class TestRun(TestRequest):
     tests: tuple[
         NonEmptyString, ...
     ] = ()  # from the pinned test policy, set by `Services`
+    # IG03: the prerequisite versions an unchanged commit is tested against again
+    dependencies: tuple[ChildCommit, ...] = ()
 
 
 class TestCase(Record):
@@ -63,6 +65,7 @@ class TestRunReport(TestReport):
     operation_id: UUID4
     commit_sha: NonEmptyString
     outcomes: tuple[TestCase, ...] = ()
+    dependencies: tuple[ChildCommit, ...] = ()  # what the run was composed with
 
     @model_validator(mode="after")
     def validate_outcomes(self) -> Self:

@@ -155,7 +155,11 @@ class Services:
         arguments = {key: value for key, value in arguments.items() if key != "tests"}
         tool = self.engine.registry.selected.get("run_tests")
         if tool is None or "tests" not in tool.input_model.model_fields:
-            arguments.pop("attempt_id", None)  # a run pinned to run_tests 1.0.0
+            for name in (
+                "attempt_id",
+                "dependencies",
+            ):  # a run pinned to run_tests 1.0.0
+                arguments.pop(name, None)
             return arguments
         policy = self.policy.factory.tests
         return arguments | {
@@ -242,11 +246,11 @@ class Services:
         *,
         stage: Stage | None = None,
         status: Status | None = None,
-        cause: Cause | None = None,
+        cause: Cause,
         authorization: str | None = None,
         evidence: tuple[str, ...] = (),
     ):
-        """Record a change. With a `cause` it is first checked by `validate_transition`."""
+        """Record a change after `validate_transition`; the event keeps its cause and authority."""
         state = self.state(run_id).spec(spec_id)
         if self.ledger.find(
             run_id, "spec.transitioned", f"{spec_id}:{key}"
@@ -254,15 +258,20 @@ class Services:
             (stage and stage != state.current_stage)
             or (status and status != state.status)
         ):
-            if cause is not None:
-                self._authorize(
-                    run_id, state, stage, status, cause, authorization, evidence
-                )
+            self._authorize(
+                run_id, state, stage, status, cause, authorization, evidence
+            )
             self.record(
                 run_id,
                 "spec.transitioned",
                 f"{spec_id}:{key}",
-                {"stage": stage, "status": status},
+                {
+                    "stage": stage,
+                    "status": status,
+                    "cause": cause,
+                    "authorization_ref": authorization,
+                    "evidence_refs": evidence,
+                },
                 spec_id=spec_id,
             )
 

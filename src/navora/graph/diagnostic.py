@@ -67,10 +67,12 @@ CONTRADICTED = "Ownership evidence contradicts the infrastructure signature"
 SOFT = frozenset({Route.RUNTIME_RETRY, Route.MODEL_CORRECTION})
 OPERATIONS = frozenset({*COLLECTORS, "run_targeted_test"})
 CHECKS = frozenset({"greptile_review", "run_ci_checks"})  # the delivery gates
+GATES = CHECKS | {"merge_pull_request"}  # a merge that was refused fails a gate too
 GATE_FAILED = (
     "A delivery gate failed"  # what Master records for a failed required check
 )
 NOT_OBSERVED = "The observation does not reproduce the recorded failure"
+NO_GATE = "The recorded failure names no failed delivery check"  # a valid failure, unattributable
 CITABLE = frozenset(
     {EvidenceKind.DIAGNOSTIC, EvidenceKind.TEST, EvidenceKind.INTEGRATION}
 )
@@ -154,7 +156,7 @@ class DiagnosticEvidence:
                 and binding.get("diagnosis_id") == str(self.diagnosis_id)
                 and asked.data.get("call_id") in self.calls
             )
-            if not ours and not (ref in self.failed and operation.name in CHECKS):
+            if not ours and not (ref in self.failed and operation.name in GATES):
                 continue
             try:
                 arguments = self.ledger.evidence(str(asked.data["arguments_ref"]))
@@ -426,6 +428,18 @@ class DiagnosticGraph:
                 )
             }
         signature = self._signature(state, failure)
+        if signature == NO_GATE:
+            # The request is the recorded failure, but nothing observable can be reproduced:
+            # an unresolved verdict that escalates, never a cause.
+            return {
+                "report": self._conclude(
+                    {**state, "signature": Signature()},
+                    FailureOrigin.UNKNOWN,
+                    (),
+                    NO_GATE,
+                    (),
+                )
+            }
         if isinstance(signature, str):
             return {
                 "report": self._conclude(
@@ -467,19 +481,19 @@ class DiagnosticGraph:
                     for item in report.outcomes
                     if item.status == TestStatus.FAILED
                 }
-            elif content.get("passed") is False:
+            elif content.get("passed") is False or content.get("merged") is False:
                 # Master cites the failed gate by its producer; equal bytes name no gate.
                 operation = run.operations.get(producer)
                 if (
                     operation is not None
-                    and operation.name in CHECKS
+                    and operation.name in GATES
                     and operation.result_ref == digest
                 ):
                     checks.append(str(ref))
-        if state["failure_stage"] == "delivery" and refs and not checks:
-            # A cited result that is no failed gate contradicts the failure. No evidence at
-            # all is an operation that errored (push or pull request), whose error is the failure.
-            return "The recorded failure names no failed delivery check"
+        if state["failure_stage"] == "delivery" and not checks:
+            # Nothing cited, or a result that is no failed gate: an operation that errored or a
+            # refused approval leaves no observable failure to reproduce, so nothing is verified.
+            return NO_GATE
         return Signature(frozenset(tests), tuple(dict.fromkeys(checks)))
 
     def _failure(self, state: DiagnosticState):

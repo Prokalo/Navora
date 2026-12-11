@@ -115,7 +115,7 @@ Test files are under `tests/graph/`. Round 1 tables below name the tests that ex
 | GV06 | Fail-closed behaviour, bounded diagnosis, recovery destinations | `test_dg_limits.py`, `test_dg3_restart.py`, `test_mg2_routing.py`, `test_ig_recovery.py` |
 | GV07 | Ordering, readiness, checkpoint reconstruction and invalidation | `test_ig_dependencies.py`, `test_ig_integration.py`, `test_ig_recovery.py`, `test_mg3_master.py` |
 | GV08 | Repeatable mocked outcomes, no credentials or live mutation | `MockWorld`; `test_common_failures.py::test_nothing_touches_a_repository_or_needs_a_credential`; demos run with an empty environment |
-| GV09 | Foundation and 02.1-02.5 regressions pass | full `make all` (1530 tests) |
+| GV09 | Foundation and 02.1-02.5 regressions pass | full `make all` |
 | GV10 | A failing required test blocks completion | `make all` is the gate; no test was skipped or deleted |
 | GV11 | Future-service boundaries tested, not implemented | retry/human/watchdog interfaces are exercised through the existing mocks only |
 
@@ -144,6 +144,27 @@ Test files are under `tests/graph/`. Round 1 tables below name the tests that ex
 - **Dependency boundary (IG03).** Master derives a typed dependency snapshot from current readiness,
   Spec verifies it before dispatch, the Builder receives it, and readiness compares the recorded
   snapshot with independently resolved readiness; revalidation records the versions it checked.
+
+## Round 6: controlled completion
+The open review cycle ended with a frozen acceptance matrix ([SPEC-002.6-ACCEPTANCE-MATRIX.md](SPEC-002.6-ACCEPTANCE-MATRIX.md)):
+all 54 decision IDs, each with its implementation, evidence and status. Nine outstanding findings were
+reproduced and judged against the original text; seven were confirmed and fixed, two belong to later
+specifications (retry accounting, 02.7; durable round records, 02.9).
+
+- **Fixtures.** An unset `nth` is the run's first failure, never "any".
+- **Delivery.** A failed CI recheck and a refused merge cite their result by producer. A delivery
+  failure that cites no failed gate is unresolved and escalates; it is never attributed.
+- **Diagnostic handoff.** Master acts on a child, parent or infrastructure verdict only when it is the
+  one the ledger recorded; anything else may only escalate.
+- **Revalidation.** `run_tests` 1.1.0 (unreleased) carries `dependencies`, the prerequisite versions
+  the unchanged commit is composed with; the report echoes them and the evidence index rejects a
+  mismatch. Missing information during revalidation asks a human.
+- **Transitions.** `Services.move` requires a cause and always validates it; `spec.transitioned` records
+  `cause`, `authorization_ref` and `evidence_refs`.
+- **Tests.** `tests/graph/test_cc_completion.py` holds one regression per confirmed finding; the crash
+  matrix declares its failing scenarios (`FAILING`) instead of inferring them. Changed existing
+  assertions: the errored-delivery diagnosis now expects `unknown` (stricter), and two pinned
+  digests of the unreleased `run_tests` 1.1.0 moved with its schema.
 
 ## Completion statement
 The final verdict, the independent review of the exact final commit, and the gate and demo results
