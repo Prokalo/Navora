@@ -91,7 +91,13 @@ def test_every_graph_entry_refuses_before_recording(legacy):
         SpecGraph(services).run(run_id, intake.spec_id)
     with pytest.raises(UnpinnedConfiguration):
         DiagnosticGraph(services).run(
-            run_id, intake.spec_id, failure_stage="integration", commit_sha="c", key="k"
+            run_id,
+            intake.spec_id,
+            failure_stage="integration",
+            commit_sha="c",
+            key="k",
+            request=None,  # type: ignore[arg-type]  # refused before it is read
+            index=None,  # type: ignore[arg-type]
         )
     with pytest.raises(UnpinnedConfiguration):
         MasterGraph(services, runtime.checkpointer).graph.invoke(
