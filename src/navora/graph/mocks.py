@@ -2,6 +2,12 @@
 
 Scripts are FIFO lists under a key; an empty script means success. Keys use
 specification names, e.g. `review:api`, `tests:ui`, `integration:db`, `ci`.
+
+`diagnose` holds one fixture per diagnostic round. A fixture is bound to the investigation
+(so to the recorded failure) and round that first asks, and every collector, recheck and
+targeted test of that round answers from it: `failures`/`conflicts` (owner names),
+`infrastructure`, `recheck` (what a second `get_failed_tests` observes) and `reproduces`
+(the scopes whose failure a targeted test reproduces; `[]` is the parent itself).
 """
 
 from collections import defaultdict
@@ -31,6 +37,8 @@ class MockWorld:
         self.effects: dict[str, object] = {}
         self.performed: list[str] = []
         self.invocations: list[tuple[Role, str]] = []
+        self.bound: dict[tuple[str, int], dict] = {}  # (diagnosis, round) -> fixture
+        self.asked: defaultdict[tuple[str, int], int] = defaultdict(int)
         self.ledger: Ledger | None = None
 
     def bind(self, ledger: Ledger) -> MockWorld:
@@ -97,11 +105,29 @@ class MockWorld:
             integrated_commit=commit_id(arguments.base_commit, arguments.child_commit),
         )
 
-    def _evidence(self) -> dict:
-        return self.scripts["diagnose"][0] if self.scripts["diagnose"] else {}
+    def _round(self, context) -> tuple[str, int] | None:
+        assert self.ledger is not None
+        record = self.ledger.state(context.run_id).diagnoses.get(
+            str(context.diagnosis_id)
+        )
+        return (str(context.diagnosis_id), record.rounds) if record else None
+
+    def _evidence(self, context) -> dict:
+        """The fixture of the asking investigation's round; outside one there is nothing to observe."""
+        key = self._round(context)
+        if key is None:
+            return {}
+        if key not in self.bound:
+            script = self.scripts["diagnose"]
+            self.bound[key] = script.pop(0) if script else {}
+        return self.bound[key]
 
     def _get_failed_tests(self, context, arguments, label):
-        evidence = self._evidence()
+        evidence, key = self._evidence(context), self._round(context)
+        if key is not None:
+            self.asked[key] += 1
+        if key is not None and self.asked[key] > 1:  # the graph's recheck, same round
+            evidence = evidence.get("recheck", evidence)
         return ops.FailedTests(
             failures=tuple(
                 ops.Failure(
@@ -117,7 +143,7 @@ class MockWorld:
         return ops.Conflicts(
             conflicts=tuple(
                 ops.Conflict(path="api.py", spec_ids=self.ids(context.run_id, owners))
-                for owners in self._evidence().get("conflicts", ())
+                for owners in self._evidence(context).get("conflicts", ())
             )
         )
 
@@ -125,9 +151,6 @@ class MockWorld:
         return ops.Diff(diff=f"diff of {arguments.commit_sha}")
 
     def _get_dependency_graph(self, context, arguments, label):
-        # The last collector in a round: advance to the next round's evidence.
-        if self.scripts["diagnose"]:
-            self.scripts["diagnose"].pop(0)
         children = self.ledger.state(context.run_id).child_specs
         return ops.DependencyGraph(
             dependencies={
@@ -137,9 +160,12 @@ class MockWorld:
         )
 
     def _run_targeted_test(self, context, arguments, label):
-        reproduced = self.take("targeted")
+        # The recorded failure's fixture decides; the proposed scopes are never echoed as proof.
+        scopes = self._evidence(context).get("reproduces")
+        reproduced = scopes is not None and self.take("targeted")
         return ops.TargetedResult(
-            reproduced=reproduced, spec_ids=arguments.spec_ids if reproduced else ()
+            reproduced=reproduced,
+            spec_ids=self.ids(context.run_id, scopes) if reproduced else (),
         )
 
     def _greptile_review(self, context, arguments, label):

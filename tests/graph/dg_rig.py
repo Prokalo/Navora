@@ -32,19 +32,15 @@ class Rig:
     timeline: list = field(default_factory=list)
 
     def request(self, key="k", stage="parent_tests", commit="c1", failure=(), **forged):
-        """What Master would send: the recorded integration attempt, failure and runner result."""
+        """What Master would send: the recorded integration attempt, failure and runner result.
+
+        The failure event records the full binding with `failure_id = key`, as Master does
+        (round 3 interface); `failure` overrides recorded fields, `forged` request fields.
+        """
         run = self.services.state(self.run_id)
         if not (stage in STAGES and commit.strip() and key.strip()):
             commit, key = "unusable", "unusable"  # the graph rejects the call itself
         attempt = self.services.start_integration(self.run_id, self.root, "main")
-        if failure is not None:  # None: the ledger records no failure
-            self.services.record(
-                self.run_id,
-                "integration.failed",
-                f"{stage}:{key}",
-                {"stage": stage, "candidate": commit, **dict(failure)},
-                spec_id=self.root,
-            )
         mark = len(self.timeline)  # the runner call is setup, not a diagnosis step
         tests = self.services.operation(
             self.run_id,
@@ -60,6 +56,24 @@ class Rig:
         )
         assert tests.error is None, tests.error
         del self.timeline[mark:]
+        if failure is not None:  # None: the ledger records no failure
+            self.services.record(
+                self.run_id,
+                "integration.failed",
+                f"{stage}:{key}",
+                {
+                    "failure_id": key,
+                    "stage": stage,
+                    "candidate": commit,
+                    "attempt_id": str(attempt.attempt_id),
+                    "base_commit": attempt.base_commit,
+                    "child_commits": [],
+                    "evidence_refs": [tests.result_ref],
+                    "message": "failed",
+                    **dict(failure),
+                },
+                spec_id=self.root,
+            )
         fields = {
             "diagnosis_id": derive(self.run_id, "diagnosis", key),
             "parent": AttemptIdentity(

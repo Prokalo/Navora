@@ -32,6 +32,7 @@ from navora.contracts.evidence import (
 from navora.contracts.execution import (
     ACTION_FOR_ORIGIN,
     BudgetKind,
+    ChildCommit,
     DiagnosticResult,
     Route,
     route,
@@ -42,7 +43,7 @@ from navora.graph.handoffs import FailureIntent, accept_diagnostic_result
 from navora.graph.services import Services
 from navora.graph.workflow_tools import Conflicts, FailedTests
 from navora.identifiers import derive
-from navora.ledger.store import IntegrityFailure, Ledger
+from navora.ledger.store import IntegrityFailure, Ledger, evidence_ref
 
 COLLECTORS = (
     "get_failed_tests",
@@ -58,6 +59,7 @@ MIXED = (
     "Failures belong to more than one kind of scope; no single recovery is supported"
 )
 UNRELATED = "Failures reference unrelated scopes"
+CONTRADICTED = "Ownership evidence contradicts the infrastructure signature"
 # An exhausted retry or correction may try the next round; any other error stops diagnosis.
 SOFT = frozenset({Route.RUNTIME_RETRY, Route.MODEL_CORRECTION})
 OPERATIONS = frozenset({*COLLECTORS, "run_targeted_test"})
@@ -69,16 +71,27 @@ CITABLE = frozenset(
 class DiagnosticEvidence:
     """Resolves what this investigation itself recorded; any other reference goes to the run index.
 
-    A collector or targeted-test result resolves only when its recorded request carries this
-    diagnosis id, so a reference from another investigation, candidate or run does not.
+    A collector or targeted-test result resolves only when its recorded request is this
+    investigation's call for this round, about this candidate, under the pinned configuration,
+    so a reference from another investigation, round, candidate or run does not. The record
+    names the operation that produced it: identical bytes from another producer never stand in.
     Build a new one to see operations recorded since.
     """
 
     def __init__(
-        self, ledger: Ledger, run_id: UUID, diagnosis_id: UUID, attempt_id, base
+        self,
+        ledger: Ledger,
+        run_id: UUID,
+        diagnosis_id: UUID,
+        attempt_id,
+        base,
+        *,
+        round: int,
+        commit: str,
     ):
         self.ledger, self.run_id, self.diagnosis_id = ledger, run_id, diagnosis_id
-        self.attempt_id, self.base = attempt_id, base
+        self.attempt_id, self.base, self.commit = attempt_id, base, commit
+        self.calls = {f"{diagnosis_id}:{round}", f"{diagnosis_id}:{round}:recheck"}
         self.state = ledger.state(run_id)
         events = ledger.events(run_id)
         self.completed = [item for item in events if item.type == "tool.completed"]
@@ -105,6 +118,8 @@ class DiagnosticEvidence:
                 or operation.name not in OPERATIONS
                 or operation.result_ref != ref
                 or binding.get("diagnosis_id") != str(self.diagnosis_id)
+                or asked.data.get("call_id") not in self.calls
+                or event.config_version != self.state.pinned_config_ref()
             ):
                 continue
             try:
@@ -113,15 +128,17 @@ class DiagnosticEvidence:
             except IntegrityFailure:
                 return None
             assert self.state.run is not None and isinstance(arguments, dict)
+            if arguments.get("commit_sha") != self.commit:
+                continue
             return EvidenceRecord(
                 ref=ref,
                 kind=EvidenceKind.DIAGNOSTIC,
                 project_id=self.state.run.project_id,
                 run_id=self.run_id,
                 spec_id=operation.spec_id,
-                version=ref,
+                version=str(event.operation_id),  # the producer, not only the bytes
                 attempt_id=self.attempt_id,
-                commit_sha=str(arguments["commit_sha"]),
+                commit_sha=self.commit,
                 config_ref=event.config_version,
             )
         return None
@@ -132,13 +149,20 @@ def analyze(
     child_ids: set[str],
     tests: FailedTests,
     conflicts: Conflicts,
+    merge_conflict: bool = False,
 ) -> tuple[FailureOrigin, tuple[str, ...], str]:
-    """Attribute only what ownership evidence proves. Merge order proves nothing."""
-    if tests.infrastructure:
-        return FailureOrigin.INFRASTRUCTURE, (), "Infrastructure failure signature"
+    """Attribute only what ownership evidence proves. Merge order proves nothing.
+
+    Ownership is checked first: a signature never outweighs a failure someone owns, and a
+    recorded merge conflict is a repository fact, never an infrastructure fault.
+    """
     owners = [item.owner_spec_ids for item in tests.failures] + [
         item.spec_ids for item in conflicts.conflicts
     ]
+    if tests.infrastructure:
+        if owners or merge_conflict:
+            return FailureOrigin.UNKNOWN, (), CONTRADICTED
+        return FailureOrigin.INFRASTRUCTURE, (), "Infrastructure failure signature"
     if not owners or any(len(set(item)) != 1 for item in owners):
         return FailureOrigin.UNKNOWN, (), "Ownership evidence is absent or ambiguous"
     implicated = {item[0] for item in owners}
@@ -163,10 +187,13 @@ class DiagnosticState(TypedDict, total=False):
     run_id: str
     parent_id: str
     diagnosis_id: str
+    key: str
     failure_stage: str
     commit_sha: str
     request: DiagnosticRequest
     index: EvidenceIndex
+    merge_conflict: bool  # the recorded failure is a merge conflict
+    owned: bool  # this round's collectors found failures someone owns
     round: int
     rounds: tuple[DiagnosticRound, ...]
     evidence: tuple[str, ...]
@@ -232,10 +259,18 @@ class DiagnosticGraph:
             or request.diagnosis_id != diagnosis_id
         ):
             raise ValueError("Diagnosis needs a failed parent candidate of this run")
+        started = self.s.ledger.find(run_id, "diagnosis.started", str(diagnosis_id))
+        bound = started.data.get("request_ref") if started else None
+        record = self.s.state(run_id).diagnoses.get(str(diagnosis_id))
+        if bound not in (None, binding(request)) or (
+            record is not None and record.report and bound is None
+        ):  # a pre-binding verdict cannot show which failure it answered
+            raise ValueError("This investigation belongs to another failure")
         state = self.graph.invoke(
             {
                 "run_id": str(run_id),
                 "parent_id": str(parent_id),
+                "key": key,
                 "failure_stage": failure_stage,
                 "commit_sha": commit_sha,
                 "diagnosis_id": str(diagnosis_id),
@@ -260,19 +295,25 @@ class DiagnosticGraph:
                 {
                     "diagnosis_id": state["diagnosis_id"],
                     "failure_stage": state["failure_stage"],
+                    "request_ref": binding(state["request"]),  # F6: one failure per id
                 },
                 spec_id=UUID(state["parent_id"]),
             )
-        if reason := self._mismatch(state):
+        failure = self._failure(state)
+        if isinstance(failure, str):
             return {
                 "report": self._conclude(
-                    state, FailureOrigin.UNKNOWN, (), reason, (), trusted=False
+                    state, FailureOrigin.UNKNOWN, (), failure, (), trusted=False
                 )
             }
-        return {}
+        return {"merge_conflict": self._merge_conflict(run_id, failure)}
 
-    def _mismatch(self, state: DiagnosticState) -> str | None:
-        """DG-N01: the request must describe the failure, attempt and children the ledger recorded."""
+    def _failure(self, state: DiagnosticState):
+        """DG-N01: the recorded failure event this request describes, or why it describes none.
+
+        The event is the one whose `failure_id` is this investigation's key, and the request must
+        equal it: attempt, stage, candidate, base, every child commit and the evidence.
+        """
         run_id, parent_id = UUID(state["run_id"]), UUID(state["parent_id"])
         run, request = self.s.state(run_id), state["request"]
         assert run.run is not None
@@ -301,16 +342,47 @@ class DiagnosticGraph:
             return "Request names no current integration attempt of this parent"
         if request.base_commit != attempt.base_commit:
             return "Request base is not the base the integration attempt pinned"
-        if not any(
-            item.type == "integration.failed"
-            and item.spec_id == parent_id
-            and item.data["stage"] == request.failure_stage
-            and item.data["candidate"] == request.candidate_commit
-            and item.data.get("attempt_id", str(attempt.attempt_id))
-            == str(attempt.attempt_id)
+        failures = [
+            item
             for item in self.s.ledger.events(run_id)
-        ):
+            if item.type == "integration.failed" and item.spec_id == parent_id
+        ]
+        bound = [
+            item for item in failures if item.data.get("failure_id") == state["key"]
+        ]
+        if not bound:
+            # shortcut: Master before MG3 records no failure_id; only its latest failure binds,
+            # and only by equality below. Remove once every integration.failed carries one.
+            bound = [item for item in failures[-1:] if "failure_id" not in item.data]
+        if len(bound) != 1:
             return "The ledger records no such integration failure"
+        data = bound[0].data
+        refs, children = data.get("evidence_refs") or [], data.get("child_commits", [])
+        refs = tuple(str(item) for item in refs) if isinstance(refs, list) else None
+        try:
+            recorded = tuple(
+                ChildCommit.model_validate(item)
+                for item in (children if isinstance(children, list) else [None])
+            )
+        except ValueError:
+            recorded = None
+        if (
+            data["stage"],
+            data["candidate"],
+            str(data.get("attempt_id")),
+            data.get("base_commit"),
+            recorded,
+        ) != (
+            request.failure_stage,
+            request.candidate_commit,
+            str(attempt.attempt_id),
+            request.base_commit,
+            request.child_commits,
+        ) or request.evidence_refs not in {
+            refs,
+            *((request.dependency_refs,) if refs == () else ()),  # Master's fallback
+        }:
+            return "Request is not the integration failure the ledger recorded"
         integrated = {
             child.spec_id: child
             for item in run.integrations
@@ -327,7 +399,18 @@ class DiagnosticGraph:
                 or integrated.get(item.spec_id, item) != item
             ):
                 return "A child commit is not the one the ledger recorded"
-        return None
+        return bound[0]
+
+    def _merge_conflict(self, run_id: UUID, failure) -> bool:
+        """The failure's own evidence is a merge that reported a conflict."""
+        for ref in failure.data.get("evidence_refs") or ():
+            try:
+                content = self.s.ledger.evidence(str(ref))
+            except IntegrityFailure:
+                continue
+            if isinstance(content, dict) and content.get("merged") is False:
+                return True
+        return False
 
     def _round(self, state: DiagnosticState) -> dict:
         number = state["round"] + 1
@@ -343,6 +426,7 @@ class DiagnosticGraph:
             )
         return {
             "round": number,
+            "owned": False,
             "finding": "",
             "proposed": (),
             "hypothesis": None,
@@ -387,6 +471,8 @@ class DiagnosticGraph:
             UUID(state["diagnosis_id"]),
             state["request"].parent.attempt_id,
             state["index"],
+            round=state["round"],
+            commit=state["request"].candidate_commit,
         )
 
     def _analyze(self, state: DiagnosticState) -> dict:
@@ -401,17 +487,21 @@ class DiagnosticGraph:
             return self._stopped(state, evidence, *results.values()) or {
                 "evidence": evidence
             }
+        tests = FailedTests.model_validate(results["get_failed_tests"].output)
+        conflicts = Conflicts.model_validate(results["get_merge_conflicts"].output)
         origin, affected, cause = analyze(
             state["parent_id"],
             set(self._children(state)),
-            FailedTests.model_validate(results["get_failed_tests"].output),
-            Conflicts.model_validate(results["get_merge_conflicts"].output),
+            tests,
+            conflicts,
+            state.get("merge_conflict", False),
         )
+        owned = bool(tests.failures or conflicts.conflicts)
         state = {**state, "finding": cause, "evidence": evidence}
         if origin == FailureOrigin.UNKNOWN:
             if cause in (MIXED, UNRELATED):
                 return {"report": self._conclude(state, origin, (), cause, evidence)}
-            return {"evidence": evidence, "finding": cause}
+            return {"evidence": evidence, "finding": cause, "owned": owned}
         return {
             "evidence": evidence,
             "finding": cause,
@@ -461,9 +551,14 @@ class DiagnosticGraph:
                 {"commit_sha": state["commit_sha"]},
                 ":recheck",
             )
+            recheck = FailedTests.model_validate(test.output or {})
+            # Ownership comes first (F3): a signature never outweighs a failure someone owns.
             seen = (
                 test.output is not None
-                and FailedTests.model_validate(test.output).infrastructure
+                and recheck.infrastructure
+                and not recheck.failures
+                and not state.get("owned")
+                and not state.get("merge_conflict")
             )
             targeted = {
                 "reproduced": seen,
@@ -699,3 +794,8 @@ class DiagnosticGraph:
             spec_id=UUID(state["parent_id"]),
         )
         return report
+
+
+def binding(request: DiagnosticRequest) -> str:
+    """The failure a request names. Dependency refs follow readiness, which a verdict may revoke."""
+    return evidence_ref(request.model_dump(mode="json", exclude={"dependency_refs"}))
