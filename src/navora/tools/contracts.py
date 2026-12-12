@@ -11,7 +11,7 @@ from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Self
+from typing import Annotated, Protocol, Self
 from uuid import UUID
 
 from pydantic import BaseModel, Field, JsonValue, ValidationError, model_validator
@@ -144,7 +144,14 @@ _TRUSTED_FIELDS = frozenset(
 
 
 class TransientFailure(Exception):
-    """A failure known to have had no effect; bounded retry is safe."""
+    """A failure known to have had no effect; bounded retry is safe.
+
+    `retry_after` is the provider's own wait, in seconds, honored as a floor (RP04).
+    """
+
+    def __init__(self, *args: object, retry_after: float | None = None):
+        super().__init__(*args)
+        self.retry_after = retry_after
 
 
 class UncertainEffect(Exception):
@@ -152,6 +159,12 @@ class UncertainEffect(Exception):
 
 
 NOT_EXECUTED = object()
+
+
+class Cancellation(Protocol):
+    """What a handler may ask of its cancel token: has the engine asked it to stop?"""
+
+    def is_set(self) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -174,6 +187,8 @@ class ToolContext:
     progress: Callable[[str], None] = field(
         default=lambda milestone: None, compare=False
     )
+    # Set by the engine for each dispatch; never part of the recorded binding.
+    cancel: Cancellation | None = field(default=None, compare=False)
 
 
 def _strict(model: type[BaseModel], value) -> BaseModel:

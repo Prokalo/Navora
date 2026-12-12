@@ -309,8 +309,40 @@ def test_overrunning_read_is_interrupted_even_when_notification_fails(
     )
     result = engine.execute(context(), call(), operation_key="k")
     assert result.error.kind == ErrorCategory.TRANSIENT_FAILURE
-    assert len(progress_callbacks) > 1
+    # One watchdog governs every attempt (WD18): the overrun spent the hard deadline,
+    # so no second dispatch starts even though retry budget remains (RV08).
+    assert len(progress_callbacks) == 1
+    assert result.error.code == "deadline_exhausted"
     assert "execution.absolute_timeout" in alerts
+
+
+def test_a_stale_progress_callback_from_an_earlier_attempt_still_raises_the_timeout(
+    ledger, context
+):
+    now = [0.0]
+    callbacks = []
+    stale_raised = []
+
+    def handler(tool_context, arguments):
+        callbacks.append(tool_context.progress)
+        if len(callbacks) == 1:
+            raise TransientFailure()
+        now[0] += 500  # the second dispatch overruns the one operation deadline
+        with pytest.raises(OperationTimeout):
+            callbacks[0]("validated_tool_result")  # the first attempt's own callback
+        stale_raised.append(True)
+        raise TransientFailure()
+
+    engine = ToolEngine(
+        ledger,
+        ToolRegistry((replace(fetch_git_tags(), handler=handler),)),
+        Policy(),
+        sleep=lambda _: None,
+        monotonic=lambda: now[0],
+    )
+    result = engine.execute(context(), call(), operation_key="k")
+    assert stale_raised == [True] and len(callbacks) == 2
+    assert result.error.code == "deadline_exhausted"
 
 
 def test_never_replay_tool_is_not_retried_or_replayed(ledger, context, effects):

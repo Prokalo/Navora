@@ -358,8 +358,12 @@ def test_ac10_only_a_verified_outcome_settles_an_uncertain_effect(rig, case):
 def test_ac10_backoff_is_bounded_and_permanent_failures_are_not_retried(rig):
     spy, sleeps = Spy(), []
     spy.fail = [TransientFailure()] * 9
-    run(rig.engine(write_tool(spy), sleep=sleeps.append), rig.context())
-    assert sleeps == [1, 2, 4]
+    # Backoff is 2s * 2^(n-1) (RP02); a fixed draw of 0.5 makes the jitter factor exactly 1.
+    run(
+        rig.engine(write_tool(spy), sleep=sleeps.append, randomness=lambda: 0.5),
+        rig.context(),
+    )
+    assert sleeps == [2, 4, 8]
     permanent = Spy()
     permanent.fail = [ValueError("no")]
     result = run(
@@ -371,7 +375,7 @@ def test_ac10_backoff_is_bounded_and_permanent_failures_are_not_retried(rig):
     assert (
         result.status == ToolStatus.FAILED
         and len(permanent.calls) == 1
-        and sleeps == [1, 2, 4]
+        and sleeps == [2, 4, 8]
     )
 
 

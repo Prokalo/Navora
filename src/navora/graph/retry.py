@@ -1,38 +1,246 @@
-"""Shared specification rework: all affected scopes are charged by one event, or none are."""
+"""Retry decisions and reservations: all scopes of a request are charged by one event, or none are."""
 
+from enum import StrEnum
+from threading import Lock
 from uuid import UUID
 
-from navora.contracts.execution import Charge, HumanRetryGrant, RetryReservation
+from navora.config import NonEmptyString
+from navora.contracts.budgets import ReworkOrigin, counter_key, rework_scopes
+from navora.contracts.execution import (
+    BudgetKind,
+    Charge,
+    HumanRetryGrant,
+    RetryReservation,
+    Route,
+    categorize,
+    route,
+)
+from navora.contracts.state import ErrorCategory, ExecutionError, Record
 from navora.identifiers import derive
-from navora.ledger.store import Ledger, PersistenceFailure
+from navora.ledger.projection import RunProjection, StaleCounter
+from navora.ledger.store import Ledger, LedgerConflict, PersistenceFailure
 from navora.policy import Policy
+
+type Scope = tuple[BudgetKind, UUID]
+
+# Bounded re-reads when another writer on the same ledger changes a counter under us.
+_ATTEMPTS = 5
+
+_REASONS = {
+    ErrorCategory.TRANSIENT_FAILURE: "Bounded runtime retry if safe and authorized",
+    ErrorCategory.INVALID_OUTPUT: "Bounded model correction with sanitized feedback",
+    ErrorCategory.VALIDATION_FAILURE: "Specification rework under the shared budget",
+    ErrorCategory.AUTHORIZATION_DENIED: "Denied and audited; never retried",
+    ErrorCategory.BUDGET_EXCEEDED: "Hard budget reached; pause the scope",
+    ErrorCategory.UNCERTAIN_SIDE_EFFECT: "Reconcile before any replay",
+    ErrorCategory.MISSING_INFORMATION: "Pause and request clarification",
+    ErrorCategory.PERSISTENCE_FAILURE: "Fail closed; block dependent work",
+    ErrorCategory.DEPLOYMENT_FAILURE: "Escalate immediately; no automatic repair",
+    ErrorCategory.INTERRUPTED: "Only authorized resumption or recovery",
+    ErrorCategory.UNEXPECTED_FAILURE: "Unclassified; fail closed and escalate",
+}
+
+
+class RetryDecision(Record):
+    route: Route
+    category: ErrorCategory
+    reason: NonEmptyString
+
+
+class NoCharge(Record):
+    """The origin costs no retry (diagnosis, infrastructure): authorized, nothing debited."""
+
+    round_key: NonEmptyString
+
+
+class RecoveryOutcome(StrEnum):
+    REUSE_RESERVATION_AND_DISPATCH = "reuse_reservation_and_dispatch"
+    REUSE_RESULT = "reuse_result"
+    RECONCILE_FIRST = "reconcile_first"
+    PAUSE = "pause"
+
+
+class RecoveryEvidence(Record):
+    reservation_committed: bool
+    started: bool | None = None  # None: unknown, which never proves "not started"
+    result_ref: NonEmptyString | None = None  # a validated recorded result
+    conflicting: bool = False
+    side_effecting: bool = False
+
+
+class RecoveryDecision(Record):
+    outcome: RecoveryOutcome
+    reservation: RetryReservation | None = None
+    result_ref: NonEmptyString | None = None
+
+
+def _used(state: RunProjection, kind: BudgetKind, scope_id: UUID) -> int:
+    if kind == BudgetKind.SPECIFICATION:
+        return state.spec(scope_id).retries_used
+    return state.retry_counters.get(counter_key(kind, scope_id), 0)
 
 
 class RetryEngine:
     def __init__(self, ledger: Ledger, policy: Policy):
         self.ledger, self.policy = ledger, policy
+        self._lock = Lock()
+
+    def decide(
+        self, error: ExecutionError, *, integration: bool = False
+    ) -> RetryDecision:
+        """Trusted classification only: the error carries no model-supplied retry flag."""
+        try:
+            category = categorize(error)
+        except ValueError:  # an unknown kind is never assumed transient
+            category = ErrorCategory.UNEXPECTED_FAILURE
+            return RetryDecision(
+                route=Route.ESCALATE, category=category, reason=_REASONS[category]
+            )
+        return RetryDecision(
+            route=route(error, integration=integration),
+            category=category,
+            reason=_REASONS[category],
+        )
+
+    def audit(self, run_id: UUID, key: str, decision: RetryDecision) -> None:
+        self.ledger.record(run_id, "retry.decided", key, {"decision": decision})
 
     def reserve(
         self, run_id: UUID, round_key: str, spec_ids: tuple[UUID, ...]
     ) -> RetryReservation | None:
         """Reserve one rework for each scope before it executes. `None` means a scope is exhausted."""
+        return self._reserve(
+            run_id,
+            round_key,
+            tuple((BudgetKind.SPECIFICATION, item) for item in spec_ids),
+        )
+
+    def reserve_runtime(
+        self, run_id: UUID, operation_id: UUID, ordinal: int
+    ) -> RetryReservation | None:
+        """The one-based retry of a logical operation; the initial attempt is free."""
+        return self._reserve_one(
+            run_id,
+            f"runtime:{operation_id}:{ordinal}",
+            BudgetKind.RUNTIME,
+            operation_id,
+            ordinal,
+        )
+
+    def reserve_correction(
+        self, run_id: UUID, execution_id: UUID, ordinal: int
+    ) -> RetryReservation | None:
+        return self._reserve_one(
+            run_id,
+            f"correction:{execution_id}:{ordinal}",
+            BudgetKind.MODEL_CORRECTION,
+            execution_id,
+            ordinal,
+        )
+
+    def reserve_for(
+        self,
+        run_id: UUID,
+        round_key: str,
+        origin: ReworkOrigin,
+        parent_id: UUID | None,
+        children: tuple[UUID, ...],
+    ) -> RetryReservation | NoCharge | None:
+        scopes = rework_scopes(origin, parent_id=parent_id, children=children)
+        if not scopes:
+            return NoCharge(round_key=round_key)
+        return self.reserve(run_id, round_key, scopes)
+
+    def recover(
+        self, run_id: UUID, round_key: str, evidence: RecoveryEvidence
+    ) -> RecoveryDecision:
+        """After a simulated crash: never refund, re-charge or blindly replay a started effect."""
+        reservation = self.ledger.state(run_id).reservations.get(round_key)
+        if (
+            reservation is None
+            or not evidence.reservation_committed
+            or evidence.conflicting
+            or (evidence.result_ref is not None and evidence.started is False)
+        ):
+            decision = RecoveryDecision(outcome=RecoveryOutcome.PAUSE)
+        elif evidence.result_ref is not None:
+            decision = RecoveryDecision(
+                outcome=RecoveryOutcome.REUSE_RESULT,
+                reservation=reservation,
+                result_ref=evidence.result_ref,
+            )
+        elif evidence.started is False:
+            decision = RecoveryDecision(
+                outcome=RecoveryOutcome.REUSE_RESERVATION_AND_DISPATCH,
+                reservation=reservation,
+            )
+        else:  # started, or unknown: dispatch may have escaped the ledger
+            outcome = (
+                RecoveryOutcome.RECONCILE_FIRST
+                if evidence.started or evidence.side_effecting
+                else RecoveryOutcome.PAUSE
+            )
+            decision = RecoveryDecision(outcome=outcome, reservation=reservation)
+        self.ledger.record(
+            run_id,
+            "retry.recovery",
+            f"{round_key}:{decision.outcome}",
+            {"round_key": round_key, "outcome": decision.outcome},
+        )
+        return decision
+
+    def _reserve_one(
+        self,
+        run_id: UUID,
+        round_key: str,
+        kind: BudgetKind,
+        scope_id: UUID,
+        ordinal: int,
+    ) -> RetryReservation | None:
+        if ordinal < 1:
+            raise ValueError("Retries are numbered from one")
+        return self._reserve(run_id, round_key, ((kind, scope_id),))
+
+    def _limit(self, kind: BudgetKind) -> int:
+        retries = self.policy.factory.retries
+        return {
+            BudgetKind.RUNTIME: retries.runtime,
+            BudgetKind.MODEL_CORRECTION: retries.model_correction,
+            BudgetKind.SPECIFICATION: retries.specification,
+        }[kind]
+
+    def _reserve(
+        self, run_id: UUID, round_key: str, scopes: tuple[Scope, ...]
+    ) -> RetryReservation | None:
+        # The lock serializes this engine; the re-read covers another writer on the ledger.
+        with self._lock:
+            for _ in range(_ATTEMPTS):
+                try:
+                    return self._reserve_once(run_id, round_key, scopes)
+                except StaleCounter:
+                    continue
+        raise PersistenceFailure("Reservation kept racing; nothing was authorized")
+
+    def _reserve_once(
+        self, run_id: UUID, round_key: str, scopes: tuple[Scope, ...]
+    ) -> RetryReservation | None:
         state = self.ledger.state(run_id)
-        wanted = set(spec_ids)
         if existing := state.reservations.get(round_key):
-            if {charge.scope_id for charge in existing.charges} != wanted:
-                raise PersistenceFailure("Rework round replayed with different scopes")
-            return existing
+            return self._same_scopes(existing, scopes)
         charges, exhausted = [], []
-        for spec_id in dict.fromkeys(spec_ids):
-            counter = state.spec(spec_id).retries_used
-            if counter < self.policy.factory.retries.specification:
-                charges.append(Charge(scope_id=spec_id, expected_consumed=counter))
+        for kind, spec_id in dict.fromkeys(scopes):
+            counter = _used(state, kind, spec_id)
+            if counter < self._limit(kind):
+                charges.append(
+                    Charge(kind=kind, scope_id=spec_id, expected_consumed=counter)
+                )
                 continue
             grant = next(
                 (
                     item
                     for item in state.grants.values()
-                    if item.spec_id == spec_id
+                    if kind == BudgetKind.SPECIFICATION
+                    and item.spec_id == spec_id
                     and item.used < item.granted
                     and item.revoked_at is None
                 ),
@@ -70,10 +278,25 @@ class RetryEngine:
                 else f"policy:{self.policy.version}"
             ),
         )
-        self.ledger.record(
-            run_id, "retry.reserved", round_key, {"reservation": reservation}
-        )
+        try:
+            self.ledger.record(
+                run_id, "retry.reserved", round_key, {"reservation": reservation}
+            )
+        except LedgerConflict:
+            # Another engine committed this round first, with its own timestamp: that is the charge.
+            existing = self.ledger.state(run_id).reservations.get(round_key)
+            if existing is None:
+                raise
+            return self._same_scopes(existing, scopes)
         return reservation
+
+    @staticmethod
+    def _same_scopes(
+        existing: RetryReservation, scopes: tuple[Scope, ...]
+    ) -> RetryReservation:
+        if {(c.kind, c.scope_id) for c in existing.charges} != set(scopes):
+            raise PersistenceFailure("Rework round replayed with different scopes")
+        return existing
 
     def exhausted(self, run_id: UUID, round_key: str) -> tuple[UUID, ...]:
         return tuple(

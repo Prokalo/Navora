@@ -36,6 +36,26 @@ class Retries(ConfigModel):
     diagnostic_rounds: Annotated[int, Field(strict=True, ge=1, le=3)] = 3
 
 
+class RetryBackoff(ConfigModel):
+    """Runtime-retry delay: initial * multiplier^(n-1), with bounded jitter (RP01-RP04)."""
+
+    initial_delay_seconds: Seconds = 2
+    multiplier: Annotated[float, Field(strict=True, ge=1, allow_inf_nan=False)] = 2
+    jitter_ratio: Annotated[float, Field(strict=True, ge=0, le=0.5)] = 0.20
+    respect_retry_after: bool = True
+
+
+class ExecutionControl(ConfigModel):
+    cancellation_grace_seconds: Seconds = 10
+    # How long a recorded "nothing took effect" settlement may authorize a redispatch (SPEC-002.7).
+    settlement_seconds: Seconds = 60
+
+
+def _default(model: type[ConfigModel]):
+    """Left out of the dump while default, so previously pinned digests still match."""
+    return Field(default_factory=model, exclude_if=lambda value: value == model())
+
+
 class Limits(ConfigModel):
     max_steps: Positive = 10
     max_tool_calls: Positive = 30
@@ -102,6 +122,8 @@ class FactoryPolicy(ConfigModel):
     retries: Retries = Field(default_factory=Retries)
     execution_defaults: Limits = Field(default_factory=Limits)
     concurrency: Concurrency = Field(default_factory=Concurrency)
+    retry_backoff: RetryBackoff = _default(RetryBackoff)
+    execution_control: ExecutionControl = _default(ExecutionControl)
     budgets: Budgets = Field(default_factory=Budgets)
     persistence: PersistencePolicy = Field(default_factory=PersistencePolicy)
     # None only in configurations pinned before the test policy existed; left out of the
@@ -138,7 +160,15 @@ class NotificationPolicy(ConfigModel):
 
 class Timeout(ConfigModel):
     inactivity_seconds: Seconds | None = None
-    absolute_seconds: Seconds
+    absolute_seconds: Seconds  # the hard deadline
+    # Soft deadline (WD15); absent means `absolute_warning_ratio` of the hard one.
+    soft_seconds: Seconds | None = Field(None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def validate_soft(self) -> Self:
+        if self.soft_seconds is not None and self.soft_seconds > self.absolute_seconds:
+            raise ValueError("Soft deadline cannot exceed the hard deadline")
+        return self
 
     @model_validator(mode="after")
     def validate_timeouts(self) -> Self:

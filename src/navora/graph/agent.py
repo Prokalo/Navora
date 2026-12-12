@@ -9,11 +9,13 @@ is in the ledger, so re-running it reproduces the same path without new calls.
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import cast
 from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
+from navora.backoff import Randomness
 from navora.context.builder import (
     BuiltContext,
     ContextBuilder,
@@ -22,9 +24,11 @@ from navora.context.builder import (
     Kind,
 )
 from navora.contracts.agent import ROLE_SCHEMAS, AgentInput, AgentResult
-from navora.contracts.execution import ToolStatus, route
+from navora.contracts.budgets import counter_key
+from navora.contracts.execution import BudgetKind, ToolStatus, route
 from navora.contracts.handoffs import InvocationBinding
 from navora.contracts.state import (
+    TERMINAL,
     AgentExecutionState,
     ErrorCategory,
     ExecutionError,
@@ -34,6 +38,7 @@ from navora.contracts.state import (
     Status,
     UsageStatus,
 )
+from navora.graph.attempts import REASONS, gate_retry
 from navora.graph.channels import (
     AgentExecutionGraphState,
     ToolResponseRef,
@@ -48,6 +53,7 @@ from navora.graph.models import (
     Usage,
     problems,
 )
+from navora.graph.supervised import Outcome, run_supervised
 from navora.identifiers import derive
 from navora.ledger.projection import RunProjection
 from navora.ledger.redaction import redact
@@ -62,7 +68,14 @@ from navora.ledger.store import (
 from navora.policy import Policy, Timeout
 from navora.tools.contracts import AGENT_SCOPES, Actor, ToolContext, TransientFailure
 from navora.tools.engine import ToolEngine, hold
-from navora.watchdog import TIMEOUTS, Watchdog, WatchdogState
+from navora.watchdog import (
+    TIMEOUTS,
+    Evidence,
+    Signal,
+    SoftDecision,
+    Watchdog,
+    WatchdogState,
+)
 
 INSTRUCTIONS = {
     Role.ORCHESTRATOR: "Assess complexity, risk and dependencies of the specification.",
@@ -80,6 +93,15 @@ STAGES = {
     Role.BUILDER: Stage.BUILD,
     Role.REVIEWER: Stage.REVIEW,
 }
+
+# Tool failures that end the execution; everything else goes back to the model to correct.
+HALTING = frozenset(
+    {
+        ErrorCategory.TRANSIENT_FAILURE,
+        ErrorCategory.INTERRUPTED,
+        ErrorCategory.UNCERTAIN_SIDE_EFFECT,
+    }
+)
 
 
 class AgentState(AgentExecutionGraphState, total=False):
@@ -113,11 +135,13 @@ class AgentGraph:
         *,
         repository: Path,
         alert: Callable[..., None] = lambda **fields: None,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] | None = None,  # None: really wait, cancellably
         crash: Callable[[str], None] = lambda point: None,
         monotonic: Callable[[], float] = time.monotonic,
+        randomness: Randomness | None = None,
     ):
         self.monotonic = monotonic
+        self.randomness = randomness or engine.randomness  # draws the backoff jitter
         self.ledger, self.engine, self.model, self.policy = (
             ledger,
             engine,
@@ -440,18 +464,48 @@ class AgentGraph:
         return self.run(request)
 
     def _watchdog(self, request: AgentInput) -> Watchdog:
-        """Active time already spent on this invocation survives a restart."""
+        """One watchdog for the whole invocation; time spent before a restart is never reset (WD18)."""
         limits = self.policy.limits(request.role)
-        execution_id = str(request.identity.execution_id)
+        identity = request.identity
+        execution_id = str(identity.execution_id)
+        models = {
+            str(derive(identity.run_id, "model", identity.execution_id, step))
+            for step in range(1, limits.max_steps + 2)
+        }
+        # Backoff after the last progress record still counts as elapsed time.
         spent = max(
             (
-                event.data["active_seconds"]
-                for event in self.ledger.events(request.identity.run_id)
-                if event.type == "execution.progress"
-                and event.data.get("execution_id") == execution_id
+                (
+                    cast(float, event.data["active_seconds"])
+                    if event.type == "execution.progress"
+                    else cast(float, event.data["elapsed_seconds"])
+                )
+                for event in self.ledger.events(identity.run_id)
+                if (
+                    event.type == "execution.progress"
+                    and event.data.get("execution_id") == execution_id
+                )
+                or (
+                    event.type == "retry.scheduled"
+                    and str(event.data.get("operation_id")) in models
+                )
             ),
             default=0,
         )
+        state = WatchdogState(active_seconds=spent)
+        if soft := self.ledger.find(
+            identity.run_id, "watchdog.soft_decision", f"{execution_id}:soft"
+        ):
+            decision = SoftDecision.model_validate(
+                {name: soft.data[name] for name in ("continue_", "reason", "evidence")}
+            )
+            state = state.model_copy(
+                update={
+                    "soft_decision": decision,
+                    "warned_absolute": True,
+                    "latched": () if decision.continue_ else (Signal.SOFT_TIMEOUT,),
+                }
+            )
         return Watchdog(
             Timeout(
                 inactivity_seconds=limits.inactivity_timeout_seconds,
@@ -459,14 +513,67 @@ class AgentGraph:
             ),
             clock=self.monotonic,
             notifications=self.policy.notifications,
-            restored=WatchdogState(active_seconds=spent),
+            restored=state,
+        )
+
+    def _call_timeout(self, agent: Watchdog) -> Timeout:
+        """The model-inference limits, with a hard deadline that never exceeds what the invocation has left."""
+        model = self.policy.tools.timeouts.model_inference
+        left = agent.timeout.absolute_seconds - agent.snapshot().active_seconds
+        hard = max(min(model.absolute_seconds, left), 0.001)
+        return Timeout(
+            # A limit beyond the clamped hard deadline could never fire first, so it is dropped.
+            inactivity_seconds=(
+                model.inactivity_seconds
+                if model.inactivity_seconds is not None
+                and model.inactivity_seconds <= hard
+                else None
+            ),
+            soft_seconds=(
+                model.soft_seconds
+                if model.soft_seconds is not None and model.soft_seconds <= hard
+                else None
+            ),
+            absolute_seconds=hard,
+        )
+
+    @staticmethod
+    def _throttled(check: Callable[[], bool], every: float = 0.1) -> Callable[[], bool]:
+        """The supervisor ticks every 20 ms; reading the ledger that often is wasted work."""
+        last = [float("-inf")]
+
+        def cancelled() -> bool:
+            now = time.monotonic()
+            if now - last[0] < every:
+                return False
+            last[0] = now
+            return check()
+
+        return cancelled
+
+    def _stopped(self, state: AgentState) -> bool:
+        """Cancelled, finished or out of scope: nothing new may be dispatched."""
+        request = state["request"]
+        identity = request.identity
+        run = self.ledger.state(identity.run_id)
+        spec = run.specs.get(str(identity.spec_id))
+        execution = run.executions.get(str(identity.execution_id))
+        return (
+            run.run is None
+            or run.run.status in TERMINAL
+            or (spec is not None and spec.status == Status.CANCELLED)
+            or (execution is not None and execution.status != Status.RUNNING)
+            or self._scope_problem(request, state["scope"], run) is not None
         )
 
     def _supervise(self, state: AgentState, phase: str) -> ExecutionError | None:
         """Record progress, warn, and report an expired agent limit."""
         identity = state["request"].identity
         watchdog = state["watchdog"]
-        signals = watchdog.progress()
+        # Arriving at a cycle after a response or tool result is progress; the first cycle is not.
+        signals = watchdog.progress(
+            Evidence.MODEL_RESPONSE, relevant=state["steps"] > 0
+        )
         key = f"{identity.execution_id}:{state['steps']}:{phase}"
         if self.ledger.find(identity.run_id, "execution.progress", key) is None:
             self.ledger.record(
@@ -479,6 +586,54 @@ class AgentGraph:
                 },
                 spec_id=identity.spec_id,
             )
+        if TIMEOUTS & set(self._report(state, signals, key)):
+            return self._timed_out()
+        return None
+
+    @staticmethod
+    def _timed_out() -> ExecutionError:
+        return _failure(
+            ErrorCategory.BUDGET_EXCEEDED, "agent_timeout", "Agent time limit reached"
+        )
+
+    def _expired(self, state: AgentState, phase: str) -> bool:
+        """A hard, soft-denied or inactivity limit is reached: no further dispatch."""
+        identity = state["request"].identity
+        key = f"{identity.execution_id}:{state['steps'] + 1}:{phase}"
+        return bool(TIMEOUTS & set(self._report(state, state["watchdog"].poll(), key)))
+
+    def _report(
+        self, state: AgentState, signals: tuple[Signal, ...], key: str
+    ) -> tuple[Signal, ...]:
+        """Decide the soft deadline once, then record and alert each signal once."""
+        identity = state["request"].identity
+        watchdog = state["watchdog"]
+        if Signal.SOFT_DEADLINE in signals:
+            # No model call and no retry debit: a deterministic rule over verified evidence.
+            decision = watchdog.evaluate_soft(
+                budgets_ok=self._budget_problem(state) is None,
+                safe=not self._stopped(state),
+            )
+            self.ledger.record(
+                identity.run_id,
+                "watchdog.soft_decision",
+                f"{identity.execution_id}:soft",
+                {
+                    "execution_id": identity.execution_id,
+                    **decision.model_dump(mode="json"),
+                },
+                spec_id=identity.spec_id,
+            )
+            signals += tuple(
+                s for s in watchdog.poll() if s not in signals
+            )  # a denial latches
+        self._record_signals(state, signals, key)
+        return signals
+
+    def _record_signals(
+        self, state: AgentState, signals: tuple[Signal, ...], key: str
+    ) -> None:
+        identity = state["request"].identity
         for signal in signals:
             event_type = (
                 "execution.timeout" if signal in TIMEOUTS else "execution.warning"
@@ -498,13 +653,6 @@ class AgentGraph:
                 dedup_key=f"watchdog:{identity.execution_id}:{signal}",
                 message=f"Agent {signal}",
             )
-        if TIMEOUTS & set(signals):
-            return _failure(
-                ErrorCategory.BUDGET_EXCEEDED,
-                "agent_timeout",
-                "Agent time limit reached",
-            )
-        return None
 
     def _prepare(self, state: AgentState) -> dict:
         if problem := self._config_problem(state):
@@ -765,7 +913,7 @@ class AgentGraph:
                         str(found.data["feedback"]),
                         Usage.model_validate(found.data["usage"]),
                     )
-                response, error = self._complete(call)
+                response, error = self._complete(call, state, operation_id)
             except InvalidDecision as invalid:
                 usage = {
                     "steps": step,
@@ -818,43 +966,147 @@ class AgentGraph:
         }
 
     def _complete(
-        self, call: ModelRequest
+        self, call: ModelRequest, state: AgentState, operation_id: UUID
     ) -> tuple[ModelResponse | None, ExecutionError | None]:
-        attempts = 1 + self.policy.factory.retries.runtime
-        for attempt in range(1, attempts + 1):
+        """Run the model call, retrying transient failures through the shared gate (RA04, RP01-RP09)."""
+        identity = state["request"].identity
+        retry, agent = self.engine.retry, state["watchdog"]
+        # Retries already reserved survive a restart, so a replay reuses them instead of charging again.
+        failures = self.ledger.state(identity.run_id).retry_counters.get(
+            counter_key(BudgetKind.RUNTIME, operation_id), 0
+        )
+        retry_after = None
+        control = self.engine.control_for(identity.run_id)
+        parent = str(
+            identity.execution_id
+        )  # cancelling or quarantining it covers every call
+        try:
+            control.token(parent)
+        except KeyError:
+            control.register(parent, status=Status.RUNNING)
+
+        def audited(error: ExecutionError, ordinal: int):
+            """Classified by the retry engine; whatever it does not cover fails closed."""
+            retry.audit(
+                identity.run_id, f"{operation_id}:{ordinal}", retry.decide(error)
+            )
+            return None, error
+
+        def stopped(reason: str):
+            return None, _failure(
+                ErrorCategory.TRANSIENT_FAILURE, reason, REASONS[reason]
+            )
+
+        def stopped_by_quarantine():
+            return None, _failure(
+                ErrorCategory.INTERRUPTED,
+                "quarantined",
+                "A model call could not be stopped; the execution is quarantined",
+            )
+
+        # Bounded by construction: the gate refuses retry number runtime + 1 (RP11).
+        for _ in range(self.policy.factory.retries.runtime + 2):
+            if control.quarantined(parent):  # a stuck worker may still hold the scope
+                return stopped_by_quarantine()
+            if failures:
+                agent.new_dispatch()
+                if self._expired(
+                    state, "retry"
+                ):  # no reservation for a dispatch that cannot happen
+                    return stopped("deadline_exhausted")
+                gate = gate_retry(
+                    ledger=self.ledger,
+                    retry=retry,
+                    policy=self.policy,
+                    run_id=identity.run_id,
+                    operation_id=operation_id,
+                    ordinal=failures,
+                    watchdog=agent,
+                    cancelled=lambda: self._stopped(state),
+                    sleep=self.sleep,
+                    clock=self.monotonic,
+                    randomness=self.randomness,
+                    retry_after=retry_after,
+                )
+                if gate.reason == "cancelled":
+                    return None, _failure(
+                        ErrorCategory.INTERRUPTED, "cancelled", "Stopped during backoff"
+                    )
+                if not gate.proceed or self._expired(state, "retry"):
+                    return stopped(
+                        gate.reason if not gate.proceed else "deadline_exhausted"
+                    )
+            # The call has its own inactivity and hard limits, but it can never outlive the invocation's.
             watchdog = Watchdog(
-                self.policy.tools.timeouts.model_inference,
+                self._call_timeout(agent),
                 clock=self.monotonic,
                 notifications=self.policy.notifications,
             )
+            scope = f"{parent}:{operation_id}:{failures + 1}"
             try:
-                response = ModelResponse.model_validate(self.model.complete(call))
-                if TIMEOUTS & set(watchdog.poll()):
-                    raise TransientFailure
-                return response, None
-            except TransientFailure:
-                if attempt < attempts:
-                    self.sleep(min(2 ** (attempt - 1), 30))
+                done = run_supervised(
+                    lambda ctx: ModelResponse.model_validate(self.model.complete(call)),
+                    control=control,
+                    scope=scope,
+                    parent_scope=parent,
+                    watchdog=watchdog,
+                    report=lambda signals: self._record_signals(
+                        state, signals, f"{parent}:{state['steps'] + 1}:retry"
+                    ),
+                    cancelled=self._throttled(lambda: self._stopped(state)),
+                )
+                if done.outcome == Outcome.TIMEOUT:
+                    raise TransientFailure  # the stopped call's late result was dropped
+                if done.outcome == Outcome.CANCELLED:
+                    return None, _failure(
+                        ErrorCategory.INTERRUPTED,
+                        "cancelled",
+                        "Stopped during a model call",
+                    )
+                if done.outcome == Outcome.QUARANTINED:
+                    control.quarantine(parent, "worker_still_running")
+                    self.alert(
+                        run_id=identity.run_id,
+                        spec_id=identity.spec_id,
+                        kind="execution.quarantined",
+                        dedup_key=f"quarantine:{identity.execution_id}",
+                        message="Agent model call could not be stopped",
+                    )
+                    return audited(stopped_by_quarantine()[1], failures + 1)
+                return done.value, None
+            except TransientFailure as failure:
+                failures += 1
+                audited(
+                    _failure(
+                        ErrorCategory.TRANSIENT_FAILURE,
+                        "transient",
+                        "Model inference failed transiently",
+                    ),
+                    failures,
+                )
+                retry_after = failure.retry_after
             except PersistenceFailure, InvalidDecision:
                 raise
             except ValidationError:
-                return None, _failure(
-                    ErrorCategory.UNEXPECTED_FAILURE,
-                    "adapter_contract",
-                    "Model adapter broke its contract",
+                return audited(
+                    _failure(
+                        ErrorCategory.UNEXPECTED_FAILURE,
+                        "adapter_contract",
+                        "Model adapter broke its contract",
+                    ),
+                    failures + 1,
                 )
             # Provider failures become a typed model failure.
             except Exception as error:  # noqa: BLE001
-                return None, _failure(
-                    ErrorCategory.UNEXPECTED_FAILURE,
-                    "model_error",
-                    f"Model adapter raised {type(error).__name__}",
+                return audited(
+                    _failure(
+                        ErrorCategory.UNEXPECTED_FAILURE,
+                        "model_error",
+                        f"Model adapter raised {type(error).__name__}",
+                    ),
+                    failures + 1,
                 )
-        return None, _failure(
-            ErrorCategory.TRANSIENT_FAILURE,
-            "retries_exhausted",
-            "Model inference kept failing",
-        )
+        return stopped("retries_exhausted")
 
     def _tools(self, state: AgentState) -> dict:
         request = state["request"]
@@ -958,7 +1210,11 @@ class AgentGraph:
                 call_id=result.call_id,
                 response_ref=result.result_ref or evidence_ref(result),
             )
-            if result.status == ToolStatus.PAUSED:
+            # A spent or held operation ends the execution: handing it back lets the model re-request
+            # it under a new call ID, which would be a fresh budget (RE09, RP11).
+            if result.status == ToolStatus.PAUSED or (
+                result.error is not None and result.error.kind in HALTING
+            ):
                 paused = {
                     "requested_call_ids": tuple(requested),
                     "responses": tuple(responses.values()),
@@ -1015,14 +1271,29 @@ class AgentGraph:
         usage: Usage | None = None,
     ) -> dict:
         """One bounded correction. The step it follows was already counted."""
-        exhausted = state["corrections"] >= self.policy.factory.retries.model_correction
         identity = state["request"].identity
+        # One reservation per correction ordinal: a replayed step reuses it instead of charging twice.
+        # No backoff and no specification retry: only the invocation's own correction scope is spent.
+        exhausted = (
+            self.engine.retry.reserve_correction(
+                identity.run_id, identity.execution_id, state["corrections"] + 1
+            )
+            is None
+        )
         corrections = state["corrections"] + (not exhausted)
+        correction_key = key or f"{identity.execution_id}:{state['steps']}:{kind}"
+        self.engine.retry.audit(
+            identity.run_id,
+            correction_key,
+            self.engine.retry.decide(
+                _failure(ErrorCategory.INVALID_OUTPUT, "invalid_output", feedback)
+            ),
+        )
         # Recorded even when exhausted, so the last call's usage and the stop are on the ledger.
         self.ledger.record(
             identity.run_id,
             "agent.correction",
-            key or f"{identity.execution_id}:{state['steps']}:{kind}",
+            correction_key,
             {
                 "execution_id": identity.execution_id,
                 "step": state["steps"],

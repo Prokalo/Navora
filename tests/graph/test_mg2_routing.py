@@ -67,10 +67,8 @@ def test_an_operation_error_follows_its_route(tmp_path, monkeypatch, stage, cate
         assert halt["category"] == str(category) and halt["code"] == "injected"
         denied = where in {Route.BLOCK, Route.DENY}
         assert outcome.status == (Status.BLOCKED if denied else Status.PAUSED)
-        if where == Route.RUNTIME_RETRY:  # bounded: the first call plus every recovery
-            assert len(calls) == 1 + factory.runtime.policy.factory.retries.runtime
-        else:
-            assert len(calls) == 1
+        # RE09: the executor spent the runtime budget, so Master never re-runs the stage.
+        assert len(calls) == 1
         if where == Route.RECONCILE:
             assert "reconciliation required" in halt["reason"]
 

@@ -28,6 +28,11 @@ BUDGETS = {
 }
 
 
+def counter_key(kind: BudgetKind, scope_id) -> str:
+    """Where a runtime or correction counter lives in the projection; spec counters stay on `SpecState`."""
+    return f"{kind}:{scope_id}"
+
+
 class RetryBudgetState(Record):
     kind: BudgetKind
     scope_kind: ScopeKind

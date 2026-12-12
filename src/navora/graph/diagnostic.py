@@ -63,8 +63,19 @@ MIXED = (
 )
 UNRELATED = "Failures reference unrelated scopes"
 CONTRADICTED = "Ownership evidence contradicts the infrastructure signature"
-# An exhausted retry or correction may try the next round; any other error stops diagnosis.
-SOFT = frozenset({Route.RUNTIME_RETRY, Route.MODEL_CORRECTION})
+# An exhausted correction may try the next round; a spent runtime retry pauses the run
+# (RE09) and any other error stops diagnosis.
+SOFT = frozenset({Route.MODEL_CORRECTION})
+
+
+class RuntimeRetriesSpent(Exception):
+    """A diagnostic tool or model call used its runtime retries: no next round pays for it again."""
+
+    def __init__(self, error):
+        super().__init__(error.message)
+        self.error = error
+
+
 OPERATIONS = frozenset({*COLLECTORS, "run_targeted_test"})
 CHECKS = frozenset({"greptile_review", "run_ci_checks"})  # the delivery gates
 GATES = CHECKS | {"merge_pull_request"}  # a merge that was refused fails a gate too
@@ -636,6 +647,8 @@ class DiagnosticGraph:
     def _stopped(self, state, evidence, *results) -> dict | None:
         """A denial, budget stop or unknown effect ends the investigation; it is never retried."""
         for result in results:
+            if result.error is not None and route(result.error) == Route.RUNTIME_RETRY:
+                raise RuntimeRetriesSpent(result.error)
             if result.error is not None and route(result.error) not in SOFT:
                 cause = f"Diagnosis stopped: {result.error.kind}"
                 return {

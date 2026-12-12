@@ -14,6 +14,7 @@ from pydantic import UUID4, BaseModel, ConfigDict, Field, JsonValue
 
 from navora.config import ConfigurationError, NonEmptyString
 from navora.contracts.agent import AgentResult
+from navora.contracts.budgets import BUDGETS, counter_key
 from navora.contracts.execution import (
     TOOL_TRANSITIONS,
     BudgetKind,
@@ -56,6 +57,10 @@ _VERSION_1_TRANSITIONS = {
     (Status.WAITING, Status.FAILED),
     (Status.RETRYING, Status.BLOCKED),
 }
+
+
+class StaleCounter(ValueError):
+    """A reservation was computed against a counter another writer has since changed."""
 
 
 class UnpinnedConfiguration(ConfigurationError):
@@ -127,6 +132,8 @@ class RunProjection(BaseModel):
     grants: dict[str, HumanRetryGrant] = Field(default_factory=dict)
     reservations: dict[str, RetryReservation] = Field(default_factory=dict)
     exhausted: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    # Runtime and model-correction retries by `counter_key`; absent in older projections.
+    retry_counters: dict[str, int] = Field(default_factory=dict)
     operations: dict[str, OperationRecord] = Field(default_factory=dict)
     integrations: tuple[IntegrationCheckpoint, ...] = ()
     integration_attempts: dict[str, IntegrationAttemptState] = Field(
@@ -676,8 +683,21 @@ def _retry_reserved(state, event, data):
     if reservation.round_key in state.reservations:
         raise ValueError("Rework round already reserved")
     for charge in reservation.charges:
+        if charge.kind in {BudgetKind.RUNTIME, BudgetKind.MODEL_CORRECTION}:
+            if str(charge.scope_id) in state.specs:
+                raise ValueError(
+                    "A runtime or correction reservation never charges specification scopes"
+                )
+            key = counter_key(charge.kind, charge.scope_id)
+            counter = state.retry_counters.get(key, 0)
+            if charge.expected_consumed not in {None, counter}:
+                raise StaleCounter("Reservation was computed against a stale counter")
+            if counter + charge.amount > BUDGETS[charge.kind][1]:
+                raise ValueError("Reservation exceeds the approved retry ceiling")
+            state.retry_counters[key] = counter + charge.amount
+            continue
         if charge.kind != BudgetKind.SPECIFICATION:
-            raise ValueError("A rework reservation charges specification scopes")
+            raise ValueError("Diagnostic rounds are not reserved as retries")
         spec = state.spec(charge.scope_id)
         changes = {}
         if charge.grant_id is None:
@@ -692,7 +712,7 @@ def _retry_reserved(state, event, data):
                 grant, used=counter + charge.amount
             )
         if charge.expected_consumed not in {None, counter}:
-            raise ValueError("Reservation was computed against a stale counter")
+            raise StaleCounter("Reservation was computed against a stale counter")
         if _strict(event) and spec.status == Status.COMPLETED:
             if state.ready(spec.spec_id):
                 raise ValueError(
@@ -959,6 +979,20 @@ def _notification_outcome(state, event, data):
     "reconciliation.completed",
     "reconciliation.blocked",
     "tool.access_denied",
+    "retry.decided",
+    "retry.denied",
+    "retry.scheduled",
+    "retry.recovery",
+    "watchdog.soft_decision",
+    "control.requested",
+    "control.terminated",
+    "control.quarantined",
+    "control.paused",
+    "control.reconciled",
+    "control.cancelled",
+    "control.escalated",
+    "notification.intent",
+    "notification.outcome",
 )
 def _audit_only(state, event, data):
     """Facts retained for audit that change no projected state."""
