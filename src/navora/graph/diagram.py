@@ -2,11 +2,15 @@
 
     uv run python -m navora.graph.diagram           # rewrite docs/architecture/GRAPHS.md
     uv run python -m navora.graph.diagram --check   # fail if the file is out of date
+    uv run python -m navora.graph.diagram --images  # also write one PNG per graph (make graph-images)
 
 The graphs are drawn from the real compiled LangGraph objects, built over mocks: nothing
 runs and nothing touches a repository or a network.
 """
 
+import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +22,13 @@ from navora.human import MockTelegram
 from navora.policy import Policy
 
 TARGET = Path("docs/architecture/GRAPHS.md")
+IMAGES = Path("docs/architecture/graphs")
+# Pinned so the images do not change with the tool. The browser is the system's own: set CHROME
+# to its executable if it is not the macOS Google Chrome (nothing is downloaded for it).
+MERMAID_CLI = "@mermaid-js/mermaid-cli@12.2.0"
+# Master's router can reach every node, so its picture is unreadable: it stays text in GRAPHS.md.
+UNREADABLE = {"Master"}
+CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 HEADER = """# Compiled graphs
 
@@ -31,7 +42,8 @@ function, so LangGraph draws every node as a possible target; read it with
 """
 
 
-def render() -> str:
+def mermaid() -> dict[str, str]:
+    """The Mermaid source of each compiled graph, by name."""
     with TemporaryDirectory() as directory:
         path = Path(directory)
         (path / "repository").mkdir()
@@ -56,11 +68,56 @@ def render() -> str:
             "Diagnostic": DiagnosticGraph(services).graph,
             "Agent execution": services.agents.graph,
         }
-        blocks = [
-            f"## {name}\n\n```mermaid\n{graph.get_graph().draw_mermaid().strip()}\n```\n"
+        return {
+            name: graph.get_graph().draw_mermaid().strip()
             for name, graph in graphs.items()
-        ]
+        }
+
+
+def render() -> str:
+    blocks = [
+        f"## {name}\n\n```mermaid\n{source}\n```\n"
+        for name, source in mermaid().items()
+    ]
     return "\n".join([HEADER, *blocks])
+
+
+def images() -> None:
+    """One PNG per readable graph, drawn locally by the Mermaid CLI with the system browser.
+
+    Needs Node (`npx`) and a Chrome; the first run fetches the pinned CLI from npm. The
+    diagram text itself never leaves the machine.
+    """
+    browser = os.environ.get("CHROME", CHROME)
+    if not Path(browser).exists():
+        raise SystemExit(f"No browser at {browser}: set CHROME to a Chrome executable")
+    IMAGES.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory() as directory:
+        config = Path(directory) / "puppeteer.json"
+        config.write_text(json.dumps({"executablePath": browser}))
+        for name, source in mermaid().items():
+            if name in UNREADABLE:
+                continue
+            stem = name.lower().replace(" ", "-")
+            (Path(directory) / f"{stem}.mmd").write_text(source)
+            subprocess.run(
+                [
+                    "npx",
+                    "--yes",
+                    MERMAID_CLI,
+                    "-i",
+                    str(Path(directory) / f"{stem}.mmd"),
+                    "-o",
+                    str(IMAGES / f"{stem}.png"),
+                    "-p",
+                    str(config),
+                    "-s",
+                    "2",
+                ],
+                check=True,
+                env={**os.environ, "PUPPETEER_SKIP_DOWNLOAD": "1"},
+            )
+            print(f"wrote {IMAGES / f'{stem}.png'}")
 
 
 def main(argv: list[str]) -> int:
@@ -72,6 +129,8 @@ def main(argv: list[str]) -> int:
         return 1
     TARGET.write_text(text)
     print(f"wrote {TARGET}")
+    if "--images" in argv:
+        images()
     return 0
 
 

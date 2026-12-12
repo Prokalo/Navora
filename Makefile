@@ -1,4 +1,4 @@
-.PHONY: all format-check lint typecheck coverage graphs
+.PHONY: all format-check lint typecheck coverage graphs graph-images
 
 all: format-check lint typecheck coverage
 
@@ -17,3 +17,7 @@ coverage:
 
 graphs:
 	uv run --locked python -m navora.graph.diagram
+
+# Needs Node and Chrome; not part of `all`, so the gate stays offline.
+graph-images:
+	uv run --locked python -m navora.graph.diagram --images
