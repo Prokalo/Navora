@@ -13,6 +13,7 @@ Requires Python 3.14+ and [uv](https://docs.astral.sh/uv/).
 uv run python -m navora.graph.demo   # core graph: L3 run with one integration failure
 uv run python -m navora.demo         # foundation demo
 uv run pytest
+make graphs                          # redraw docs/architecture/GRAPHS.md from the compiled graphs
 ```
 
 Neither demo needs a provider, credentials or a network.
