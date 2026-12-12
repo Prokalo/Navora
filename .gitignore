@@ -9,3 +9,4 @@ __pycache__/
 .coverage
 graphify-out/
 
+docs/architecture/graphs/

@@ -14,9 +14,24 @@ uv run python -m navora.graph.demo   # core graph: L3 run with one integration f
 uv run python -m navora.demo         # foundation demo
 uv run pytest
 make graphs                          # redraw docs/architecture/GRAPHS.md from the compiled graphs
+make graph-images                    # also write local PNGs to docs/architecture/graphs/ (git-ignored)
 ```
 
 Neither demo needs a provider, credentials or a network.
+
+### Viewing the graphs
+
+`docs/architecture/GRAPHS.md` holds a Mermaid diagram of each compiled LangGraph graph (Master,
+Spec, Diagnostic, Agent execution). It is generated, and a test fails when it is stale: after
+changing a node or edge run `make graphs` and commit the file, so the change shows in the diff.
+
+`make graph-images` also renders a PNG of the Spec, Diagnostic and Agent execution graphs into
+`docs/architecture/graphs/`, drawn from the compiled graphs by the Mermaid CLI. The images are for
+local inspection only and are git-ignored. It needs Node (`npx`) and Google Chrome; set
+`CHROME=/path/to/chrome` if yours is elsewhere. The first run downloads the pinned CLI from npm.
+The diagram text stays on your machine, and the command is not part of `make all`. Master has no
+image: its router can reach every node, so the picture is unreadable; read its diagram in
+`GRAPHS.md` beside [WORKFLOW.mmd](docs/architecture/WORKFLOW.mmd).
 
 GitHub Actions reports **Quality checks** on every pull request and push to `main`.
 On pull requests limited to `docs/` or Markdown files, the job passes without
