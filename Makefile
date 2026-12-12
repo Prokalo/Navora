@@ -1,4 +1,4 @@
-.PHONY: all format-check lint typecheck coverage
+.PHONY: all format-check lint typecheck coverage graphs
 
 all: format-check lint typecheck coverage
 
@@ -14,3 +14,6 @@ typecheck:
 coverage:
 	uv run --locked coverage run --branch --source=navora -m pytest -q
 	uv run --locked coverage report
+
+graphs:
+	uv run --locked python -m navora.graph.diagram
