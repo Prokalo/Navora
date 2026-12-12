@@ -863,13 +863,17 @@ def test_agent_timeout_after_warning_stops_inference_and_replays_failure(world):
     result = world.run(model, policy, **options)
 
     assert result.status == Status.FAILED
+    # The second call ends on the invocation's hard deadline: it is cut off, its answer is
+    # discarded, and no retry may start (this was an accepted answer plus agent_timeout before RX).
     assert (result.error.kind, result.error.code) == (
-        ErrorCategory.BUDGET_EXCEEDED,
-        "agent_timeout",
+        ErrorCategory.TRANSIENT_FAILURE,
+        "deadline_exhausted",
     )
     assert [call.step for call in model.requests] == [1, 2]
+    assert (
+        len(world.events("model.responded")) == 1
+    )  # the late second answer is dropped
     assert [event.data["signal"] for event in world.events("execution.warning")] == [
-        "inactivity_warning",
         "inactivity_warning",
     ]
     assert [event.data["signal"] for event in world.events("execution.timeout")] == [
@@ -877,7 +881,7 @@ def test_agent_timeout_after_warning_stops_inference_and_replays_failure(world):
     ]
     assert [alert["kind"] for alert in alerts] == [
         "execution.inactivity_warning",
-        "execution.inactivity_warning",
+        "execution.absolute_timeout",  # the call's supervisor, then the retry gate: one dedup key
         "execution.absolute_timeout",
     ]
     assert len(world.events("agent.failed")) == 1

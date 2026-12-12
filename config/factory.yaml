@@ -4,6 +4,14 @@ retries:
   model_correction: 2   # per logical agent invocation (max 2)
   specification: 2      # automatic rework per logical spec (max 2, Workflow v0.6)
   diagnostic_rounds: 3  # per investigation (max 3)
+retry_backoff:         # transient runtime retries only: 2s, 4s, 8s with +-20% jitter
+  initial_delay_seconds: 2
+  multiplier: 2
+  jitter_ratio: 0.20
+  respect_retry_after: true
+execution_control:
+  cancellation_grace_seconds: 10
+  settlement_seconds: 60   # how long a "nothing took effect" settlement may authorize a redispatch
 execution_defaults:
   max_steps: 10
   max_tool_calls: 30

@@ -25,6 +25,7 @@ from navora.contracts.evidence import (
     validate_readiness,
 )
 from navora.contracts.execution import (
+    ROUTES,
     ChildCommit,
     ClassificationError,
     DiagnosticResult,
@@ -57,7 +58,7 @@ from navora.contracts.state import (
     Status,
 )
 from navora.graph.channels import MasterGraphState, validate_channels
-from navora.graph.diagnostic import DiagnosticGraph, cite
+from navora.graph.diagnostic import DiagnosticGraph, RuntimeRetriesSpent, cite
 from navora.graph.evidence_index import LedgerEvidenceIndex
 from navora.graph.handoffs import FailureIntent, accept_spec_result
 from navora.graph.recovery import unsettled
@@ -224,8 +225,12 @@ class MasterGraph:
             clarifications=clarifications,
         )
         if result.error:
+            # RE09 and EC: a spent runtime budget, a quarantine or a controlled stop pauses, never blocks.
+            spent = route(result.error) in {Route.RUNTIME_RETRY, Route.PAUSE}
             return self._halted(
-                f"assessment failed: {result.error.kind}", Status.BLOCKED
+                f"assessment failed: {result.error.kind}",
+                Status.PAUSED if spent else Status.BLOCKED,
+                result.error if spent else None,
             )
         try:
             level = classify(result.output)
@@ -524,15 +529,11 @@ class MasterGraph:
     ) -> dict:
         """Route one failed operation by its category (O-15); no category has a silent default."""
         where = route(error, integration=integration)
-        recoveries = state.get("recoveries", 0)
         if where == Route.DIAGNOSE and failure:
             # A validation failure on integration is attributed before anyone pays.
             return self._integration_failed(run_id, **failure)
-        if (
-            where == Route.RUNTIME_RETRY
-            and recoveries < self.s.policy.factory.retries.runtime
-        ):
-            return {"next": node, "recoveries": recoveries + 1}  # bounded recovery
+        # RUNTIME_RETRY needs no branch: the executor already spent its runtime budget on this
+        # operation (RE09, RP11), so a re-run under a new key would stack a second one. It pauses below.
         if where == Route.CLARIFY:
             return self._stopped(
                 self._root(run_id),
@@ -1241,15 +1242,22 @@ class MasterGraph:
             return self._legacy("the recorded failure has no failure identity")
         key = str(recorded.data["failure_id"])
         request = self._request(run_id, recorded, key)
-        report = self.diagnostics.run(
-            run_id,
-            root,
-            failure_stage=request.failure_stage,
-            commit_sha=request.candidate_commit,
-            key=key,
-            request=request,
-            index=LedgerEvidenceIndex(self.s.ledger, run_id),
-        )
+        try:
+            report = self.diagnostics.run(
+                run_id,
+                root,
+                failure_stage=request.failure_stage,
+                commit_sha=request.candidate_commit,
+                key=key,
+                request=request,
+                index=LedgerEvidenceIndex(self.s.ledger, run_id),
+            )
+        except (
+            RuntimeRetriesSpent
+        ) as spent:  # RE09: pause, not another diagnostic round
+            return self._halted(
+                f"diagnosis failed: {spent.error.kind}", Status.PAUSED, spent.error
+            )
         known = frozenset(self.s.state(run_id).spec(root).child_spec_ids)
         recorded_report = self.s.state(run_id).diagnoses.get(str(request.diagnosis_id))
         if not self._answers(request, report, known) or (
@@ -1785,7 +1793,11 @@ class MasterGraph:
                 {"category": "deployment_failure"},
                 spec_id=root,
             )
-            return self._halted("deployment failure requires a human", Status.PAUSED)
+            return self._halted(
+                "deployment failure requires a human",
+                Status.PAUSED,
+                escalate=ErrorCategory.DEPLOYMENT_FAILURE,
+            )
         self.s.record(
             run_id,
             "delivery.updated",
@@ -1973,8 +1985,14 @@ class MasterGraph:
         return None
 
     def _halted(
-        self, reason: str, status: Status, error: ExecutionError | None = None
+        self,
+        reason: str,
+        status: Status,
+        error: ExecutionError | None = None,
+        *,
+        escalate: ErrorCategory | None = None,
     ) -> dict:
+        """`escalate` names a category the halt already recorded itself: it only marks the intent record."""
         typed = {"code": error.code, "category": str(error.kind)} if error else {}
         return {
             "next": "halt",
@@ -1983,6 +2001,7 @@ class MasterGraph:
                 "reason": reason,
                 "status": status.value,
                 **typed,
+                **({"escalate": escalate.value} if escalate else {}),
             },
         }
 
@@ -2003,6 +2022,37 @@ class MasterGraph:
                 },
             },
             spec_id=UUID(failure["spec_id"]) if "spec_id" in failure else root,
+        )
+        scope = UUID(failure["spec_id"]) if "spec_id" in failure else root
+        # EC: the intent to pause or escalate, with reason, scope, evidence and attempt history. It
+        # approves nothing: the human decision belongs to SPEC-002.8.
+        category = failure.get("category") or failure.get("escalate")
+        escalated = "escalate" in failure or category in {
+            item.value for item, where in ROUTES.items() if where == Route.ESCALATE
+        }
+        self.s.record(
+            run_id,
+            "control.escalated" if escalated else "control.paused",
+            key,
+            {
+                "scope": str(scope),
+                "reason": failure["reason"],
+                "status": failure["status"],
+                "evidence": {
+                    **{name: failure[name] for name in ("code",) if name in failure},
+                    **({"category": category} if category else {}),
+                },
+                "attempt_history": [
+                    {
+                        "attempt_id": str(item.attempt_id),
+                        "number": item.number,
+                        "status": item.status.value,
+                    }
+                    for item in self.s.state(run_id).attempts_for(scope)
+                ],
+                "approved": False,
+            },
+            spec_id=scope,
         )
         status = Status(failure["status"])
         cause = Cause.FAIL_CLOSED if status == Status.BLOCKED else Cause.INTERVENTION

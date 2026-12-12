@@ -66,6 +66,17 @@ SPEC-002.3 pins validated policy and exact tool versions and digests for new run
 Recovery reports a failed run as blocked and continues with the others.
 SPEC-002.4 checks identity, assigned resources, scope and current revocations before
 every dispatch, retry, resume and cached result ([closeout](docs/architecture/SPEC-002.4-CLOSEOUT.md)).
+SPEC-002.7 accounts for every retry in one place ([closeout](docs/architecture/SPEC-002.7-CLOSEOUT.md),
+[decision map](docs/architecture/SPEC-002.7-DECISION-MAP.md)). A transient tool or model failure is retried at
+most 3 times per logical operation, after 2, 4 and 8 seconds (±20%, a provider Retry-After is a minimum),
+each retry reserved in the ledger before it runs. When that budget is spent the scope pauses and the owner
+is notified: nothing re-runs it. Each operation has one watchdog with an inactivity limit, a soft deadline
+(75% of the hard one, decided by rule from verified progress) and a hard deadline that no retry resets.
+The watchdog and the cancellation grace period run outside the operation (a worker thread), so a handler that
+never returns is interrupted, and quarantined if it ignores cancellation; its late result is discarded.
+Tune `retry_backoff`, `execution_control.cancellation_grace_seconds` and `execution_control.settlement_seconds` (how long
+a recovery verdict that an interrupted operation took no effect is trusted before the adapter is asked again) in `config/factory.yaml` and
+`soft_seconds` per timeout in `config/tools.yaml`; the defaults leave existing policy digests unchanged.
 See [the roadmap](docs/architecture/SPEC-002-ROADMAP.md) for remaining work, the [02.2 closeout](docs/architecture/SPEC-002.2-CLOSEOUT.md) for
 compatibility changes, and [ledger recovery](docs/architecture/SPEC-002-LEDGER-RECOVERY.md)
 before opening a database written by an earlier version.
@@ -90,8 +101,9 @@ These have no approved policy yet, so the run pauses or blocks instead of guessi
 
 Still mocked or deferred: real models and SDK sandbox (phase 03), complexity scoring
 (04), parallel workers and real branch integration (05), GitHub, Greptile and CI (06),
-real Telegram (07). Timeouts are cooperative: a tool that never reports back cannot be
-preempted until it runs in an isolated process.
+real Telegram (07). A handler that never returns is quarantined, not killed: its thread cannot be
+terminated until it runs in an isolated process (phase 03), and a quarantine is not remembered across a
+restart (SPEC-002.9). Authorization to resume a paused or quarantined scope is SPEC-002.8.
 
 ## Configure a target
 

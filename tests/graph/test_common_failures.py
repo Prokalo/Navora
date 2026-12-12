@@ -5,7 +5,7 @@ from factory import INTEGRATION, PARENT, THREE, Factory
 from mg_support import effects, events, l3, roles, used
 
 from navora.contracts.agent import AgentResult
-from navora.contracts.execution import Route, route
+from navora.contracts.execution import BudgetKind, Route, route
 from navora.contracts.lifecycle import validate_stage
 from navora.contracts.state import (
     Action,
@@ -66,9 +66,13 @@ def test_technical_exhaustion_is_not_specification_rework(tmp_path):
     factory = Factory(tmp_path, scripts={"builder:root": [{"bad": 1}] * 3})
     outcome = factory.start()  # correction exhausted: invalid output three times
     assert outcome.status == Status.PAUSED and outcome.pending is None
-    assert used(factory, outcome, "root") == [0] and not events(
-        factory, outcome, "retry.reserved"
-    )
+    # Corrections are charged to their own scope, never to the specification's.
+    assert used(factory, outcome, "root") == [0] and not [
+        charge
+        for item in events(factory, outcome, "retry.reserved")
+        for charge in item.data["reservation"]["charges"]
+        if charge["kind"] != BudgetKind.MODEL_CORRECTION
+    ]
     assert effects(factory, "run_tests", "push_branch") == []
 
 

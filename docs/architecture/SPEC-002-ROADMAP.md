@@ -15,7 +15,7 @@ live in `specs/`, which is not version controlled.
 | 02.4 | Executor, permissions, reference tool, mocks | `tools/engine.py`, `tools/git_tags.py` | **Closed** against SPEC-002.4 revision 1.0 on 2026-12-09, with the deferrals below ([closeout](SPEC-002.4-CLOSEOUT.md)) |
 | 02.5 | Agent graph, context builder, budgets, alerts | `graph/agent.py`, `context/` | Implemented early; does not use the 02.2 contracts |
 | 02.6 | Master, spec and diagnostic routing; integration mocks | `graph/master.py`, `spec.py`, `diagnostic.py`, `graph/evidence_index.py` | **Complete offline** against SPEC-002.6, owner-approved 2026-12-11; frozen matrix in [SPEC-002.6-ACCEPTANCE-MATRIX.md](SPEC-002.6-ACCEPTANCE-MATRIX.md), open items below ([closeout](SPEC-002.6-CLOSEOUT.md)) |
-| 02.7 | Retries, reservations, watchdogs | `graph/retry.py`, `watchdog.py` | Implemented early; not audited |
+| 02.7 | Retries, reservations, watchdogs | `graph/retry.py`, `graph/attempts.py`, `graph/supervised.py`, `backoff.py`, `watchdog.py`, `control.py`, `tools/engine.py` | **Complete offline** against SPEC-002.7, owner-approved 2026-12-12; evidence, decision map and deferrals in the [closeout](SPEC-002.7-CLOSEOUT.md) and [decision map](SPEC-002.7-DECISION-MAP.md) |
 | 02.8 | Human gate, mock Telegram, resume | `human.py` | Implemented early; open policies below |
 | 02.9 | Event sourcing, projections, checkpoints, reconciliation | `ledger/`, `graph/recovery.py`, `graph/runtime.py` | Implemented early; two event streams remain |
 | 02.10 | Offline validation and regressions | `tests/`, demos | Passing, but must be repeated once 02.3–02.9 are closed |
@@ -75,7 +75,7 @@ convenience, or a path no registered tool reaches today.
 | L2 | Low | `load_policy` accepts a `revocations.yaml` in any config directory, but `Runtime` reads only `OWNER_REVOCATIONS` or `revocations=` | An owner can edit the wrong file | Documented in the README | 02.10 revalidation |
 | N5 | Low | A hold is notified once per operation and cause | Holding the same operation again later is silent | Notification policy belongs to the human gate | 02.8 |
 | N7 | Low | A held run cannot be cancelled, and each resume adds an audit event | A permanent revocation leaves the run resumable forever | Needs the operator actions of O-28 | With O-28 |
-| W1 | Low | Watchdog accounting around holds was reviewed by reading only | Held time is not counted, by construction; not timed | 02.7 is not audited yet | 02.7 |
+| W1 | Low | Watchdog accounting around holds was reviewed by reading only | Held time is not counted, by construction; not timed | 02.7 is not audited yet | 02.7 (closed: a watchdog lives for one operation, and a held or paused run has none running) |
 
 #### 02.4 validation still required
 
@@ -114,10 +114,13 @@ Status after SPEC-002.6 (details and tests in the [closeout](SPEC-002.6-CLOSEOUT
 
 ### 02.7 Retries and watchdogs
 
-| ID | Obligation |
-|---|---|
-| O-16 | Build reservations with `rework_scopes` and `preview_reservation`. |
-| O-17 | Express runtime, model correction and diagnostic counters as `RetryBudgetState`. |
+| ID | Status | Obligation |
+|---|---|---|
+| O-16 | Closed with a limit | Reservations charge every scope in one event. Master builds the scopes itself (`_reserve`); `RetryEngine.reserve_for` applies `rework_scopes` but has no production caller, and `preview_reservation` is unused. |
+| O-17 | Closed | Runtime and correction counters live in `RunProjection.retry_counters`; the executor validates them as `RetryBudgetState` (`ToolEngine._within_budgets`). Diagnostic rounds keep the 02.6 mechanism. |
+
+SPEC-002.7 deferrals, all owner-authorized and listed in the [closeout](SPEC-002.7-CLOSEOUT.md):
+SPEC-002.8 (O-29), SPEC-002.9 (O-30 to O-32), Phase 03 (O-33 to O-35) and Phase 05 (O-36) below.
 
 ### 02.8 Human gate
 
@@ -125,6 +128,7 @@ Status after SPEC-002.6 (details and tests in the [closeout](SPEC-002.6-CLOSEOUT
 |---|---|
 | O-18 | **Clarification during the initial assessment.** The run is `BLOCKED` with no pending decision, because the gate needs a classified specification. `PreClassificationState` is the contract. |
 | O-19 | Grant revocation and expiry; the record supports revocation but nothing issues it. |
+| O-29 | **From 02.7:** authorization to lift a paused or quarantined scope, and human grants of extra retries. `ExecutionControl` has no resume API on purpose. |
 | O-20 | Undecided policies that pause the run today: revise and replan; propagating one child's cancellation (a finished child stays `COMPLETED`); recovery from exhausted technical or model failures. |
 
 ### 02.9 Event sourcing and persistence
@@ -134,6 +138,17 @@ Status after SPEC-002.6 (details and tests in the [closeout](SPEC-002.6-CLOSEOUT
 | O-21 | **Consolidate the event streams.** The runtime writes `ledger.LedgerEvent` with free-form data. The typed version 2 `contracts.Event` has no producer, and `SQLiteStore` refuses it. GC14 requires one. |
 | O-22 | Persist state before classification; the Foundation `Checkpoint` requires a classified root. |
 | O-23 | Replace the manual projection rebuild with a migration policy. |
+| O-30 | **From 02.7:** durable timer restoration. A crash in the middle of a first attempt loses its elapsed time, so the hard deadline restarts; only failed attempts leave a stamp. |
+| O-31 | **From 02.7:** durable quarantine and control state. The control registry (`tools/engine.py`) is process-local, keyed by ledger path and run, and never pruned; control event keys carry a per-process epoch. |
+| O-32 | **From 02.7:** durable retry and reservation reconstruction, and a bound on how long a recorded "nothing took effect" settlement may be trusted (today `execution_control.settlement_seconds`, 60 s, then the adapter is asked again). |
+
+### Phase 03, real models and sandbox
+
+| ID | Obligation |
+|---|---|
+| O-33 | **From 02.7:** real SDK and transport retries must be verified against the single retry gate (`graph/attempts.py`); no provider-level retry may stack on it (RV09). |
+| O-34 | **From 02.7:** forced termination. Threads cannot be killed, so a non-cooperative handler or model call is quarantined and abandoned (`ThreadTerminator.force` is always unsupported); isolated processes are needed to terminate it. |
+| O-35 | **From 02.7:** pass the cancel token to model adapters (`ModelAdapter.complete` receives none), so a hung call stops within the grace period instead of burning all of it. |
 
 ### Phase 05, real workspaces and parallel work
 
@@ -142,6 +157,7 @@ Status after SPEC-002.6 (details and tests in the [closeout](SPEC-002.6-CLOSEOUT
 | O-27 | **Mandatory prerequisite for worktree-based parallel execution.** `fetch_git_tags` refuses a linked worktree, so agents working in one cannot read their repository. Support requires verifying that the worktree's `gitdir` and `commondir` lead back to the assigned repository, and tests that a forged link is refused. |
 | O-24 | Revalidation must test the dependent's commit composed with the new dependency commits. Mocks test the commit identifier only. |
 | O-25 | With parallel attempts, a dependency can change while a dependent is being built. Readiness records dependency versions at grant time, not at build time, and must compare both. |
+| O-36 | **From 02.7:** run independent children in parallel. Child pause, dependent blocking and the integration gate are enforced by the sequential master and simulated in `ExecutionControl` (`pause_scope`, `can_integrate`); real concurrent dispatch and cancellation of active children need this phase. |
 
 ### Phase 06, real delivery
 
