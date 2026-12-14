@@ -304,6 +304,21 @@ decision, reconciliation or elapsed time lifts nothing.
 RUNTIME_RECOVERY request, reported as the outcome's pending decision, and resumes on RESUME or
 cancels the run on CANCEL. Master's own lifts after an answer cite that answer.
 
+## Runtime recovery and quarantine release (SPEC-002.8 VA-10/11)
+
+A PAUSED halt from a transient, budget or interrupted operation in delivery, integration or parent
+tests asks RUNTIME_RECOVERY; a quarantined one asks QUARANTINE_RELEASE. RESUME re-enters that node
+with a new turn, so operations get new keys: the exhausted one keeps its record and no
+specification retry is spent. A failed merge or deploy goes back to approval. Deployment failures
+and BLOCKED halts offer nothing.
+
+A release is denied while any worker under the operation is alive or the adapter cannot verify
+its effect (`ToolEngine.release`), and the request is asked again. An idle quarantined operation may
+now be settled. `control.released` records the decision.
+
+Limits: halts inside agent steps (assessment, planning, specification execution) offer no RESUME
+and stay paused. Quarantine is process-local until SPEC-002.9.
+
 ## Open authorization risks
 
 None of these was shown reachable from agent output, tool results or a resumed checkpoint.

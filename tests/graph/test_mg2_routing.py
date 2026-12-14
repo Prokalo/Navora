@@ -62,7 +62,16 @@ def test_an_operation_error_follows_its_route(tmp_path, monkeypatch, stage, cate
     elif where == Route.CLARIFY:
         assert outcome.pending.type == "INPUT"
     else:
-        assert outcome.pending is None
+        # A technical pause a human may resume asks; every other halt stays a halt.
+        technical = {
+            ErrorCategory.TRANSIENT_FAILURE,
+            ErrorCategory.BUDGET_EXCEEDED,
+            ErrorCategory.INTERRUPTED,
+        }
+        if category in technical:
+            assert outcome.pending.type == "RUNTIME_RECOVERY"
+        else:
+            assert outcome.pending is None
         halt = events(factory, outcome, "error.detected")[-1].data
         assert halt["category"] == str(category) and halt["code"] == "injected"
         denied = where in {Route.BLOCK, Route.DENY}

@@ -215,7 +215,10 @@ def run_supervised[T](
                 break
             done.wait(poll_seconds)
     finally:
-        terminator.detach(scope, op)
+        if (
+            done.is_set()
+        ):  # a worker that is still running stays on record: it may yet act
+            terminator.detach(scope, op)
         control.end_operation(scope, op)
     ok, payload = box[0]
     if not ok:

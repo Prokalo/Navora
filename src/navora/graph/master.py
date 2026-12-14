@@ -52,6 +52,7 @@ from navora.contracts.state import (
     DecisionType,
     ErrorCategory,
     ExecutionError,
+    HumanDecisionState,
     Role,
     SpecState,
     Stage,
@@ -66,6 +67,16 @@ from navora.graph.services import Services, TransitionRejected
 from navora.graph.spec import SpecGraph, SpecOutcome, current_versions, rework_key
 from navora.identifiers import derive
 from navora.ledger.store import IntegrityFailure
+
+# Master nodes a human may resume after a technical pause, and where each re-enters.
+RESUMABLE = {
+    "deliver": "deliver",
+    "checks": "checks",
+    "merge": "approval",
+    "deploy": "approval",
+    "integrate": "integrate",
+    "parent_tests": "parent_tests",
+}
 
 NODES = (
     "orchestrate",
@@ -139,6 +150,8 @@ class MasterGraph:
                     if invalid
                     else self._adapt(run_id, name, state) or method(run_id, state)
                 )
+                if update.get("next") == "halt":  # where a recovery would re-enter
+                    update["failure"] = {"node": name, **update["failure"]}
             except TransitionRejected as error:
                 if name == "halt":
                     raise
@@ -1896,6 +1909,7 @@ class MasterGraph:
         gate = state["gate"]
         spec_id = UUID(gate["spec_id"])
         asking = gate["kind"] == "input"
+        recovery = gate["kind"] in {"runtime", "quarantine"}
         # A question asked again after an answer is a new request, not the answered one.
         answered = len(state.get("clarifications", {}).get(str(spec_id), ()))
         decision = self._await(
@@ -1903,14 +1917,20 @@ class MasterGraph:
             spec_id,
             f"{gate['kind']}:{gate['round_key']}:{spec_id}"
             + (f":{answered}" if asking and answered else ""),
-            decision_type=DecisionType.INPUT if asking else DecisionType.INTERVENTION,
-            action=gate["kind"],
+            decision_type={
+                "input": DecisionType.INPUT,
+                "runtime": DecisionType.RUNTIME_RECOVERY,
+                "quarantine": DecisionType.QUARANTINE_RELEASE,
+            }.get(gate["kind"], DecisionType.INTERVENTION),
+            action=f"resume:{gate['round_key']}" if recovery else gate["kind"],
             reason=gate["reason"],
         )
         if decision is None:
             return {"next": "human"}
         if decision.selected_action == Action.CANCEL:
             return self._cancel(run_id, spec_id, str(decision.decision_id))
+        if recovery:
+            return self._recovered(run_id, state, gate, decision)
         if asking:
             clarifications = dict(state.get("clarifications", {}))
             clarifications[str(spec_id)] = [
@@ -1957,6 +1977,59 @@ class MasterGraph:
                     lift=str(decision.decision_id),
                 )
         return update
+
+    def _again(self, gate: dict, reason: str) -> dict:
+        """Not safe yet: stay paused and ask again, for the same node, under a new request."""
+        update = self._halted(reason, Status.PAUSED)
+        quarantined = gate["kind"] == "quarantine"
+        update["failure"] |= {
+            "node": gate["node"],
+            "category": (
+                ErrorCategory.UNCERTAIN_SIDE_EFFECT
+                if quarantined
+                else ErrorCategory.INTERRUPTED
+            ).value,
+            **(
+                {"code": "quarantined", "operation_id": gate["operation_id"]}
+                if quarantined
+                else {}
+            ),
+        }
+        return update
+
+    def _recovered(
+        self, run_id: UUID, state: MasterState, gate: dict, decision: HumanDecisionState
+    ) -> dict:
+        """RESUME or RELEASE_QUARANTINE: settle what is unsettled, then one new logical operation."""
+        spec_id = UUID(gate["spec_id"])
+        if gate["kind"] == "quarantine" and not self.s.engine.release(
+            run_id, UUID(gate["operation_id"]), str(decision.decision_id)
+        ):
+            return self._again(
+                gate,
+                "quarantine release denied: the operation is not shown to be stopped",
+            )
+        for item in self.s.state(run_id).operations.values():
+            if unsettled(item) and self.s.engine.settle(run_id, item.operation_id) in {
+                ToolStatus.RUNNING,
+                ToolStatus.RECONCILING,
+                ToolStatus.PAUSED,
+            }:
+                return self._again(
+                    gate, "reconciliation required: an effect could not be verified"
+                )
+        spec = self.s.state(run_id).specs.get(str(spec_id))
+        if spec is not None and spec.status == Status.PAUSED:
+            self.s.move(
+                run_id,
+                spec_id,
+                f"recovered:{decision.decision_id}",
+                status=Status.RUNNING,
+                cause=Cause.DECISION_RESOLVED,
+                lift=str(decision.decision_id),
+            )
+        # A fresh turn keys every operation anew: the exhausted ones keep their record.
+        return {"next": gate["resume"], "recoveries": state.get("recoveries", 0) + 1}
 
     def _cancel(self, run_id: UUID, spec_id: UUID, key: str) -> dict:
         known = self.s.state(run_id).specs.get(
@@ -2024,7 +2097,19 @@ class MasterGraph:
         escalate: ErrorCategory | None = None,
     ) -> dict:
         """`escalate` names a category the halt already recorded itself: it only marks the intent record."""
-        typed = {"code": error.code, "category": str(error.kind)} if error else {}
+        typed = (
+            {
+                "code": error.code,
+                "category": str(error.kind),
+                **(
+                    {"operation_id": str(error.operation_id)}
+                    if error.operation_id
+                    else {}
+                ),
+            }
+            if error
+            else {}
+        )
         return {
             "next": "halt",
             "failure": {
@@ -2113,4 +2198,43 @@ class MasterGraph:
             dedup_key=key,
             message=failure["reason"],
         )
-        return {"next": END}
+        offer = self._offer(failure)
+        if offer is None:
+            return {"next": END}
+        kind, node = offer
+        return {
+            "next": "human",
+            "gate": {
+                "kind": kind,
+                "spec_id": str(scope),
+                "round_key": key,
+                "resume": node,
+                "node": failure["node"],
+                "reason": failure["reason"],
+                **(
+                    {"operation_id": failure["operation_id"]}
+                    if "operation_id" in failure
+                    else {}
+                ),
+            },
+        }
+
+    @staticmethod
+    def _offer(failure: dict) -> tuple[str, str] | None:
+        """A technical pause a human may resume, and the node to re-enter. Else it stays halted."""
+        node = RESUMABLE.get(failure.get("node", ""))
+        if (
+            node is None
+            or failure["status"] != Status.PAUSED.value
+            or "escalate" in failure
+        ):
+            return None
+        if failure.get("code") == "quarantined":
+            return "quarantine", node
+        if failure.get("category") in {
+            ErrorCategory.TRANSIENT_FAILURE.value,
+            ErrorCategory.BUDGET_EXCEEDED.value,
+            ErrorCategory.INTERRUPTED.value,
+        }:
+            return "runtime", node
+        return None

@@ -541,7 +541,10 @@ class ToolEngine:
             if (
                 not held
                 or operation.status not in _INTERRUPTED
-                or self._contained(run_id, operation_id)
+                or (
+                    self._contained(run_id, operation_id)
+                    and not self._idle(run_id, operation_id)
+                )
             ):
                 return operation.status
             request = self.ledger.find(run_id, "tool.requested", str(operation_id))
@@ -931,6 +934,30 @@ class ToolEngine:
                 except KeyError:
                     control.register(name, parent=parent, status=Status.RUNNING)
         return str(operation_id)
+
+    def _idle(self, run_id: UUID, operation_id: UUID) -> bool:
+        try:
+            return self.control_for(run_id).idle(str(operation_id))
+        except KeyError:
+            return False
+
+    def release(self, run_id: UUID, operation_id: UUID, authorization: str) -> bool:
+        """Lift the containment of one operation; False while it is not provably safe.
+
+        A worker that may still act, or an effect the adapter cannot verify, keeps it closed.
+        """
+        if not self._idle(run_id, operation_id):
+            return False
+        control = self.control_for(run_id)
+        if self.settle(run_id, operation_id) in {
+            ToolStatus.RUNNING,
+            ToolStatus.VALIDATING,
+            ToolStatus.RECONCILING,
+            ToolStatus.PAUSED,
+        }:
+            return False
+        control.settle_below(str(operation_id), "verified by reconciliation")
+        return control.release(str(operation_id), authorization)
 
     def _contained(self, run_id: UUID, operation_id: UUID) -> bool:
         try:

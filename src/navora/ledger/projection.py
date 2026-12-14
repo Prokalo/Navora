@@ -1022,6 +1022,7 @@ def _notification_outcome(state, event, data):
     "control.requested",
     "control.terminated",
     "control.quarantined",
+    "control.released",
     "control.paused",
     "control.reconciled",
     "control.cancelled",
