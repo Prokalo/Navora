@@ -90,20 +90,32 @@ the file is missing or malformed, every tool call is denied. The file is
 the one in this source checkout, wherever the process starts; pass an absolute
 `Runtime(revocations=...)` to use another.
 
+### Answering a request
+
+A waiting or paused run reports its request in `RunOutcome.pending`; the owner answers it with
+`Runtime.reply(HumanReply(...))`. A reply is authenticated (transport token, actor, chat) before
+anything is written, and authorizes one thing once. Answers: `APPROVE` / `REJECT` a delivery,
+`CLARIFY` a question, `RETURN_TO_BUILDER` or `REVISE_AND_REPLAN` an exhausted specification
+(extra retries are explicit and finite), `RESUME` a technical pause, `RELEASE_QUARANTINE`, or
+`CANCEL` where cancelling is still possible. A paused or quarantined scope is lifted only by such
+an answer.
+
 ### Where it stops on purpose
 
-These have no approved policy yet, so the run pauses or blocks instead of guessing:
+These pause or block instead of guessing:
 
-- "revise the specification and replan" re-entry;
-- propagating the cancellation of one L3 child;
-- recovery from exhausted technical or model failures;
-- clarification requested during the initial assessment.
+- a technical pause inside an agent step (assessment, planning, specification execution) offers
+  no resume;
+- revising an L3 parent or a merged change, or revising without an authorized retry, records the
+  revision and holds the work;
+- cancelling the rework of a completed L3 child halts the parent;
+- a deployment failure escalates; nothing is retried or repaired automatically.
 
 Still mocked or deferred: real models and SDK sandbox (phase 03), complexity scoring
 (04), parallel workers and real branch integration (05), GitHub, Greptile and CI (06),
 real Telegram (07). A handler that never returns is quarantined, not killed: its thread cannot be
 terminated until it runs in an isolated process (phase 03), and a quarantine is not remembered across a
-restart (SPEC-002.9). Authorization to resume a paused or quarantined scope is SPEC-002.8.
+restart (SPEC-002.9). A quarantine is released only once its workers have stopped and its effect is verified (SPEC-002.8).
 
 ## Configure a target
 
