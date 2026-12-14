@@ -620,6 +620,8 @@ class MasterGraph:
         stopped = None
         for child in self._ordered_children(run_id):
             run = self.s.state(run_id)
+            if run.spec(child.spec_id).status == Status.CANCELLED:
+                continue
             if (
                 run.ready(child.spec_id)
                 and run.spec(child.spec_id).status == Status.COMPLETED
@@ -660,6 +662,15 @@ class MasterGraph:
                 stopped = stopped or (child.spec_id, outcome)
         if stopped:
             return self._stopped(*stopped, "children")
+        run = self.s.state(run_id)
+        if any(
+            run.spec(child.spec_id).status == Status.CANCELLED
+            for child in self._ordered_children(run_id)
+        ):
+            return self._halted(
+                "a child was cancelled; the parent cannot deliver incomplete work",
+                Status.PAUSED,
+            )
         return {"next": "integrate"}
 
     # Integration ----------------------------------------------------------
@@ -2045,7 +2056,9 @@ class MasterGraph:
                 status=Status.CANCELLED,
                 cause=Cause.CANCELLATION,
             )
-        if spec_id == self._root(run_id):
+        root = spec_id == self._root(run_id)
+        self.s.revoke_unused(run_id, None if root else {spec_id}, "cancelled")
+        if root:
             self.s.run_status(
                 run_id,
                 Status.CANCELLED,
@@ -2054,11 +2067,21 @@ class MasterGraph:
                 cause=Cause.CANCELLATION,
             )
             return {"next": END}
-        # How cancelling one child propagates is undecided, so the run stays paused.
-        return self._halted(
-            "a child was cancelled; parent propagation has no approved policy",
-            Status.PAUSED,
+        if known is not None and known.status == Status.COMPLETED:
+            # Its history stays COMPLETED, so nothing could mark it: the parent stops here.
+            return self._halted(
+                "a completed child's rework was cancelled; the parent cannot deliver",
+                Status.PAUSED,
+            )
+        # Its independent siblings may still finish; the parent cannot integrate without it.
+        self.s.run_status(
+            run_id,
+            Status.RUNNING,
+            f"cancel-child:{key}",
+            cause=Cause.DECISION_RESOLVED,
+            lift=key,
         )
+        return {"next": "children"}
 
     def _legacy(self, reason: str) -> dict:
         """An execution checkpoint in a shape this code cannot resume: blocked, never guessed."""

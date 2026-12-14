@@ -15,7 +15,7 @@ from navora.contracts.execution import (
     categorize,
     route,
 )
-from navora.contracts.state import ErrorCategory, ExecutionError, Record
+from navora.contracts.state import ErrorCategory, ExecutionError, Record, Status
 from navora.identifiers import derive
 from navora.ledger.projection import RunProjection, StaleCounter
 from navora.ledger.store import Ledger, LedgerConflict, PersistenceFailure
@@ -229,6 +229,12 @@ class RetryEngine:
             return self._same_scopes(existing, scopes)
         charges, exhausted = [], []
         for kind, spec_id in dict.fromkeys(scopes):
+            spec = state.specs.get(str(spec_id))
+            if (
+                spec is not None and spec.status == Status.CANCELLED
+            ):  # nothing is paid for it
+                exhausted.append(spec_id)
+                continue
             counter = _used(state, kind, spec_id)
             if counter < self._limit(kind):
                 charges.append(

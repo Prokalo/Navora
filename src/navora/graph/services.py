@@ -418,11 +418,16 @@ class Services:
         """A consumed, unspent human answer that releases a pause, for this scope (the run: any)."""
         decision = run.decisions.get(authorization or "")
         binding = run.bindings.get(authorization or "")
-        if (
-            decision is None
-            or binding is None
-            or not binding.consumed
-            or decision.selected_action not in LIFTING
+        if decision is None or binding is None or not binding.consumed:
+            return False
+        # Cancelling one child ends its question, so the run (never that child) may go on.
+        dropped_child = (
+            scope is None
+            and decision.selected_action == Action.CANCEL
+            and run.spec(decision.spec_id).parent_spec_id is not None
+        )
+        if not dropped_child and (
+            decision.selected_action not in LIFTING
             or (scope is not None and decision.spec_id != scope)
         ):
             return False
@@ -446,8 +451,27 @@ class Services:
             for item in latest.values()
         )
 
+    def revoke_unused(
+        self, run_id: UUID, scopes: set[UUID] | None, reason: str
+    ) -> None:
+        """Cancellation ends the authority nothing has spent; `None` means every scope."""
+        run = self.state(run_id)
+        for decision in run.decisions.values():
+            if (scopes is None or decision.spec_id in scopes) and not run.bindings[
+                str(decision.decision_id)
+            ].consumed:
+                self.gate.revoke(run_id, decision.decision_id, reason)
+        for grant in run.grants.values():
+            if (
+                (scopes is None or grant.spec_id in scopes)
+                and grant.revoked_at is None
+                and grant.used < grant.granted
+            ):
+                self.gate.revoke(run_id, grant.decision_id or grant.grant_id, reason)
+
     def cancel_run(self, run_id: UUID, key: str) -> None:
         """A human cancelled what was paused: the root and the run end, finished history stays."""
+        self.revoke_unused(run_id, None, "the run was cancelled")
         run = self.state(run_id)
         assert run.run is not None
         root = run.specs.get(str(run.run.root_spec_id))

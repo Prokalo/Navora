@@ -319,6 +319,14 @@ now be settled. `control.released` records the decision.
 Limits: halts inside agent steps (assessment, planning, specification execution) offer no RESUME
 and stay paused. Quarantine is process-local until SPEC-002.9.
 
+## Cancellation propagation (SPEC-002.8 VA-09)
+
+Cancelling a child revokes its unspent approvals and retry grants, releases the run's pause and
+lets its independent siblings finish; dependents stay BLOCKED and the parent then halts PAUSED
+without integrating. Cancelling the run revokes everything unspent. `RetryEngine` reserves
+nothing for a cancelled specification. Cancelling the rework of an already COMPLETED child halts
+the parent, since its recorded history stays.
+
 ## Open authorization risks
 
 None of these was shown reachable from agent output, tool results or a resumed checkpoint.
