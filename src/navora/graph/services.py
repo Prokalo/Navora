@@ -31,6 +31,7 @@ from navora.contracts.lifecycle import (
 )
 from navora.contracts.state import (
     TERMINAL,
+    DecisionStatus,
     DecisionType,
     ErrorCategory,
     Role,
@@ -298,7 +299,7 @@ class Services:
             ),
             None,
         )
-        # Only the latest approval of the delivered commit can be renewed.
+        # Only the latest approval of the delivered commit counts.
         approval = next(
             (
                 item
@@ -308,20 +309,30 @@ class Services:
             ),
             None,
         )
-        if approval and approval.commit_sha != run.delivery.commit_sha:
-            approval = None
-        # Once it has asked again, only the new approval counts.
-        if (
-            approval
-            and cause == Cause.APPROVAL_RENEWAL
-            and any(
-                event.type == "spec.transitioned"
-                and event.data.get("authorization_ref") == str(approval.decision_id)
-                and event.data.get("stage") == Stage.HUMAN_APPROVAL
-                for event in self.ledger.events(run_id)
-            )
+        binding = run.bindings.get(str(approval.decision_id)) if approval else None
+        if approval and (
+            binding is None
+            or binding.action != "merge"
+            or (approval.commit_sha, approval.pr_url)
+            != (run.delivery.commit_sha, run.delivery.pr_url)
         ):
             approval = None
+        revoked = False
+        if approval:
+            ref, events = str(approval.decision_id), self.ledger.events(run_id)
+            # A revoked approval opens no MERGE, but may still be renewed.
+            revoked = any(
+                event.type == "human.invalidated" and event.data["decision_id"] == ref
+                for event in events
+            )
+            # Once it has asked again, only the new approval counts.
+            if any(
+                event.type == "spec.transitioned"
+                and event.data.get("authorization_ref") == ref
+                and event.data.get("stage") == Stage.HUMAN_APPROVAL
+                for event in events
+            ):
+                approval = None
         try:
             validate_transition(
                 TransitionIntent(
@@ -339,7 +350,10 @@ class Services:
                 readiness=run.readiness.get(str(state.spec_id)),
                 reservation=reservation,
                 approval=approval,
+                consumed=binding is not None and binding.consumed and not revoked,
                 merged=run.delivery.merged_sha is not None,
+                deployed=run.delivery.deployed,
+                pending=self._pending(run, state.spec_id),
                 recovery=(
                     self.recovery(run_id, state.spec_id)
                     if cause == Cause.RUNTIME_RECOVERY
@@ -348,6 +362,17 @@ class Services:
             )
         except ValueError as error:
             raise TransitionRejected(str(error)) from None
+
+    @staticmethod
+    def _pending(run: RunProjection, spec_id: UUID | None = None) -> bool:
+        """Whether a request still awaits its answer; a newer one of its kind replaces it."""
+        latest = {
+            (item.spec_id, item.decision_type): item for item in run.decisions.values()
+        }
+        return any(
+            item.status == DecisionStatus.PENDING and spec_id in (None, item.spec_id)
+            for item in latest.values()
+        )
 
     def recovery(self, run_id: UUID, spec_id: UUID) -> DiagnosticResult | None:
         """The verdict that may restart a parent's integration: latest, unused and in bounds."""
@@ -388,29 +413,31 @@ class Services:
         key: str,
         reason: str | None = None,
         *,
-        cause: Cause | None = None,
+        cause: Cause,
         evidence: tuple[str, ...] = (),
     ) -> None:
-        run = self.state(run_id).run
+        projection = self.state(run_id)
+        run = projection.run
         assert run is not None
         if (
             run.status != status
             and self.ledger.find(run_id, "run.transitioned", key) is None
         ):
-            if cause is not None:
-                try:
-                    validate_transition(
-                        TransitionIntent(
-                            entity=Entity.RUN,
-                            entity_id=run_id,
-                            previous_status=run.status,
-                            next_status=status,
-                            cause=cause,
-                            evidence_refs=evidence,
-                        )
-                    )
-                except ValueError as error:
-                    raise TransitionRejected(str(error)) from None
+            try:
+                validate_transition(
+                    TransitionIntent(
+                        entity=Entity.RUN,
+                        entity_id=run_id,
+                        previous_status=run.status,
+                        next_status=status,
+                        cause=cause,
+                        evidence_refs=evidence,
+                    ),
+                    deployed=projection.delivery.deployed,
+                    pending=self._pending(projection),
+                )
+            except ValueError as error:
+                raise TransitionRejected(str(error)) from None
             self.record(
                 run_id, "run.transitioned", key, {"status": status, "reason": reason}
             )

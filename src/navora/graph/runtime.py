@@ -14,6 +14,7 @@ from langgraph.types import Command
 from navora.config import ConfigurationError
 from navora.contracts.identity import ProjectIdentity, RunIdentity, SpecIdentity
 from navora.contracts.intake import ContextRef, SpecIntake, authorize_intake
+from navora.contracts.lifecycle import Cause
 from navora.contracts.state import (
     TERMINAL,
     AcceptanceCriterion,
@@ -28,7 +29,7 @@ from navora.graph.master import MasterGraph
 from navora.graph.models import ModelAdapter
 from navora.graph.recovery import ReconciliationReport, reconcile, run_lock, unsettled
 from navora.graph.retry import RetryEngine
-from navora.graph.services import Services
+from navora.graph.services import Services, TransitionRejected
 from navora.graph.workflow_tools import CURRENT, HISTORICAL, Backend, workflow_tools
 from navora.human import HumanGate, HumanReply, Notifier, Transport
 from navora.ledger.projection import UnpinnedConfiguration
@@ -329,6 +330,7 @@ class Runtime:
                     Status.PAUSED,
                     f"{key}:{self.ledger.head(run_id)}",
                     "Uncertain side effect",
+                    cause=Cause.RECONCILIATION,
                 )
             pauses = sum(
                 item.type == "run.transitioned" and item.key.startswith(f"{key}:")
@@ -352,23 +354,34 @@ class Runtime:
         if snapshot.interrupts:
             return self._drive(run_id, Command(resume=True))
         if snapshot.next:
-            self._lift_reconciliation_pause(run_id)
+            if not self._lift_reconciliation_pause(run_id):
+                return self.outcome(run_id)  # nothing runs past a pending decision
             return self._drive(run_id, None)
         return self.outcome(run_id)
 
-    def _lift_reconciliation_pause(self, run_id: UUID) -> None:
-        """Every effect is verified now. A pause with any other cause is left alone."""
+    def _lift_reconciliation_pause(self, run_id: UUID) -> bool:
+        """Every effect is verified now. A pause with any other cause is left alone.
+
+        False when a pending decision still holds that pause.
+        """
         if self.ledger.state(run_id).run.status != Status.PAUSED:
-            return
+            return True
         moves = [
             item
             for item in self.ledger.events(run_id)
             if item.type == "run.transitioned"
         ]
         if moves[-1].key.startswith("unresolved:"):
-            self.run_services(run_id).run_status(
-                run_id, Status.RUNNING, f"verified:{self.ledger.head(run_id)}"
-            )
+            try:
+                self.run_services(run_id).run_status(
+                    run_id,
+                    Status.RUNNING,
+                    f"verified:{self.ledger.head(run_id)}",
+                    cause=Cause.RECONCILIATION,
+                )
+            except TransitionRejected:
+                return False
+        return True
 
     def reply(self, reply: HumanReply) -> RunOutcome:
         """Validate and persist the decision first, then wake the graph."""
