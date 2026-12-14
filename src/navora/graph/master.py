@@ -1336,7 +1336,7 @@ class MasterGraph:
 
     def _open_grant(self, run_id: UUID, spec_id: UUID) -> bool:
         return any(
-            grant.spec_id == spec_id and grant.used < grant.granted
+            grant.spec_id == spec_id and grant.usable(self.s.ledger.clock())
             for grant in self.s.state(run_id).grants.values()
         )
 
@@ -1579,13 +1579,16 @@ class MasterGraph:
                 }
             )
             return None
+        consumed = self.s.gate.consume(
+            run_id, decision.decision_id
+        )  # spend, then continue
         self.s.run_status(
             run_id,
             Status.RUNNING,
             f"answered:{decision.decision_id}",
             cause=Cause.DECISION_RESOLVED,
         )
-        return self.s.gate.consume(run_id, decision.decision_id)
+        return consumed
 
     def _approval(self, run_id: UUID, state: MasterState) -> dict:
         root, candidate = self._root(run_id), state["candidate"]
@@ -1614,6 +1617,8 @@ class MasterGraph:
             status=Status.RUNNING,
             cause=Cause.DECISION_RESOLVED,
         )
+        if decision.selected_action == Action.CANCEL:
+            return self._cancel(run_id, root, str(decision.decision_id))
         if decision.selected_action != Action.APPROVE:
             if merged:
                 return self._halted(
@@ -1886,6 +1891,8 @@ class MasterGraph:
         )
         if decision is None:
             return {"next": "human"}
+        if decision.selected_action == Action.CANCEL:
+            return self._cancel(run_id, spec_id, str(decision.decision_id))
         if asking:
             clarifications = dict(state.get("clarifications", {}))
             clarifications[str(spec_id)] = [
@@ -1900,8 +1907,6 @@ class MasterGraph:
                 cause=Cause.DECISION_RESOLVED,
             )
             return {"next": gate["resume"], "clarifications": clarifications}
-        if decision.selected_action == Action.CANCEL:
-            return self._cancel(run_id, spec_id, str(decision.decision_id))
         if decision.selected_action == Action.REVISE_AND_REPLAN:
             return self._halted(
                 "revised-specification re-entry has no approved policy", Status.PAUSED

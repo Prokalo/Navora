@@ -241,8 +241,7 @@ class RetryEngine:
                     for item in state.grants.values()
                     if kind == BudgetKind.SPECIFICATION
                     and item.spec_id == spec_id
-                    and item.used < item.granted
-                    and item.revoked_at is None
+                    and item.usable(self.ledger.clock())
                 ),
                 None,
             )
@@ -310,6 +309,9 @@ class RetryEngine:
         if existing := state.grants.get(str(decision_id)):
             return existing
         decision = state.decisions[str(decision_id)]
+        binding = state.bindings[str(decision_id)]
+        if not binding.consumed:
+            raise PersistenceFailure("Only a consumed decision grants retries")
         grant = HumanRetryGrant(
             grant_id=decision_id,
             decision_id=decision_id,
@@ -318,6 +320,7 @@ class RetryEngine:
             reason=decision.instructions,
             granted_at=decision.resolved_at,
             granted=decision.additional_retry_budget,
+            expires_at=binding.expires_at,
         )
         self.ledger.record(
             run_id,

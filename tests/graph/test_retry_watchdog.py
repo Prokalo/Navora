@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 import pytest
 from helpers import initialize_root
 
@@ -87,7 +89,11 @@ def test_grants_require_a_human_decision_and_stay_separate(
         run_id,
         "human.requested",
         "d",
-        {"decision": decision, "action": "intervention", "expires_at": clock()},
+        {
+            "decision": decision,
+            "action": "intervention",
+            "expires_at": clock() + timedelta(days=1),
+        },
     )
     ledger.record(
         run_id,
@@ -104,6 +110,9 @@ def test_grants_require_a_human_decision_and_stay_separate(
                 "resolved_at": clock(),
             },
         },
+    )
+    ledger.record(
+        run_id, "human.consumed", "d", {"decision_id": derive("d")}, spec_id=a
     )
     assert retries.grant(run_id, derive("d")).approver == "owner"
     assert retries.reserve(run_id, "r3", (a,)).charges[0].grant_id == derive("d")

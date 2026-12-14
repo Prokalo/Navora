@@ -100,6 +100,7 @@ class DecisionBinding(Record):
     action: NonEmptyString
     expires_at: Timestamp
     responder: str | None = None
+    chat_id: str | None = None
     consumed: bool = False
 
 
@@ -705,7 +706,13 @@ def _retry_reserved(state, event, data):
             changes["retries_used"] = counter + charge.amount
         else:
             grant = state.grants[str(charge.grant_id)]
-            if grant.spec_id != spec.spec_id or grant.revoked_at is not None:
+            if (
+                grant.spec_id != spec.spec_id
+                or grant.revoked_at is not None
+                or (
+                    grant.expires_at is not None and event.timestamp >= grant.expires_at
+                )
+            ):
                 raise ValueError("Grant does not authorize this specification")
             counter = grant.used
             state.grants[str(charge.grant_id)] = evolve(
@@ -721,6 +728,26 @@ def _retry_reserved(state, event, data):
             changes["status"] = Status.RETRYING
         state.specs[str(spec.spec_id)] = evolve(spec, **changes)
     state.reservations[reservation.round_key] = reservation
+
+
+@on("retry.grant_changed")
+def _retry_grant_changed(state, event, data):
+    """A grant is only ever revoked, once, and what it already paid for stays."""
+    grant = HumanRetryGrant.model_validate(data["grant"])
+    before = state.grants.get(str(grant.grant_id))
+    if (
+        before is None
+        or before.revoked_at is not None
+        or grant.revoked_at is None
+        or evolve(
+            before,
+            revoked_at=grant.revoked_at,
+            revocation_reason=grant.revocation_reason,
+        )
+        != grant
+    ):
+        raise ValueError("A grant can only be revoked, once")
+    state.grants[str(grant.grant_id)] = grant
 
 
 @on("retry.exhausted")
@@ -923,7 +950,7 @@ def _human_decided(state, event, data):
     state.decisions[str(decision.decision_id)] = decision
     binding = state.bindings[str(decision.decision_id)]
     state.bindings[str(decision.decision_id)] = evolve(
-        binding, responder=data["responder"]
+        binding, responder=data["responder"], chat_id=data.get("chat_id")
     )
 
 

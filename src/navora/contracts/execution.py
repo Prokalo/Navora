@@ -6,6 +6,7 @@ the authorization reference ("initial" meaning none), `used` a grant's consumpti
 """
 
 from collections.abc import Iterable, Mapping
+from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 from uuid import UUID
@@ -300,6 +301,14 @@ class HumanRetryGrant(Record):
     used: Count = 0
     revoked_at: Timestamp | None = None
     revocation_reason: NonEmptyString | None = None
+    expires_at: Timestamp | None = None  # absent in grants recorded before it existed
+
+    def usable(self, now: datetime) -> bool:
+        return (
+            self.revoked_at is None
+            and self.used < self.granted
+            and (self.expires_at is None or now < self.expires_at)
+        )
 
     @model_validator(mode="after")
     def validate_usage(self) -> Self:

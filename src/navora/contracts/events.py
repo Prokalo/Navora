@@ -36,7 +36,6 @@ from navora.contracts.event_payloads import (
 )
 from navora.contracts.lifecycle import Entity
 from navora.contracts.state import (
-    DECISION_ACTIONS,
     TERMINAL,
     Action,
     Budget,
@@ -48,6 +47,7 @@ from navora.contracts.state import (
     Status,
     Timestamp,
     UsageStatus,
+    offers_valid_actions,
 )
 
 
@@ -414,11 +414,8 @@ class Event(Record):
             (ApprovalRequired, DecisionType.APPROVAL),
             (InterventionRequired, DecisionType.INTERVENTION),
         ):
-            if isinstance(self.payload, schema) and (
-                frozenset(self.payload.available_actions)
-                != DECISION_ACTIONS[decision_type]
-                or len(self.payload.available_actions)
-                != len(DECISION_ACTIONS[decision_type])
+            if isinstance(self.payload, schema) and not offers_valid_actions(
+                decision_type, self.payload.available_actions
             ):
                 raise ValueError("Event actions must match the decision type")
         return self

@@ -249,6 +249,24 @@ ledger projection. A refusal writes nothing.
   `TransitionRejected` now lives in `contracts/lifecycle.py` and is re-exported by
   `graph/services.py`.
 
+## Human gate lifecycle (SPEC-002.8 VA-01/02/03/04/07/14)
+
+- Five request categories: APPROVAL, INPUT (clarification), INTERVENTION (spec recovery),
+  RUNTIME_RECOVERY, QUARANTINE_RELEASE. `RESUME` and `RELEASE_QUARANTINE` are new actions.
+  The required actions of the three old types are unchanged, so old decisions replay;
+  `CANCEL` is an optional extra, offered to an approval only until the change is merged.
+- `gate_status` derives PENDING, AUTHORIZED, REJECTED, EXPIRED, CANCELLED, CONSUMED or REVOKED
+  from the decision, its binding, the clock and `human.invalidated`. Nothing new is stored.
+- `consume` refuses an authorization that expired or was revoked; a consumed one replays
+  harmlessly. An answer nobody spent in time is asked again. `HumanGate.revoke` records
+  `human.invalidated` and revokes the retry grant made from it (`retry.grant_changed`).
+- A retry grant needs a consumed decision, carries the decision's expiry, and pays for at
+  most its `granted` retries while it is unrevoked and unexpired.
+- A competing reply that loses the race is `DecisionRejected`. `Master._await` consumes the
+  decision before it lifts the wait. The binding records the responding `chat_id`.
+- Limit: the expiry check on `consume` is read-then-write, not a reducer rule, so a
+  revocation in between is only caught at dispatch. Runtime entry points hold the run lock.
+
 ## Open authorization risks
 
 None of these was shown reachable from agent output, tool results or a resumed checkpoint.

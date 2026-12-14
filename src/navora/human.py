@@ -5,6 +5,7 @@ evidence -> persist -> consume once. A reply is recorded before the graph resume
 """
 
 from datetime import timedelta
+from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
@@ -20,6 +21,7 @@ from navora.contracts.lifecycle import (
 )
 from navora.contracts.state import (
     DECISION_ACTIONS,
+    OPTIONAL_ACTIONS,
     Action,
     DecisionStatus,
     DecisionType,
@@ -29,7 +31,7 @@ from navora.contracts.state import (
 )
 from navora.identifiers import derive
 from navora.ledger.redaction import redact_text
-from navora.ledger.store import Ledger, PersistenceFailure
+from navora.ledger.store import Ledger, LedgerConflict, PersistenceFailure
 from navora.policy import Policy
 
 
@@ -132,6 +134,38 @@ class DecisionRejected(ValueError):
     """The reply authorizes nothing."""
 
 
+class GateStatus(StrEnum):
+    """The lifecycle of one request, derived from what the ledger recorded; nothing is stored."""
+
+    PENDING = "PENDING"
+    AUTHORIZED = "AUTHORIZED"
+    REJECTED = "REJECTED"
+    EXPIRED = "EXPIRED"
+    CANCELLED = "CANCELLED"
+    CONSUMED = "CONSUMED"
+    REVOKED = "REVOKED"
+
+
+def gate_status(ledger: Ledger, run_id: UUID, decision_id: UUID) -> GateStatus:
+    state = ledger.state(run_id)
+    decision, binding = (
+        state.decisions[str(decision_id)],
+        state.bindings[str(decision_id)],
+    )
+    expired = ledger.clock() >= binding.expires_at
+    if decision.status == DecisionStatus.PENDING:
+        return GateStatus.EXPIRED if expired else GateStatus.PENDING
+    if decision.selected_action == Action.REJECT:
+        return GateStatus.REJECTED
+    if decision.selected_action == Action.CANCEL:
+        return GateStatus.CANCELLED
+    if binding.consumed:  # a terminal decision stays as it was spent
+        return GateStatus.CONSUMED
+    if ledger.find(run_id, "human.invalidated", str(decision_id)) is not None:
+        return GateStatus.REVOKED
+    return GateStatus.EXPIRED if expired else GateStatus.AUTHORIZED
+
+
 class HumanGate:
     def __init__(self, ledger: Ledger, policy: Policy, notifier: Notifier):
         self.ledger, self.policy, self.notifier = ledger, policy, notifier
@@ -157,10 +191,13 @@ class HumanGate:
             existing = state.decisions.get(str(decision_id))
             if existing is None:
                 break
-            expired = self.ledger.clock() >= state.bindings[str(decision_id)].expires_at
+            binding = state.bindings[str(decision_id)]
+            expired = self.ledger.clock() >= binding.expires_at
+            # An answer nobody spent in time asks again; a spent one is never asked twice.
             refused = (
                 existing.status == DecisionStatus.RESOLVED
                 and existing.selected_action != Action.APPROVE
+                and (binding.consumed or not expired)
             )
             if not expired or refused:
                 return existing
@@ -200,7 +237,17 @@ class HumanGate:
             spec_id=spec_id,
             decision_type=decision_type,
             reason=redact_text(reason),
-            available_actions=tuple(sorted(DECISION_ACTIONS[decision_type])),
+            available_actions=tuple(
+                sorted(
+                    DECISION_ACTIONS[decision_type]
+                    | (
+                        OPTIONAL_ACTIONS.get(decision_type, frozenset())
+                        if state.delivery.merged_sha is None
+                        or decision_type != DecisionType.APPROVAL
+                        else frozenset()
+                    )
+                )
+            ),
             requested_at=now,
             evidence_refs=evidence_refs,
             pr_url=pr_url,
@@ -276,13 +323,20 @@ class HumanGate:
                 spec_id=decision.spec_id,
             )
             raise DecisionRejected(problem)
-        self.ledger.record(
-            reply.run_id,
-            "human.decided",
-            str(reply.decision_id),
-            {"decision": resolved, "responder": reply.actor},
-            spec_id=decision.spec_id,
-        )
+        try:
+            self.ledger.record(
+                reply.run_id,
+                "human.decided",
+                str(reply.decision_id),
+                {
+                    "decision": resolved,
+                    "responder": reply.actor,
+                    "chat_id": reply.chat_id,
+                },
+                spec_id=decision.spec_id,
+            )
+        except LedgerConflict:  # a competing reply was committed first
+            raise DecisionRejected("The request has already been used") from None
         return resolved
 
     def _problem(
@@ -320,6 +374,9 @@ class HumanGate:
         decision = state.decisions[str(decision_id)]
         if decision.status != DecisionStatus.RESOLVED:
             raise PersistenceFailure("Only recorded decisions can be consumed")
+        binding = state.bindings[str(decision_id)]
+        if not binding.consumed and self.ledger.clock() >= binding.expires_at:
+            raise PersistenceFailure("The authorization expired or was revoked")
         self.ledger.record(
             run_id,
             "human.consumed",
@@ -328,3 +385,31 @@ class HumanGate:
             spec_id=decision.spec_id,
         )
         return decision
+
+    def revoke(self, run_id: UUID, decision_id: UUID, reason: str) -> None:
+        """Withdraw an unspent authorization, and the retry grant made from it. Spent effects stay."""
+        state = self.ledger.state(run_id)
+        decision = state.decisions[str(decision_id)]
+        self.ledger.record(
+            run_id,
+            "human.invalidated",
+            str(decision_id),
+            {"decision_id": decision_id},
+            spec_id=decision.spec_id,
+        )
+        grant = state.grants.get(str(decision_id))
+        if grant is not None and grant.revoked_at is None:
+            self.ledger.record(
+                run_id,
+                "retry.grant_changed",
+                f"revoked:{decision_id}",
+                {
+                    "grant": grant.model_copy(
+                        update={
+                            "revoked_at": self.ledger.clock(),
+                            "revocation_reason": reason,
+                        }
+                    )
+                },
+                spec_id=decision.spec_id,
+            )
