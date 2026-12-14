@@ -9,9 +9,12 @@ permissions:
   contents: read
 
 jobs:
-  quality:
-    name: Quality checks
+  changes:
+    name: Detect documentation-only changes
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.changes.outputs.docs_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -19,7 +22,6 @@ jobs:
           fetch-depth: 2
       - name: Check for non-documentation changes
         id: changes
-        if: github.event_name == 'pull_request'
         shell: bash
         run: |
           # The PR merge commit's first parent is the base used for this run.
@@ -28,25 +30,113 @@ jobs:
             ':(exclude,icase,glob)**/*.md' \
             ':(exclude,icase,glob)**/*.markdown'; then
             echo 'docs_only=true' >> "$GITHUB_OUTPUT"
-            echo 'Documentation-only change. Skipping make all.'
+            echo 'Documentation-only change. Skipping code checks.'
           else
             status=$?
             if [ "$status" -ne 1 ]; then
               exit "$status"
             fi
           fi
+  static:
+    name: Format, lint and type checks
+    needs: changes
+    if: >-
+      !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') &&
+      needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install uv
-        if: steps.changes.outputs.docs_only != 'true'
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: latest-known
           require-checksums: true
       - name: Install Python
-        if: steps.changes.outputs.docs_only != 'true'
         run: uv python install
       - name: Install locked dependencies
-        if: steps.changes.outputs.docs_only != 'true'
         run: uv sync --locked
-      - name: Run quality checks
-        if: steps.changes.outputs.docs_only != 'true'
-        run: make all
+      - name: Run static checks
+        run: make format-check lint typecheck
+
+  tests:
+    name: Tests (shard ${{ matrix.shard }})
+    needs: changes
+    if: >-
+      !cancelled() && (needs.changes.result == 'success' || needs.changes.result == 'skipped') &&
+      needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
+      - name: Install Python
+        run: uv python install
+      - name: Install locked dependencies
+        run: uv sync --locked
+      - name: Run test shard
+        env:
+          COVERAGE_PROCESS_START: pyproject.toml
+        run: >-
+          uv run --locked coverage run -p --branch --source=navora -m pytest
+          -n auto --dist worksteal -q
+          --splits 4 --group ${{ matrix.shard }} --splitting-algorithm least_duration
+      - name: Upload coverage files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-${{ matrix.shard }}
+          path: .coverage.*
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
+  quality:
+    name: Quality checks
+    needs: [changes, static, tests]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check job results
+        if: needs.changes.outputs.docs_only != 'true'
+        env:
+          STATIC_RESULT: ${{ needs.static.result }}
+          TEST_RESULT: ${{ needs.tests.result }}
+        run: test "$STATIC_RESULT" = success && test "$TEST_RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.docs_only != 'true'
+        with:
+          persist-credentials: false
+      - name: Install uv
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
+      - name: Install Python
+        if: needs.changes.outputs.docs_only != 'true'
+        run: uv python install
+      - name: Install locked dependencies
+        if: needs.changes.outputs.docs_only != 'true'
+        run: uv sync --locked
+      - name: Download coverage files
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: coverage-*
+          path: coverage-data
+      - name: Report combined branch coverage
+        if: needs.changes.outputs.docs_only != 'true'
+        shell: bash
+        run: |
+          uv run --locked coverage combine coverage-data/coverage-{1,2,3,4}
+          uv run --locked coverage report --format=markdown | tee -a "$GITHUB_STEP_SUMMARY"

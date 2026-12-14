@@ -1,10 +1,15 @@
 import sqlite3
 from collections import Counter
+from contextlib import closing
+from copy import deepcopy
+from itertools import pairwise
 
 import pytest
 from factory import INTEGRATION, THREE, Factory
+from langgraph.graph.state import CompiledStateGraph
 
 from navora.contracts.state import Status
+from navora.graph.master import MasterGraph
 from navora.graph.recovery import ReconciliationBlocked, RunLocked, run_lock
 from navora.ledger.store import IntegrityFailure
 
@@ -65,21 +70,9 @@ FAILING = {
 }  # their runs record an integration failure
 
 
-def drive(factory, crash=None):
-    """Run to completion, restarting the process whenever it dies."""
-    outcome = None
-    while outcome is None or outcome.pending:
-        try:
-            if outcome is None:
-                run_ids = factory.runtime.ledger.run_ids()
-                outcome = (
-                    factory.runtime.resume(run_ids[0]) if run_ids else factory.start()
-                )
-            else:
-                outcome = factory.reply(outcome)
-        except Crash:
-            factory.restart(crash=lambda point: None)
-            outcome = None
+def drive(factory, outcome):
+    while outcome.pending:
+        outcome = factory.reply(outcome)
     return outcome
 
 
@@ -104,14 +97,53 @@ def summary(factory, outcome):
     }
 
 
+def backup(source, destination):
+    with (
+        closing(sqlite3.connect(source)) as db,
+        closing(sqlite3.connect(destination)) as copy,
+    ):
+        db.backup(copy)
+
+
+def copy_world(world):
+    scripts = type(world.scripts)(deepcopy(dict(world.scripts)))
+    return deepcopy(world, {id(world.ledger): None, id(world.scripts): scripts})
+
+
 @pytest.mark.parametrize("scenario", SCENARIOS)
-def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario):
+def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario, monkeypatch):
     counter = CrashAt(0)
-    baseline_dir = tmp_path / "baseline"
-    baseline_dir.mkdir()
-    baseline = Factory(baseline_dir, crash=counter, **SCENARIOS[scenario])
-    done = drive(baseline)
-    expected = summary(baseline, done)
+    factory = Factory(tmp_path, **SCENARIOS[scenario])
+    runtime = factory.runtime
+    runtime.crash = counter
+    database = runtime.ledger.path
+    snapshots = {}
+    original_node = MasterGraph._node
+    invoke = CompiledStateGraph.invoke
+
+    def capture_node(graph, name):
+        node = original_node(graph, name)
+
+        def capture(state):
+            start = len(counter.seen)
+            snapshot = tmp_path / f"checkpoint-{start}.db"
+            backup(database, snapshot)
+            world = copy_world(factory.world)
+            snapshots[start] = snapshot, world, deepcopy(factory.transport)
+            return node(state)
+
+        return capture
+
+    def invoke_for_snapshot(graph, *args, **kwargs):
+        # The preceding checkpoint must be committed before the next node takes a copy.
+        kwargs["durability"] = "sync" if graph.checkpointer else "async"
+        return invoke(graph, *args, **kwargs)
+
+    with monkeypatch.context() as capture:
+        capture.setattr(MasterGraph, "_node", capture_node)
+        capture.setattr(CompiledStateGraph, "invoke", invoke_for_snapshot)
+        done = drive(factory, factory.start())
+    expected = summary(factory, done)
     assert expected["status"] == Status.COMPLETED
     kinds = {point.split(":")[0] for point in counter.seen}
     # A recorded integration failure must exercise the failure-write crash window.
@@ -125,23 +157,36 @@ def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario):
     # Declared by the scenario, not read from the event whose absence it must catch.
     if scenario in FAILING:
         required.add("integration_failed")
-        assert baseline.events(done, "integration.failed")
+        assert factory.events(done, "integration.failed")
         assert "integration_failed:recorded" in counter.seen
     else:
-        assert not baseline.events(done, "integration.failed")
+        assert not factory.events(done, "integration.failed")
     assert kinds == required
     assert max(expected["effects"].values()) >= 1
 
-    for number, point in enumerate(counter.seen, start=1):
-        directory = tmp_path / str(number)
-        directory.mkdir()
-        crash = CrashAt(number)
-        factory = Factory(directory, crash=crash, **SCENARIOS[scenario])
-        outcome = drive(factory)
-        assert len(crash.seen) == number, "the crash did not happen"
-        actual = summary(factory, outcome)
-        assert actual == expected, f"crash {number} at {point}"
-        factory.runtime.ledger.replay(outcome.run_id)
+    starts = [*snapshots, len(counter.seen)]
+    assert starts[0] == 0
+    for start, end in pairwise(starts):
+        snapshot, world, transport = snapshots[start]
+        points = counter.seen[start:end]
+        for offset, point in enumerate(points, start=1):
+            # Reuse the paths and IDs bound into the saved operations.
+            factory.runtime.checkpointer.conn.close()
+            backup(snapshot, database)
+            factory.world, factory.transport = copy_world(world), deepcopy(transport)
+            crash = CrashAt(offset)
+            runtime = factory.restart(crash=crash)
+            with pytest.raises(Crash) as caught, run_lock(database, done.run_id):
+                runtime._drive(done.run_id, None)
+            assert caught.value.args == (point,)
+            assert crash.seen == points[:offset]
+            runtime.checkpointer.conn.close()
+            runtime = factory.restart()
+            outcome = drive(factory, runtime.resume(done.run_id))
+            actual = summary(factory, outcome)
+            assert actual == expected, f"crash {start + offset} at {point}"
+            runtime.ledger.replay(outcome.run_id)
+    factory.runtime.checkpointer.conn.close()
 
 
 def test_state_rebuilds_from_events_alone(tmp_path):

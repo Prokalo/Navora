@@ -6,7 +6,7 @@ __pycache__/
 *.db-shm
 *.db.*.lock
 .DS_Store
-.coverage
+.coverage*
 graphify-out/
 
 docs/architecture/graphs/

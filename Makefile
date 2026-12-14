@@ -1,5 +1,9 @@
 .PHONY: all format-check lint typecheck coverage graphs graph-images
 
+ifeq ($(filter -j%,$(MAKEFLAGS)),)
+MAKEFLAGS += -j4
+endif
+
 all: format-check lint typecheck coverage
 
 format-check:
@@ -12,7 +16,9 @@ typecheck:
 	uv run --locked ty check src --baseline .ty-baseline.json --error-on-warning
 
 coverage:
-	uv run --locked coverage run --branch --source=navora -m pytest -q
+	uv run --locked coverage erase
+	COVERAGE_PROCESS_START=pyproject.toml uv run --locked coverage run -p --branch --source=navora -m pytest -n auto --dist worksteal -q
+	uv run --locked coverage combine
 	uv run --locked coverage report
 
 graphs:
