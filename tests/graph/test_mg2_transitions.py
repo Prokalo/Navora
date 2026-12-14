@@ -3,7 +3,7 @@
 from uuid import uuid4
 
 import pytest
-from builders import NOW
+from builders import NOW, diagnostic_result
 from factory import Factory
 from mg_support import l3
 
@@ -149,32 +149,40 @@ def test_a_renewal_and_a_recovery_must_name_what_authorizes_them():
                 approval=granted,
             )
     parent = spec(Stage.TEST, Complexity.L3)
+    verdict = diagnostic_result(
+        "infrastructure", parent_spec_id=parent.spec_id, affected_spec_ids=()
+    )
+    ref = str(verdict.diagnosis_id)
     assert validate_transition(
-        intent(parent, Stage.INTEGRATE, Cause.RUNTIME_RECOVERY, "recovery:1"),
+        intent(parent, Stage.INTEGRATE, Cause.RUNTIME_RECOVERY, ref),
         spec=parent,
+        recovery=verdict,
     )
     for cause, authorization in (
         (Cause.RUNTIME_RECOVERY, None),
-        (Cause.DISPATCH, "recovery:1"),
-        (Cause.APPROVAL_RENEWAL, "recovery:1"),
+        (Cause.DISPATCH, ref),
+        (Cause.APPROVAL_RENEWAL, ref),
     ):
         with pytest.raises(ValueError, match="cannot move"):
             validate_transition(
-                intent(parent, Stage.INTEGRATE, cause, authorization), spec=parent
+                intent(parent, Stage.INTEGRATE, cause, authorization),
+                spec=parent,
+                recovery=verdict,
             )
     with pytest.raises(
         ValueError, match="cannot move"
     ):  # nor does it rebuild the parent
         validate_transition(
-            intent(parent, Stage.BUILD, Cause.RUNTIME_RECOVERY, "recovery:1"),
+            intent(parent, Stage.BUILD, Cause.RUNTIME_RECOVERY, ref),
             spec=parent,
+            recovery=verdict,
         )
     child = spec(Stage.TEST, Complexity.L1, child=True)
     with pytest.raises(
         ValueError, match="cannot move"
     ):  # recovery never rebuilds a child
         validate_transition(
-            intent(child, Stage.BUILD, Cause.RUNTIME_RECOVERY, "recovery:1"), spec=child
+            intent(child, Stage.BUILD, Cause.RUNTIME_RECOVERY, ref), spec=child
         )
 
 
