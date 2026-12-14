@@ -206,12 +206,14 @@ class HumanGate:
         waiting = (
             Status.WAITING if decision_type == DecisionType.APPROVAL else Status.PAUSED
         )
-        spec = state.spec(spec_id)
+        spec = state.specs.get(str(spec_id))  # none while the first assessment asks
         # A finished child awaiting rework authorization keeps its status; the run is what pauses.
         finished_child = (
-            spec.parent_spec_id is not None and spec.status == Status.COMPLETED
+            spec is not None
+            and spec.parent_spec_id is not None
+            and spec.status == Status.COMPLETED
         )
-        if spec.status != waiting and not finished_child:
+        if spec is not None and spec.status != waiting and not finished_child:
             try:
                 validate_transition(
                     TransitionIntent(

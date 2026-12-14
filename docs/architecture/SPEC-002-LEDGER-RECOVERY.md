@@ -267,6 +267,15 @@ ledger projection. A refusal writes nothing.
 - Limit: the expiry check on `consume` is read-then-write, not a reducer rule, so a
   revocation in between is only caught at dispatch. Runtime entry points hold the run lock.
 
+## Clarification before classification (SPEC-002.8 VA-12, O-18)
+
+A first assessment that needs more information now asks instead of blocking. The question is
+an INPUT request bound to the intake's own `spec_id` (the run's root), which the `human.requested`
+reducer accepts only while no specification is classified and only for that id. The gate skips
+its status write and `Master` skips the clarified move while there is no specification;
+`CANCEL` cancels the run alone. Each question is keyed by its own execution id, so a repeat
+question is asked again rather than answered with the previous reply.
+
 ## Open authorization risks
 
 None of these was shown reachable from agent output, tool results or a resumed checkpoint.

@@ -41,6 +41,7 @@ from navora.contracts.state import (
     Complexity,
     Count,
     DecisionStatus,
+    DecisionType,
     HumanDecisionState,
     Record,
     RunState,
@@ -929,7 +930,14 @@ def _human_requested(state, event, data):
         or decision.status != DecisionStatus.PENDING
     ):
         raise ValueError("Human requests are new and pending")
-    state.spec(decision.spec_id)
+    asking_first = (  # the question that precedes any classified specification
+        decision.decision_type == DecisionType.INPUT
+        and not state.specs
+        and state.run is not None
+        and decision.spec_id == state.run.root_spec_id
+    )
+    if not asking_first:
+        state.spec(decision.spec_id)
     state.decisions[str(decision.decision_id)] = decision
     state.bindings[str(decision.decision_id)] = DecisionBinding(
         decision_id=decision.decision_id,

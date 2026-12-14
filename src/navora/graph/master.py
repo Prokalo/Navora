@@ -225,6 +225,17 @@ class MasterGraph:
             "assessment",
             clarifications=clarifications,
         )
+        if result.error and route(result.error) == Route.CLARIFY:
+            # O-18: missing information asks a human before anything is classified.
+            return self._stopped(
+                intake.spec_id,
+                SpecOutcome(
+                    kind="needs_input",
+                    round_key=str(result.identity.execution_id),  # one per question
+                    reason=result.error.message,
+                ),
+                "orchestrate",
+            )
         if result.error:
             # RE09 and EC: a spent runtime budget, a quarantine or a controlled stop pauses, never blocks.
             spent = route(result.error) in {Route.RUNTIME_RETRY, Route.PAUSE}
@@ -1899,13 +1910,14 @@ class MasterGraph:
                 *clarifications.get(str(spec_id), ()),
                 decision.instructions,
             ]
-            self.s.move(
-                run_id,
-                spec_id,
-                f"clarified:{decision.decision_id}",
-                status=Status.RUNNING,
-                cause=Cause.DECISION_RESOLVED,
-            )
+            if str(spec_id) in self.s.state(run_id).specs:  # none before classification
+                self.s.move(
+                    run_id,
+                    spec_id,
+                    f"clarified:{decision.decision_id}",
+                    status=Status.RUNNING,
+                    cause=Cause.DECISION_RESOLVED,
+                )
             return {"next": gate["resume"], "clarifications": clarifications}
         if decision.selected_action == Action.REVISE_AND_REPLAN:
             return self._halted(
@@ -1937,8 +1949,11 @@ class MasterGraph:
         return update
 
     def _cancel(self, run_id: UUID, spec_id: UUID, key: str) -> dict:
+        known = self.s.state(run_id).specs.get(
+            str(spec_id)
+        )  # none before classification
         if (
-            self.s.state(run_id).spec(spec_id).status != Status.COMPLETED
+            known is not None and known.status != Status.COMPLETED
         ):  # finished history stays
             self.s.move(
                 run_id,
