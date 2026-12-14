@@ -228,7 +228,7 @@ class MasterGraph:
         if result.error and route(result.error) == Route.CLARIFY:
             # O-18: missing information asks a human before anything is classified.
             return self._stopped(
-                intake.spec_id,
+                self._root(run_id),  # the intake's own specification
                 SpecOutcome(
                     kind="needs_input",
                     round_key=str(result.identity.execution_id),  # one per question
