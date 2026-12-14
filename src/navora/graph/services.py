@@ -24,7 +24,14 @@ from navora.contracts.lifecycle import (
     TransitionIntent,
     validate_transition,
 )
-from navora.contracts.state import TERMINAL, ErrorCategory, Role, Stage, Status
+from navora.contracts.state import (
+    TERMINAL,
+    DecisionType,
+    ErrorCategory,
+    Role,
+    Stage,
+    Status,
+)
 from navora.graph.agent import AgentGraph
 from navora.graph.retry import RetryEngine
 from navora.human import HumanGate, Notifier
@@ -285,6 +292,18 @@ class Services:
             ),
             None,
         )
+        # Only the latest approval of the delivered commit can be renewed.
+        approval = next(
+            (
+                item
+                for item in reversed(run.decisions.values())
+                if item.spec_id == state.spec_id
+                and item.decision_type == DecisionType.APPROVAL
+            ),
+            None,
+        )
+        if approval and approval.commit_sha != run.delivery.commit_sha:
+            approval = None
         try:
             validate_transition(
                 TransitionIntent(
@@ -301,6 +320,8 @@ class Services:
                 spec=state,
                 readiness=run.readiness.get(str(state.spec_id)),
                 reservation=reservation,
+                approval=approval,
+                merged=run.delivery.merged_sha is not None,
             )
         except ValueError as error:
             raise TransitionRejected(str(error)) from None

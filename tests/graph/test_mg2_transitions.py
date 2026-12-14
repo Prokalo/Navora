@@ -3,6 +3,7 @@
 from uuid import uuid4
 
 import pytest
+from builders import NOW
 from factory import Factory
 from mg_support import l3
 
@@ -13,7 +14,16 @@ from navora.contracts.lifecycle import (
     validate_stage,
     validate_transition,
 )
-from navora.contracts.state import Complexity, SpecState, Stage, Status
+from navora.contracts.state import (
+    Action,
+    Complexity,
+    DecisionStatus,
+    DecisionType,
+    HumanDecisionState,
+    SpecState,
+    Stage,
+    Status,
+)
 from navora.graph.services import TransitionRejected
 
 
@@ -78,20 +88,65 @@ def intent(state, stage, cause, authorization=None):
     )
 
 
+def approval(state, **changes):
+    decision = HumanDecisionState(
+        decision_id=uuid4(),
+        spec_id=state.spec_id,
+        decision_type=DecisionType.APPROVAL,
+        status=DecisionStatus.RESOLVED,
+        reason="merge?",
+        available_actions=(Action.APPROVE, Action.REJECT),
+        selected_action=Action.APPROVE,
+        requested_at=NOW,
+        resolved_at=NOW,
+        pr_url="pr",
+        commit_sha="sha",
+    )
+    return decision.model_copy(update=changes)
+
+
+def test_a_renewal_needs_the_recorded_approval_it_names():
+    merge = spec(Stage.MERGE)
+    granted = approval(merge)
+    ref = str(granted.decision_id)
+    move = intent(merge, Stage.HUMAN_APPROVAL, Cause.APPROVAL_RENEWAL, ref)
+    assert validate_transition(move, spec=merge, approval=granted)
+    for unusable in (
+        None,
+        approval(merge),  # not the decision the ref names
+        granted.model_copy(update={"spec_id": uuid4()}),
+        granted.model_copy(update={"decision_type": DecisionType.INPUT}),
+        granted.model_copy(update={"status": DecisionStatus.PENDING}),
+        granted.model_copy(update={"selected_action": Action.REJECT}),
+    ):
+        with pytest.raises(ValueError, match="cannot move"):
+            validate_transition(move, spec=merge, approval=unusable)
+
+
+def test_only_a_merged_change_skips_from_renewed_approval_to_deploy():
+    waiting = spec(Stage.HUMAN_APPROVAL)
+    granted = approval(waiting)
+    ref = str(granted.decision_id)
+    move = intent(waiting, Stage.DEPLOY, Cause.APPROVAL_RENEWAL, ref)
+    assert validate_transition(move, spec=waiting, approval=granted, merged=True)
+    with pytest.raises(ValueError, match="cannot move"):
+        validate_transition(move, spec=waiting, approval=granted)
+
+
 def test_a_renewal_and_a_recovery_must_name_what_authorizes_them():
     merge = spec(Stage.MERGE)
-    assert validate_transition(
-        intent(merge, Stage.HUMAN_APPROVAL, Cause.APPROVAL_RENEWAL, "approval-1"),
-        spec=merge,
-    )
+    granted = approval(merge)
+    ref = str(granted.decision_id)
     for cause, authorization in (
         (Cause.APPROVAL_RENEWAL, None),
-        (Cause.DISPATCH, "approval-1"),
-        (Cause.RUNTIME_RECOVERY, "approval-1"),
+        (Cause.DISPATCH, ref),
+        (Cause.RUNTIME_RECOVERY, ref),
     ):
         with pytest.raises(ValueError, match="cannot move"):
             validate_transition(
-                intent(merge, Stage.HUMAN_APPROVAL, cause, authorization), spec=merge
+                intent(merge, Stage.HUMAN_APPROVAL, cause, authorization),
+                spec=merge,
+                approval=granted,
             )
     parent = spec(Stage.TEST, Complexity.L3)
     assert validate_transition(
@@ -164,6 +219,26 @@ def test_services_refuse_an_unauthorized_status_or_stage_change(tmp_path):
     with pytest.raises(TransitionRejected):
         services.run_status(run_id, Status.BLOCKED, "forbidden", cause=Cause.DISPATCH)
     assert factory.runtime.ledger.head(run_id) == head  # nothing was recorded
+
+
+def test_services_refuse_a_renewal_that_no_recorded_approval_backs(tmp_path):
+    factory = Factory(tmp_path)
+    waiting = factory.start()
+    run_id, root = waiting.run_id, factory.spec(waiting, "root").spec_id
+    services = factory.runtime.run_services(run_id)
+    head = factory.runtime.ledger.head(run_id)
+    (pending,) = factory.state(waiting).decisions
+    for ref in ("x", str(uuid4()), pending):
+        with pytest.raises(TransitionRejected):
+            services.move(
+                run_id,
+                root,
+                "forged",
+                stage=Stage.DEPLOY,
+                cause=Cause.APPROVAL_RENEWAL,
+                authorization=ref,
+            )
+    assert factory.runtime.ledger.head(run_id) == head
 
 
 def test_a_checked_move_is_recorded_and_a_replay_is_not_rechecked(tmp_path):

@@ -210,6 +210,8 @@ These do not record which repository and workspace they were allowed to touch.
   HUMAN_APPROVAL to DEPLOY for a merged change (D10). `RUNTIME_RECOVERY` allows an L3
   parent to re-enter INTEGRATE from a later stage without a retry reservation.
   `FAIL_CLOSED` is the cause that blocks. `validate_stage` takes `renewal=`.
+  For a renewal the `authorization_ref` is resolved: it must name the specification's
+  latest approval decision, for the delivered commit, resolved as APPROVE.
 
 ## Agent invocation evidence (SPEC-002.6)
 

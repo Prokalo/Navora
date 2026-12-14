@@ -15,7 +15,17 @@ from navora.contracts.execution import (
     SpecReadinessState,
     authorize_transition,
 )
-from navora.contracts.state import Complexity, Record, SpecState, Stage, Status
+from navora.contracts.state import (
+    Action,
+    Complexity,
+    DecisionStatus,
+    DecisionType,
+    HumanDecisionState,
+    Record,
+    SpecState,
+    Stage,
+    Status,
+)
 
 
 class Entity(StrEnum):
@@ -212,6 +222,8 @@ def validate_transition(
     spec: SpecState | None = None,
     readiness: SpecReadinessState | None = None,
     reservation: RetryReservation | None = None,
+    approval: HumanDecisionState | None = None,
+    merged: bool = False,
 ) -> bool:
     """Return False for a no-op, True for an authorized change, and raise otherwise."""
     intent = TransitionIntent.model_validate(intent)
@@ -269,10 +281,21 @@ def validate_transition(
             and intent.next_stage == Stage.INTEGRATE
         )
         assert intent.next_stage is not None  # the shape check pairs the two stages
+        renewing = (
+            intent.cause == Cause.APPROVAL_RENEWAL
+            and approval is not None
+            and intent.authorization_ref == str(approval.decision_id)
+            and approval.spec_id == spec.spec_id
+            and approval.decision_type == DecisionType.APPROVAL
+            and approval.status == DecisionStatus.RESOLVED
+            and approval.selected_action == Action.APPROVE
+            # Only a merged change may skip MERGE on its way to DEPLOY.
+            and (intent.next_stage != Stage.DEPLOY or merged)
+        )
         validate_stage(
             spec,
             intent.next_stage,
             authorized_rework=authorized or recovering,
-            renewal=named and intent.cause == Cause.APPROVAL_RENEWAL,
+            renewal=renewing,
         )
     return True
