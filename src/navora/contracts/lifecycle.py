@@ -18,6 +18,7 @@ from navora.contracts.execution import (
     authorize_transition,
 )
 from navora.contracts.state import (
+    TERMINAL,
     Action,
     Complexity,
     DecisionStatus,
@@ -28,6 +29,10 @@ from navora.contracts.state import (
     Stage,
     Status,
 )
+
+
+class TransitionRejected(ValueError):
+    """A status or stage change the lifecycle does not authorize. The run fails closed."""
 
 
 class Entity(StrEnum):
@@ -236,6 +241,12 @@ def validate_transition(
     if not intent.changes:
         return False
     intent.check_allowlist()
+    if (
+        intent.next_stage != intent.previous_stage
+        and intent.previous_status in TERMINAL
+        and intent.next_status == intent.previous_status
+    ):
+        raise ValueError("A finished specification does not change stage")
     # Whatever the cause, only a human answer releases what is waiting on one.
     holds = {Status.WAITING, Status.PAUSED, Status.BLOCKED}
     if (

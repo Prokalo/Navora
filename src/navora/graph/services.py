@@ -27,6 +27,7 @@ from navora.contracts.lifecycle import (
     Cause,
     Entity,
     TransitionIntent,
+    TransitionRejected,
     validate_transition,
 )
 from navora.contracts.state import (
@@ -47,10 +48,6 @@ from navora.ledger.store import Ledger
 from navora.policy import Policy
 from navora.tools.contracts import Actor, ToolCall, ToolContext, ToolResult
 from navora.tools.engine import ToolEngine, hold
-
-
-class TransitionRejected(ValueError):
-    """A status or stage change the lifecycle does not authorize. The run fails closed."""
 
 
 @dataclass
@@ -299,6 +296,10 @@ class Services:
             ),
             None,
         )
+        if reservation is not None and not self._spendable(
+            run_id, run, reservation, state.spec_id, stage, status, cause
+        ):
+            reservation = None
         # Only the latest approval of the delivered commit counts.
         approval = next(
             (
@@ -362,6 +363,30 @@ class Services:
             )
         except ValueError as error:
             raise TransitionRejected(str(error)) from None
+
+    def _spendable(
+        self, run_id, run, reservation, spec_id, stage, status, cause
+    ) -> bool:
+        """One reservation pays for one retry: a stage move back and a start of RETRYING, once each."""
+        if cause not in {
+            Cause.DISPATCH,
+            Cause.AUTHORIZED_RETRY,
+            Cause.INTEGRATION_REWORK,
+        }:
+            return False
+        covering = [item for item in run.reservations.values() if item.covers(spec_id)]
+        if not covering or covering[-1].reservation_id != reservation.reservation_id:
+            return False
+        return not any(
+            event.type == "spec.transitioned"
+            and event.spec_id == spec_id
+            and event.data.get("authorization_ref") == str(reservation.reservation_id)
+            and (
+                (stage is not None and event.data.get("stage") == stage)
+                or (status == Status.RETRYING and event.data.get("status") == status)
+            )
+            for event in self.ledger.events(run_id)
+        )
 
     @staticmethod
     def _pending(run: RunProjection, spec_id: UUID | None = None) -> bool:

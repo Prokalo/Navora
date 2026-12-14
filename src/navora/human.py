@@ -8,7 +8,16 @@ from datetime import timedelta
 from typing import Protocol
 from uuid import UUID
 
+from pydantic import Field
+
 from navora.config import NonEmptyString
+from navora.contracts.lifecycle import (
+    Cause,
+    Entity,
+    TransitionIntent,
+    TransitionRejected,
+    validate_transition,
+)
 from navora.contracts.state import (
     DECISION_ACTIONS,
     Action,
@@ -42,7 +51,7 @@ class HumanReply(Record):
     spec_id: UUID
     actor: NonEmptyString
     chat_id: NonEmptyString
-    token: str
+    token: str = Field(repr=False)
     action: Action
     instructions: NonEmptyString | None = None
     additional_retry_budget: int | None = None
@@ -166,6 +175,19 @@ class HumanGate:
             spec.parent_spec_id is not None and spec.status == Status.COMPLETED
         )
         if spec.status != waiting and not finished_child:
+            try:
+                validate_transition(
+                    TransitionIntent(
+                        entity=Entity.SPEC,
+                        entity_id=spec_id,
+                        previous_status=spec.status,
+                        next_status=waiting,
+                        cause=Cause.DECISION_REQUESTED,
+                    ),
+                    spec=spec,
+                )
+            except ValueError as error:
+                raise TransitionRejected(str(error)) from None
             self.ledger.record(
                 run_id,
                 "spec.transitioned",
@@ -208,8 +230,20 @@ class HumanGate:
         )
         return decision
 
+    def authenticate(self, reply: HumanReply) -> None:
+        """Refuse before anything is written or reconciled; a credential is never recorded."""
+        allowed = self.policy.security.human_approval
+        if not self.notifier.transport.authenticate(reply):
+            raise DecisionRejected("Transport authentication failed")
+        if (
+            reply.actor not in allowed.allowed_actors
+            or reply.chat_id not in allowed.allowed_chats
+        ):
+            raise DecisionRejected("Actor or chat is not authorized")
+
     def submit(self, reply: HumanReply) -> HumanDecisionState:
         reply = HumanReply.model_validate(reply)
+        self.authenticate(reply)
         state = self.ledger.state(reply.run_id)
         decision = state.decisions.get(str(reply.decision_id))
         if state.run is None or decision is None:
@@ -254,14 +288,6 @@ class HumanGate:
     def _problem(
         self, state, decision: HumanDecisionState, reply: HumanReply
     ) -> str | None:
-        allowed = self.policy.security.human_approval
-        if not self.notifier.transport.authenticate(reply):
-            return "Transport authentication failed"
-        if (
-            reply.actor not in allowed.allowed_actors
-            or reply.chat_id not in allowed.allowed_chats
-        ):
-            return "Actor or chat is not authorized"
         if decision.status != DecisionStatus.PENDING:
             return "The request has already been used"
         if self.ledger.clock() >= state.bindings[str(decision.decision_id)].expires_at:

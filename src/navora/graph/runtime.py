@@ -388,8 +388,10 @@ class Runtime:
         with run_lock(self.ledger.path, reply.run_id):
             if refused := self._refused(reply.run_id):
                 return refused
+            gate = self.run_services(reply.run_id).gate
+            gate.authenticate(reply)  # nothing is written or reconciled before this
             self.reconcile(reply.run_id)
-            self.run_services(reply.run_id).gate.submit(reply)
+            gate.submit(reply)
             return self._resume(reply.run_id)
 
     def recover(self) -> tuple[RunOutcome, ...]:

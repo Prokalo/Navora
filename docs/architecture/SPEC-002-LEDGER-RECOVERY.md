@@ -235,6 +235,20 @@ ledger projection. A refusal writes nothing.
 - `run_status` now requires a `cause`. A verified-effect pause is not lifted while a
   request is pending. Replay is unchanged: earlier ledgers are not rechecked.
 
+## Reply authentication, single-use reservations, gate writes (SPEC-002.8 VA-18/19/20)
+
+- `HumanGate.authenticate` checks the transport token, actor and chat. `Runtime.reply` calls
+  it before reconciliation and `submit` calls it before reading the request, so a reply that
+  fails writes nothing. An authenticated reply that is invalid is still recorded as
+  `human.rejected`. `HumanReply.token` is left out of its `repr`.
+- A reservation authorizes a move only under DISPATCH, AUTHORIZED_RETRY or
+  INTEGRATION_REWORK, only while it is the newest one covering the specification, and once
+  per kind: one stage move back to a given stage, and one start of RETRYING.
+- A finished specification does not change stage without changing status.
+- The gate's own `spec.transitioned` write goes through `validate_transition`.
+  `TransitionRejected` now lives in `contracts/lifecycle.py` and is re-exported by
+  `graph/services.py`.
+
 ## Open authorization risks
 
 None of these was shown reachable from agent output, tool results or a resumed checkpoint.
@@ -244,10 +258,7 @@ Through `Services.move` / `run_status`, so trusted in-process code only:
 
 - Forward stage moves other than MERGE, DEPLOY and DONE need no authority.
 - A renewal may go to DEPLOY on an approval that is resolved but not yet consumed.
-- A retry reservation is never spent: it authorizes any later backward move or RETRYING (test).
 - Several causes need no matching record, and `GATE_PASSED` accepts any evidence ref (test).
-- A finished specification can still change stage, and a backward rework move ignores its
-  cause (test).
 - Validation and append are not one transaction; a concurrent writer can change the facts
   in between. Runtime entry points hold the run lock, `Services.move` itself does not.
 
@@ -258,11 +269,6 @@ With direct `Ledger.record` access:
 - One reservation permits repeated rework attempts, one decision permits several grants,
   and `config.changed` is unchecked.
 - The hash chain has no key, so database write access can forge any history.
-
-From the reply channel:
-
-- A reply with a wrong token is rejected only after reconciliation, and each one appends
-  two events. It needs a real `run_id` and `decision_id`.
 
 ## Agent invocation evidence (SPEC-002.6)
 

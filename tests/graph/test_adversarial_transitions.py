@@ -292,7 +292,6 @@ def test_the_approval_gate_cannot_be_walked_past(l1):
     l1.refused(l1.move, stage=Stage.MERGE)
 
 
-@bypass("stage-only moves ignore a terminal status")
 @pytest.mark.parametrize("final", [Status.COMPLETED, Status.FAILED, Status.CANCELLED])
 def test_a_finished_spec_never_changes_stage(l1, final):
     consume(l1, approved(l1))  # the MERGE gate is open: only the status refuses
@@ -560,19 +559,16 @@ def spent(run):
     return ref
 
 
-@bypass("any covering reservation authorizes going back, however old or used")
 def test_a_spent_reservation_reopens_no_stage(l1):
     l1.refused(rework, l1, spent(l1))
 
 
-@bypass("any covering reservation authorizes RETRYING, however old or used")
 def test_a_spent_reservation_cannot_retry(l1):
     ref = spent(l1)
     reach(l1, Status.RUNNING)
     l1.refused(l1.move, ref, Cause.AUTHORIZED_RETRY, status=Status.RETRYING)
 
 
-@bypass("a backward stage move never looks at its cause")
 @pytest.mark.parametrize(
     "cause", [Cause.CANCELLATION, Cause.GATE_PASSED, Cause.APPROVAL_RENEWAL]
 )
