@@ -219,6 +219,22 @@ These do not record which repository and workspace they were allowed to touch.
   older rework reservation exists. An approval that has asked again for itself authorizes
   no further renewal.
 
+## Delivery gates and pending decisions (SPEC-002.8 VA-16/17)
+
+`Services.move` and `run_status` enforce these through `validate_transition`, from the
+ledger projection. A refusal writes nothing.
+
+- MERGE needs a consumed APPROVE: the specification's newest approval request, for the
+  delivered PR and commit, not revoked and not already used to ask again. Expiry is checked by the merge
+  dispatch, which starts the renewal.
+- DEPLOY needs a recorded `merged_sha`. DONE and a completing run need `delivery.deployed`.
+- While a request is pending, no cause lifts a WAITING, PAUSED or BLOCKED status. A
+  specification is held by its own requests, the run by any. A newer request of the same
+  type for the same specification replaces an older one; an expired request that nothing
+  replaced still holds.
+- `run_status` now requires a `cause`. A verified-effect pause is not lifted while a
+  request is pending. Replay is unchanged: earlier ledgers are not rechecked.
+
 ## Open authorization risks
 
 None of these was shown reachable from agent output, tool results or a resumed checkpoint.
@@ -226,13 +242,12 @@ Cases marked (test) are strict xfails in `tests/graph/test_adversarial_transitio
 
 Through `Services.move` / `run_status`, so trusted in-process code only:
 
-- Forward stage moves need no authority. From a pending approval, one-step moves reach
-  DONE and a completed run with no merge or deploy.
+- Forward stage moves other than MERGE, DEPLOY and DONE need no authority.
+- A renewal may go to DEPLOY on an approval that is resolved but not yet consumed.
 - A retry reservation is never spent: it authorizes any later backward move or RETRYING (test).
 - Several causes need no matching record, and `GATE_PASSED` accepts any evidence ref (test).
 - A finished specification can still change stage, and a backward rework move ignores its
   cause (test).
-- `run_status` without a `cause` is not validated (test).
 - Validation and append are not one transaction; a concurrent writer can change the facts
   in between. Runtime entry points hold the run lock, `Services.move` itself does not.
 

@@ -4,7 +4,7 @@ A refusal is `TransitionRejected` with an unchanged ledger head. An `xfail` is a
 succeeds today; it must keep failing for that reason only (pytest.raises did not raise).
 """
 
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from builders import diagnostic_result
@@ -193,6 +193,10 @@ def test_the_genuine_form_of_each_status_move_is_accepted_and_replays_are_inert(
     l1, current, target, cause
 ):
     """Positive control for every refusal here, and a spent key never acts twice."""
+    if target == Status.RUNNING:
+        approved(l1)  # the wait is answered
+    if target == Status.COMPLETED:
+        l1.delivery(deployed=True)
     reach(l1, current)
     l1.move(cause=cause, status=target, key="k", evidence=("e",))
     l1.run_status(target, cause, key="k", evidence=("e",))
@@ -234,18 +238,8 @@ def test_completion_without_evidence_is_refused(l1):
             Cause.CANCELLATION,
             marks=bypass("CANCELLATION needs no recorded CANCEL decision"),
         ),
-        pytest.param(
-            Status.WAITING,
-            Status.RUNNING,
-            Cause.DECISION_RESOLVED,
-            marks=bypass("DECISION_RESOLVED while the decision is still pending"),
-        ),
-        pytest.param(
-            Status.WAITING,
-            Status.RUNNING,
-            Cause.RECONCILIATION,
-            marks=bypass("RECONCILIATION lifts a wait for a human"),
-        ),
+        (Status.WAITING, Status.RUNNING, Cause.DECISION_RESOLVED),
+        (Status.WAITING, Status.RUNNING, Cause.RECONCILIATION),
         pytest.param(
             Status.RUNNING,
             Status.PAUSED,
@@ -258,6 +252,8 @@ def test_completion_without_evidence_is_refused(l1):
 def test_a_status_move_needs_the_record_its_cause_claims(
     l1, entity, current, target, cause
 ):
+    if target == Status.COMPLETED:
+        l1.delivery(deployed=True)  # so that only the forged evidence is at issue
     if current == Status.RUNNING:
         reach(l1, current)
         if cause == Cause.DECISION_REQUESTED:
@@ -269,7 +265,6 @@ def test_a_status_move_needs_the_record_its_cause_claims(
         l1.refused(l1.run_status, target, cause, evidence=("forged",))
 
 
-@bypass("run_status without a cause skips validate_transition altogether")
 @pytest.mark.parametrize(
     ("current", "target"),
     [
@@ -293,7 +288,6 @@ def test_no_cause_alone_skips_a_stage_or_goes_back(l1, cause):
             l1.refused(l1.move, ref, cause, stage=stage)
 
 
-@bypass("a one-step forward stage move passes the approval gate with no approval")
 def test_the_approval_gate_cannot_be_walked_past(l1):
     l1.refused(l1.move, stage=Stage.MERGE)
 
@@ -301,6 +295,7 @@ def test_the_approval_gate_cannot_be_walked_past(l1):
 @bypass("stage-only moves ignore a terminal status")
 @pytest.mark.parametrize("final", [Status.COMPLETED, Status.FAILED, Status.CANCELLED])
 def test_a_finished_spec_never_changes_stage(l1, final):
+    consume(l1, approved(l1))  # the MERGE gate is open: only the status refuses
     reach(l1, Status.RUNNING)
     l1.force(status=final)
     l1.refused(l1.move, stage=Stage.MERGE)
@@ -315,6 +310,10 @@ def approved(run, action=Action.APPROVE):
     run.factory.reply(run.outcome, action)
     assert run.spec().current_stage == Stage.HUMAN_APPROVAL
     return str(run.outcome.pending.decision_id)
+
+
+def consume(run, ref):
+    run.services.gate.consume(run.id, UUID(ref))
 
 
 def renew(run, ref, stage=Stage.HUMAN_APPROVAL, **kwargs):
@@ -421,6 +420,7 @@ def test_a_spent_recovery_verdict_is_refused(parent):
 
 
 def test_a_status_update_that_repeats_the_stage_keeps_the_verdict(parent):
+    approved(parent)  # no decision is left waiting
     parent.force(stage=Stage.TEST)
     ref = parent.diagnose()
     parent.move(cause=Cause.DECISION_RESOLVED, status=Status.RUNNING, stage=Stage.TEST)

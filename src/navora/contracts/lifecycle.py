@@ -227,12 +227,29 @@ def validate_transition(
     approval: HumanDecisionState | None = None,
     merged: bool = False,
     recovery: DiagnosticResult | None = None,
+    consumed: bool = False,
+    deployed: bool = False,
+    pending: bool = False,
 ) -> bool:
     """Return False for a no-op, True for an authorized change, and raise otherwise."""
     intent = TransitionIntent.model_validate(intent)
     if not intent.changes:
         return False
     intent.check_allowlist()
+    # Whatever the cause, only a human answer releases what is waiting on one.
+    holds = {Status.WAITING, Status.PAUSED, Status.BLOCKED}
+    if (
+        pending
+        and intent.previous_status in holds
+        and intent.next_status not in holds | {Status.FAILED, Status.CANCELLED}
+    ):
+        raise ValueError("A pending decision holds this wait")
+    if (
+        intent.entity == Entity.RUN
+        and intent.previous_status != intent.next_status == Status.COMPLETED
+        and not deployed
+    ):
+        raise ValueError("A run completes only after a recorded deployment")
     if intent.entity == Entity.SPEC and (
         spec is None
         or spec.spec_id != intent.entity_id
@@ -286,14 +303,18 @@ def validate_transition(
             and intent.next_stage == Stage.INTEGRATE
         )
         assert intent.next_stage is not None  # the shape check pairs the two stages
-        renewing = (
-            intent.cause == Cause.APPROVAL_RENEWAL
-            and approval is not None
-            and intent.authorization_ref == str(approval.decision_id)
+        approved = (
+            approval is not None
             and approval.spec_id == spec.spec_id
             and approval.decision_type == DecisionType.APPROVAL
             and approval.status == DecisionStatus.RESOLVED
             and approval.selected_action == Action.APPROVE
+        )
+        renewing = (
+            intent.cause == Cause.APPROVAL_RENEWAL
+            and approved
+            and approval is not None
+            and intent.authorization_ref == str(approval.decision_id)
             # Only a merged change may skip MERGE on its way to DEPLOY.
             and (intent.next_stage != Stage.DEPLOY or merged)
         )
@@ -303,4 +324,11 @@ def validate_transition(
             authorized_rework=authorized or recovering,
             renewal=renewing,
         )
+        # Expiry is the dispatch's to check: it starts the renewal from MERGE.
+        if intent.next_stage == Stage.MERGE and not (approved and consumed):
+            raise ValueError("MERGE requires a consumed approval of this commit")
+        if intent.next_stage == Stage.DEPLOY and not merged:
+            raise ValueError("DEPLOY requires a recorded merge")
+        if intent.next_stage == Stage.DONE and not deployed:
+            raise ValueError("DONE requires a recorded deployment")
     return True
