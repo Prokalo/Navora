@@ -6,7 +6,7 @@ import pytest
 from factory import PARENT, Factory, child
 
 from navora.contracts.execution import Route, ToolStatus
-from navora.contracts.state import ErrorCategory, ExecutionError, Status
+from navora.contracts.state import Action, ErrorCategory, ExecutionError, Status
 from navora.graph.services import Services
 from navora.tools.contracts import ToolResult
 
@@ -78,7 +78,11 @@ def test_master_consumes_spec_failure_routes(
 
     assert snapshot.next == ("resume_spec",)
     assert snapshot.values["failure"]["resume"] == entry
-    resumed = factory.restart().resume(done.run_id)
+    asked = factory.restart().resume(done.run_id)
+    assert (
+        asked.pending.type == "RUNTIME_RECOVERY"
+    )  # verified, but only a human resumes
+    resumed = factory.reply(asked, Action.RESUME)
     assert resumed.pending.type == "APPROVAL"
     (same,) = factory.attempts(resumed, target)
     assert same.attempt_id == attempt.attempt_id and same.status == Status.COMPLETED
@@ -112,7 +116,9 @@ def test_master_resume_settles_a_real_runner_operation_without_running_it_again(
     assert runner.status == ToolStatus.PAUSED
 
     factory.world.verify = verify
-    ready = factory.restart().resume(paused.run_id)
+    asked = factory.restart().resume(paused.run_id)
+    assert asked.pending.type == "RUNTIME_RECOVERY"
+    ready = factory.reply(asked, Action.RESUME)
     assert ready.pending.type == "APPROVAL"
     assert (
         factory.state(ready).operations[str(runner.operation_id)].status

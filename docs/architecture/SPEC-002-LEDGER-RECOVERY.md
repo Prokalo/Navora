@@ -290,6 +290,20 @@ question is asked again rather than answered with the previous reply.
   (`execution.progress` now carries `task_id`); the wait for the answer costs none.
   Limit: step and token budgets are still per invocation.
 
+## Authorized lift of a pause (SPEC-002.8 VA-21, O-29)
+
+`validate_transition` refuses PAUSED to RUNNING or RETRYING for a specification or a run
+unless the move carries a spent human authorization. `Services.move` and `run_status` take it as
+`lift=`, the id of a consumed decision whose answer releases a pause (RESUME,
+RELEASE_QUARANTINE, RETURN_TO_BUILDER, REVISE_AND_REPLAN, CLARIFY) for that scope (any scope for
+the run), not already used for a lift of that entity; a reservation backed by a human grant also
+ends a spec's pause. The id is recorded as `lift_ref`. A reservation, a resolved or cancelled
+decision, reconciliation or elapsed time lifts nothing.
+
+`Runtime` no longer lifts a reconciliation pause when the effect is verified. It asks a
+RUNTIME_RECOVERY request, reported as the outcome's pending decision, and resumes on RESUME or
+cancels the run on CANCEL. Master's own lifts after an answer cite that answer.
+
 ## Open authorization risks
 
 None of these was shown reachable from agent output, tool results or a resumed checkpoint.

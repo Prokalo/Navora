@@ -14,6 +14,7 @@ from mg_support import events, l3
 from navora.contracts.lifecycle import CAUSES, Cause
 from navora.contracts.state import Action, DecisionType, Stage, Status
 from navora.graph.services import TransitionRejected
+from navora.human import HumanReply
 
 
 def bypass(reason):
@@ -193,13 +194,16 @@ def test_the_genuine_form_of_each_status_move_is_accepted_and_replays_are_inert(
     l1, current, target, cause
 ):
     """Positive control for every refusal here, and a spent key never acts twice."""
+    lift = {}
     if target == Status.RUNNING:
         approved(l1)  # the wait is answered
     if target == Status.COMPLETED:
         l1.delivery(deployed=True)
     reach(l1, current)
-    l1.move(cause=cause, status=target, key="k", evidence=("e",))
-    l1.run_status(target, cause, key="k", evidence=("e",))
+    if current == Status.PAUSED and target == Status.RUNNING:
+        lift = {"lift": resumed(l1)}  # a pause ends only with a human answer
+    l1.move(cause=cause, status=target, key="k", evidence=("e",), **lift)
+    l1.run_status(target, cause, key="k", evidence=("e",), **lift)
     assert (l1.spec().status, l1.status()) == (target, target)
     head = l1.ledger.head(l1.id)
     l1.move("forged", Cause.DISPATCH, status=current, key="k")
@@ -309,6 +313,34 @@ def approved(run, action=Action.APPROVE):
     run.factory.reply(run.outcome, action)
     assert run.spec().current_stage == Stage.HUMAN_APPROVAL
     return str(run.outcome.pending.decision_id)
+
+
+def resumed(run, spec=None, *, spend=True, action=Action.RESUME):
+    """A RESUME for a scope, consumed unless told otherwise: what ends a pause."""
+    scope = spec or run.root
+    decision = run.services.gate.request(
+        run.id,
+        scope,
+        f"resume:{uuid4()}",
+        decision_type=DecisionType.RUNTIME_RECOVERY,
+        action="resume",
+        reason="Resume?",
+    )
+    run.services.gate.submit(
+        HumanReply(
+            decision_id=decision.decision_id,
+            project_id=run.ledger.state(run.id).run.project_id,
+            run_id=run.id,
+            spec_id=scope,
+            actor="owner",
+            chat_id="chat",
+            token="mock-token",
+            action=action,
+        )
+    )
+    if spend:
+        run.services.gate.consume(run.id, decision.decision_id)
+    return str(decision.decision_id)
 
 
 def consume(run, ref):

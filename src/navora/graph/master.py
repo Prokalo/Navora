@@ -1593,12 +1593,16 @@ class MasterGraph:
         consumed = self.s.gate.consume(
             run_id, decision.decision_id
         )  # spend, then continue
-        self.s.run_status(
-            run_id,
-            Status.RUNNING,
-            f"answered:{decision.decision_id}",
-            cause=Cause.DECISION_RESOLVED,
-        )
+        if (
+            decision.selected_action != Action.CANCEL
+        ):  # a cancel ends the pause, it lifts none
+            self.s.run_status(
+                run_id,
+                Status.RUNNING,
+                f"answered:{decision.decision_id}",
+                cause=Cause.DECISION_RESOLVED,
+                lift=str(decision.decision_id),
+            )
         return consumed
 
     def _approval(self, run_id: UUID, state: MasterState) -> dict:
@@ -1920,6 +1924,7 @@ class MasterGraph:
                     f"clarified:{decision.decision_id}",
                     status=Status.RUNNING,
                     cause=Cause.DECISION_RESOLVED,
+                    lift=str(decision.decision_id),
                 )
             return {"next": gate["resume"], "clarifications": clarifications}
         if decision.selected_action == Action.REVISE_AND_REPLAN:
@@ -1940,6 +1945,7 @@ class MasterGraph:
                     status=Status.RETRYING,
                     cause=Cause.AUTHORIZED_RETRY,
                     authorization=self._reservation(run_id, spec_id),
+                    lift=str(decision.decision_id),
                 )
             if spec_id == self._root(run_id):
                 self.s.move(
@@ -1948,6 +1954,7 @@ class MasterGraph:
                     f"resumed:{decision.decision_id}",
                     status=Status.RUNNING,
                     cause=Cause.AUTHORIZED_RETRY,
+                    lift=str(decision.decision_id),
                 )
         return update
 

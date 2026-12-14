@@ -32,6 +32,7 @@ from navora.contracts.lifecycle import (
 )
 from navora.contracts.state import (
     TERMINAL,
+    Action,
     DecisionStatus,
     DecisionType,
     ErrorCategory,
@@ -48,6 +49,17 @@ from navora.ledger.store import Ledger
 from navora.policy import Policy
 from navora.tools.contracts import Actor, ToolCall, ToolContext, ToolResult
 from navora.tools.engine import ToolEngine, hold
+
+# The answers that release a paused scope: each asks the human to let work go on.
+LIFTING = frozenset(
+    {
+        Action.RESUME,
+        Action.RELEASE_QUARANTINE,
+        Action.RETURN_TO_BUILDER,
+        Action.REVISE_AND_REPLAN,
+        Action.CLARIFY,
+    }
+)
 
 
 @dataclass
@@ -259,6 +271,7 @@ class Services:
         cause: Cause,
         authorization: str | None = None,
         evidence: tuple[str, ...] = (),
+        lift: str | None = None,
     ):
         """Record a change after `validate_transition`; the event keeps its cause and authority."""
         state = self.state(run_id).spec(spec_id)
@@ -269,7 +282,7 @@ class Services:
             or (status and status != state.status)
         ):
             self._authorize(
-                run_id, state, stage, status, cause, authorization, evidence
+                run_id, state, stage, status, cause, authorization, evidence, lift
             )
             self.record(
                 run_id,
@@ -282,11 +295,14 @@ class Services:
                     "cause": cause,
                     "authorization_ref": authorization,
                     "evidence_refs": evidence,
+                    **({"lift_ref": lift} if lift else {}),
                 },
                 spec_id=spec_id,
             )
 
-    def _authorize(self, run_id, state, stage, status, cause, authorization, evidence):
+    def _authorize(
+        self, run_id, state, stage, status, cause, authorization, evidence, lift=None
+    ):
         run = self.state(run_id)
         reservation = next(
             (
@@ -352,6 +368,14 @@ class Services:
                 reservation=reservation,
                 approval=approval,
                 consumed=binding is not None and binding.consumed and not revoked,
+                lift_authorized=self._lifts(run_id, run, state.spec_id, lift)
+                or (
+                    reservation is not None
+                    and any(
+                        charge.grant_id and charge.scope_id == state.spec_id
+                        for charge in reservation.charges
+                    )
+                ),
                 merged=run.delivery.merged_sha is not None,
                 deployed=run.delivery.deployed,
                 pending=self._pending(run, state.spec_id),
@@ -388,6 +412,29 @@ class Services:
             for event in self.ledger.events(run_id)
         )
 
+    def _lifts(
+        self, run_id: UUID, run: RunProjection, scope: UUID | None, authorization
+    ) -> bool:
+        """A consumed, unspent human answer that releases a pause, for this scope (the run: any)."""
+        decision = run.decisions.get(authorization or "")
+        binding = run.bindings.get(authorization or "")
+        if (
+            decision is None
+            or binding is None
+            or not binding.consumed
+            or decision.selected_action not in LIFTING
+            or (scope is not None and decision.spec_id != scope)
+        ):
+            return False
+        kind = "run.transitioned" if scope is None else "spec.transitioned"
+        return not any(
+            event.type == kind
+            and event.data.get("lift_ref") == authorization
+            and (scope is None or event.spec_id == scope)
+            and event.data.get("status") in {Status.RUNNING, Status.RETRYING}
+            for event in self.ledger.events(run_id)
+        )
+
     @staticmethod
     def _pending(run: RunProjection, spec_id: UUID | None = None) -> bool:
         """Whether a request still awaits its answer; a newer one of its kind replaces it."""
@@ -397,6 +444,27 @@ class Services:
         return any(
             item.status == DecisionStatus.PENDING and spec_id in (None, item.spec_id)
             for item in latest.values()
+        )
+
+    def cancel_run(self, run_id: UUID, key: str) -> None:
+        """A human cancelled what was paused: the root and the run end, finished history stays."""
+        run = self.state(run_id)
+        assert run.run is not None
+        root = run.specs.get(str(run.run.root_spec_id))
+        if root is not None and root.status not in TERMINAL:
+            self.move(
+                run_id,
+                root.spec_id,
+                key,
+                status=Status.CANCELLED,
+                cause=Cause.CANCELLATION,
+            )
+        self.run_status(
+            run_id,
+            Status.CANCELLED,
+            key,
+            "Cancelled by a human decision",
+            cause=Cause.CANCELLATION,
         )
 
     def recovery(self, run_id: UUID, spec_id: UUID) -> DiagnosticResult | None:
@@ -440,6 +508,7 @@ class Services:
         *,
         cause: Cause,
         evidence: tuple[str, ...] = (),
+        lift: str | None = None,
     ) -> None:
         projection = self.state(run_id)
         run = projection.run
@@ -460,9 +529,14 @@ class Services:
                     ),
                     deployed=projection.delivery.deployed,
                     pending=self._pending(projection),
+                    lift_authorized=self._lifts(run_id, projection, None, lift),
                 )
             except ValueError as error:
                 raise TransitionRejected(str(error)) from None
             self.record(
-                run_id, "run.transitioned", key, {"status": status, "reason": reason}
+                run_id,
+                "run.transitioned",
+                key,
+                {"status": status, "reason": reason}
+                | ({"lift_ref": lift} if lift else {}),
             )

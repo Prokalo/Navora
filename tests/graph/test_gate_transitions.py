@@ -6,7 +6,14 @@ from uuid import uuid4
 import pytest
 from factory import Factory
 from mg_support import l3
-from test_adversarial_transitions import Run, approved, consume, reach, renew
+from test_adversarial_transitions import (
+    Run,
+    approved,
+    consume,
+    reach,
+    renew,
+    resumed,
+)
 
 from navora.contracts.lifecycle import CAUSES, Cause
 from navora.contracts.state import Action, DecisionType, Stage, Status
@@ -271,7 +278,12 @@ def test_a_siblings_pending_decision_holds_the_run_but_not_this_child(tmp_path):
     run.reserve(api)  # reopens the completed child
     run.force(spec=api, status=Status.PAUSED)
     ask(run, "intervene", DecisionType.INTERVENTION, spec=db)
-    run.move(cause=Cause.RECONCILIATION, spec=api, status=Status.RUNNING)
+    run.move(
+        cause=Cause.RECONCILIATION,
+        spec=api,
+        status=Status.RUNNING,
+        lift=resumed(run, api),
+    )
     run.refused(run.run_status, Status.RUNNING, Cause.RECONCILIATION)
 
 

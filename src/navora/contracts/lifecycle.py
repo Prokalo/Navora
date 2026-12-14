@@ -235,6 +235,7 @@ def validate_transition(
     consumed: bool = False,
     deployed: bool = False,
     pending: bool = False,
+    lift_authorized: bool = False,
 ) -> bool:
     """Return False for a no-op, True for an authorized change, and raise otherwise."""
     intent = TransitionIntent.model_validate(intent)
@@ -255,6 +256,14 @@ def validate_transition(
         and intent.next_status not in holds | {Status.FAILED, Status.CANCELLED}
     ):
         raise ValueError("A pending decision holds this wait")
+    # A pause ends only with a spent human authorization for that scope (O-29).
+    if (
+        intent.entity in {Entity.SPEC, Entity.RUN}
+        and intent.previous_status == Status.PAUSED
+        and intent.next_status in {Status.RUNNING, Status.RETRYING}
+        and not lift_authorized
+    ):
+        raise ValueError("Lifting a pause requires a human authorization for it")
     if (
         intent.entity == Entity.RUN
         and intent.previous_status != intent.next_status == Status.COMPLETED
