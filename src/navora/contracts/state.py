@@ -346,8 +346,12 @@ class HumanDecisionState(Record):
             raise ValueError(
                 "Resolved decision requires a valid action and resolution time"
             )
-        if (self.selected_action == Action.RETURN_TO_BUILDER) != (
-            self.additional_retry_budget is not None
+        # A revision may carry a budget; without one it is recorded and held.
+        budgeted = self.additional_retry_budget is not None
+        if (self.selected_action == Action.RETURN_TO_BUILDER and not budgeted) or (
+            budgeted
+            and self.selected_action
+            not in {Action.RETURN_TO_BUILDER, Action.REVISE_AND_REPLAN}
         ):
             raise ValueError(
                 "Return to Builder requires explicit additional retry authorization"

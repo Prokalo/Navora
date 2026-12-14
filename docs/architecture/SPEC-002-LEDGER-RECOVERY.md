@@ -327,6 +327,15 @@ without integrating. Cancelling the run revokes everything unspent. `RetryEngine
 nothing for a cancelled specification. Cancelling the rework of an already COMPLETED child halts
 the parent, since its recorded history stays.
 
+## Specification revision (SPEC-002.8 VA-08)
+
+The consumed REVISE_AND_REPLAN answer is the revision record: its instructions join that
+specification's constraints, so `spec_revision` changes and earlier artifacts stop matching.
+With an authorized `additional_retry_budget` it follows the grant-funded rework path (readiness
+and dependents are withdrawn there), and an L2 specification is researched and planned again.
+Unused delivery approvals are revoked. The work is held PAUSED when there is no budget, the
+change is already merged, or an L3 root is revised (impact cannot be established).
+
 ## Open authorization risks
 
 None of these was shown reachable from agent output, tool results or a resumed checkpoint.

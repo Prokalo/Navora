@@ -128,6 +128,7 @@ def validate_stage(
     *,
     authorized_rework: bool = False,
     renewal: bool = False,
+    revised: bool = False,
 ) -> None:
     """One required gate at a time. Only authorized rework may go back, and never forward.
 
@@ -166,6 +167,15 @@ def validate_stage(
         ):
             return
         if not parent and stage == Stage.BUILD and position > path.index(Stage.BUILD):
+            return
+        # A revised L2 specification is researched and planned again.
+        if (
+            revised
+            and not parent
+            and stage == Stage.RESEARCH
+            and stage in path
+            and position > path.index(stage)
+        ):
             return
     raise ValueError(f"Stage cannot move from {current} to {stage}")
 
@@ -236,6 +246,7 @@ def validate_transition(
     deployed: bool = False,
     pending: bool = False,
     lift_authorized: bool = False,
+    revised: bool = False,
 ) -> bool:
     """Return False for a no-op, True for an authorized change, and raise otherwise."""
     intent = TransitionIntent.model_validate(intent)
@@ -343,6 +354,7 @@ def validate_transition(
             intent.next_stage,
             authorized_rework=authorized or recovering,
             renewal=renewing,
+            revised=revised,
         )
         # Expiry is the dispatch's to check: it starts the renewal from MERGE.
         if intent.next_stage == Stage.MERGE and not (approved and consumed):

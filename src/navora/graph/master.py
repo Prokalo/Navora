@@ -1959,9 +1959,19 @@ class MasterGraph:
                 )
             return {"next": gate["resume"], "clarifications": clarifications}
         if decision.selected_action == Action.REVISE_AND_REPLAN:
-            return self._halted(
-                "revised-specification re-entry has no approved policy", Status.PAUSED
-            )
+            run = self.s.state(run_id)
+            root = self._root(run_id)
+            # Approvals of what was specified before no longer authorize delivery.
+            self.s.revoke_unused(run_id, {root}, "the specification was revised")
+            if (
+                decision.additional_retry_budget is None
+                or (spec_id == root and run.spec(root).complexity == Complexity.L3)
+                or run.delivery.merged_sha is not None
+            ):
+                # No authorized retry, or an impact that cannot be established: hold.
+                return self._halted(
+                    "the revision is recorded; the affected work is held", Status.PAUSED
+                )
         self.s.retries.grant(run_id, decision.decision_id)
         if gate["kind"] == "attribution":
             # Nobody is attributed, so the human's instructions drive a parent rework.

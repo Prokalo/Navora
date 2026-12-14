@@ -379,6 +379,12 @@ class Services:
                 merged=run.delivery.merged_sha is not None,
                 deployed=run.delivery.deployed,
                 pending=self._pending(run, state.spec_id),
+                revised=any(
+                    item.spec_id == state.spec_id
+                    and item.selected_action == Action.REVISE_AND_REPLAN
+                    and run.bindings[str(item.decision_id)].consumed
+                    for item in run.decisions.values()
+                ),
                 recovery=(
                     self.recovery(run_id, state.spec_id)
                     if cause == Cause.RUNTIME_RECOVERY
