@@ -199,12 +199,13 @@ class MasterGraph:
 
     def _stage(self, run_id: UUID, state: MasterState, key: str, stage: Stage) -> None:
         """Move the root one authorized stage; the validator decides, never this graph."""
-        root, recoveries = self._root(run_id), state.get("recoveries", 0)
-        reservation = self._reservation(run_id, root)
-        if reservation is None and recoveries:
-            cause, authorization = Cause.RUNTIME_RECOVERY, f"recovery:{recoveries}"
+        root = self._root(run_id)
+        # A fresh infrastructure verdict, not an older reservation, authorizes this re-entry.
+        verdict = self.s.recovery(run_id, root) if stage == Stage.INTEGRATE else None
+        if verdict:
+            cause, authorization = Cause.RUNTIME_RECOVERY, str(verdict.diagnosis_id)
         else:
-            cause, authorization = Cause.DISPATCH, reservation
+            cause, authorization = Cause.DISPATCH, self._reservation(run_id, root)
         self.s.move(
             run_id, root, key, stage=stage, cause=cause, authorization=authorization
         )

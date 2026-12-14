@@ -10,7 +10,9 @@ from typing import Self
 from pydantic import UUID4, model_validator
 
 from navora.config import NonEmptyString
+from navora.contracts.agent import FailureOrigin
 from navora.contracts.execution import (
+    DiagnosticResult,
     RetryReservation,
     SpecReadinessState,
     authorize_transition,
@@ -224,6 +226,7 @@ def validate_transition(
     reservation: RetryReservation | None = None,
     approval: HumanDecisionState | None = None,
     merged: bool = False,
+    recovery: DiagnosticResult | None = None,
 ) -> bool:
     """Return False for a no-op, True for an authorized change, and raise otherwise."""
     intent = TransitionIntent.model_validate(intent)
@@ -272,11 +275,13 @@ def validate_transition(
     if intent.next_stage != intent.previous_stage:
         if spec is None:
             raise ValueError("A stage change is checked against its specification")
-        named = intent.authorization_ref is not None
         # A bounded infrastructure recovery only re-enters a parent's integration, never a build.
         recovering = (
-            named
-            and intent.cause == Cause.RUNTIME_RECOVERY
+            intent.cause == Cause.RUNTIME_RECOVERY
+            and recovery is not None
+            and intent.authorization_ref == str(recovery.diagnosis_id)
+            and recovery.parent_spec_id == spec.spec_id
+            and recovery.origin == FailureOrigin.INFRASTRUCTURE
             and spec.complexity == Complexity.L3
             and intent.next_stage == Stage.INTEGRATE
         )

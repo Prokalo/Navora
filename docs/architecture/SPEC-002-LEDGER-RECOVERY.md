@@ -212,6 +212,42 @@ These do not record which repository and workspace they were allowed to touch.
   `FAIL_CLOSED` is the cause that blocks. `validate_stage` takes `renewal=`.
   For a renewal the `authorization_ref` is resolved: it must name the specification's
   latest approval decision, for the delivered commit, resolved as APPROVE.
+  For a runtime recovery it is resolved too: it must be the `diagnosis_id` of the parent's
+  latest diagnosis, concluded as `INFRASTRUCTURE`, with no stage move of that parent since,
+  and within `factory.retries.runtime` such verdicts. Earlier ledgers hold `recovery:<n>`
+  refs; replay does not recheck them. The Master cites that verdict on re-entry even when an
+  older rework reservation exists. An approval that has asked again for itself authorizes
+  no further renewal.
+
+## Open authorization risks
+
+None of these was shown reachable from agent output, tool results or a resumed checkpoint.
+Cases marked (test) are strict xfails in `tests/graph/test_adversarial_transitions.py`.
+
+Through `Services.move` / `run_status`, so trusted in-process code only:
+
+- Forward stage moves need no authority. From a pending approval, one-step moves reach
+  DONE and a completed run with no merge or deploy.
+- A retry reservation is never spent: it authorizes any later backward move or RETRYING (test).
+- Several causes need no matching record, and `GATE_PASSED` accepts any evidence ref (test).
+- A finished specification can still change stage, and a backward rework move ignores its
+  cause (test).
+- `run_status` without a `cause` is not validated (test).
+- Validation and append are not one transaction; a concurrent writer can change the facts
+  in between. Runtime entry points hold the run lock, `Services.move` itself does not.
+
+With direct `Ledger.record` access:
+
+- Reducers do not check stage, cause or `delivery.updated` ordering. A forged resolved
+  approval drives a merge and deploy through the Tool Engine.
+- One reservation permits repeated rework attempts, one decision permits several grants,
+  and `config.changed` is unchecked.
+- The hash chain has no key, so database write access can forge any history.
+
+From the reply channel:
+
+- A reply with a wrong token is rejected only after reconciliation, and each one appends
+  two events. It needs a real `run_id` and `decision_id`.
 
 ## Agent invocation evidence (SPEC-002.6)
 

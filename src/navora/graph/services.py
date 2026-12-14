@@ -9,13 +9,18 @@ from navora.contracts.agent import (
     AgentInput,
     AgentResult,
     BuilderInput,
+    FailureOrigin,
     OrchestratorInput,
     PlannerInput,
     ResearcherInput,
     RoleInput,
     Workspace,
 )
-from navora.contracts.execution import IntegrationAttemptState, integration_attempt_id
+from navora.contracts.execution import (
+    DiagnosticResult,
+    IntegrationAttemptState,
+    integration_attempt_id,
+)
 from navora.contracts.handoffs import InvocationBinding
 from navora.contracts.identity import ExecutionIdentity
 from navora.contracts.lifecycle import (
@@ -273,7 +278,8 @@ class Services:
                 "spec.transitioned",
                 f"{spec_id}:{key}",
                 {
-                    "stage": stage,
+                    # `recovery` reads a recorded stage as a real move.
+                    "stage": stage if stage != state.current_stage else None,
                     "status": status,
                     "cause": cause,
                     "authorization_ref": authorization,
@@ -304,6 +310,18 @@ class Services:
         )
         if approval and approval.commit_sha != run.delivery.commit_sha:
             approval = None
+        # Once it has asked again, only the new approval counts.
+        if (
+            approval
+            and cause == Cause.APPROVAL_RENEWAL
+            and any(
+                event.type == "spec.transitioned"
+                and event.data.get("authorization_ref") == str(approval.decision_id)
+                and event.data.get("stage") == Stage.HUMAN_APPROVAL
+                for event in self.ledger.events(run_id)
+            )
+        ):
+            approval = None
         try:
             validate_transition(
                 TransitionIntent(
@@ -322,9 +340,46 @@ class Services:
                 reservation=reservation,
                 approval=approval,
                 merged=run.delivery.merged_sha is not None,
+                recovery=(
+                    self.recovery(run_id, state.spec_id)
+                    if cause == Cause.RUNTIME_RECOVERY
+                    else None
+                ),
             )
         except ValueError as error:
             raise TransitionRejected(str(error)) from None
+
+    def recovery(self, run_id: UUID, spec_id: UUID) -> DiagnosticResult | None:
+        """The verdict that may restart a parent's integration: latest, unused and in bounds."""
+        found = [
+            item
+            for item in self.state(run_id).diagnoses.values()
+            if item.parent_spec_id == spec_id
+        ]
+        if not found or (latest := found[-1].report) is None:
+            return None
+        spent = sum(
+            item.report is not None
+            and item.report.origin == FailureOrigin.INFRASTRUCTURE
+            for item in found
+        )
+        concluded = self.ledger.find(
+            run_id, "diagnosis.concluded", str(latest.diagnosis_id)
+        )
+        if (
+            latest.origin != FailureOrigin.INFRASTRUCTURE
+            or spent > self.policy.factory.retries.runtime
+            or concluded is None
+        ):
+            return None
+        # A stage move after the verdict means the parent has already gone on from it.
+        moved = any(
+            event.type == "spec.transitioned"
+            and event.spec_id == spec_id
+            and event.data.get("stage")
+            for event in self.ledger.events(run_id, after=concluded.sequence)
+        )
+        return None if moved else latest
 
     def run_status(
         self,
