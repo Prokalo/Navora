@@ -31,7 +31,7 @@ from navora.graph.recovery import ReconciliationReport, reconcile, run_lock, uns
 from navora.graph.retry import RetryEngine
 from navora.graph.services import Services, TransitionRejected
 from navora.graph.workflow_tools import CURRENT, HISTORICAL, Backend, workflow_tools
-from navora.human import HumanGate, HumanReply, Notifier, Transport
+from navora.human import HumanGate, HumanReply, Notifier, Transport, incident
 from navora.ledger.projection import UnpinnedConfiguration
 from navora.ledger.store import Ledger, PersistenceFailure
 from navora.policy import Policy
@@ -288,7 +288,8 @@ class Runtime:
                 run_id=run_id,
                 spec_id=self.ledger.state(run_id).run.root_spec_id,
                 kind="run.held",
-                dedup_key=f"held:{held.error.code}:{held.operation_id}",
+                dedup_key=f"held:{held.error.code}:{held.operation_id}"
+                + incident(self.ledger, run_id),
                 message=held.error.message,
             )
             return RunOutcome(run_id=run_id, status=Status.BLOCKED, error=held.error)
@@ -357,7 +358,26 @@ class Runtime:
             if not self._lift_reconciliation_pause(run_id):
                 return self.outcome(run_id)  # nothing runs past a pending decision
             return self._drive(run_id, None)
+        self._announce_halts(run_id)
         return self.outcome(run_id)
+
+    def _announce_halts(self, run_id: UUID) -> None:
+        """A halt whose notification failed is announced again; a delivered one never is."""
+        state = self.ledger.state(run_id)
+        assert state.run is not None
+        for item in self.ledger.events(run_id):
+            if (
+                item.type in {"control.paused", "control.escalated"}
+                and item.key.startswith("halt:")
+                and state.notifications.get(item.key) != "delivered"
+            ):
+                self.run_services(run_id).notifier(
+                    run_id=run_id,
+                    spec_id=state.run.root_spec_id,
+                    kind="run.halted",
+                    dedup_key=item.key,
+                    message=str(item.data["reason"]),
+                )
 
     def _lift_reconciliation_pause(self, run_id: UUID) -> bool:
         """Every effect is verified now. A pause with any other cause is left alone.

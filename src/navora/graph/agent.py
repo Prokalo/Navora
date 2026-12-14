@@ -492,7 +492,19 @@ class AgentGraph:
             ),
             default=0,
         )
-        state = WatchdogState(active_seconds=spent)
+        # A clarified invocation is a new execution of the same task: it keeps the time the
+        # earlier ones used, and the wait for the answer costs none.
+        earlier: dict[str, float] = {}
+        for event in self.ledger.events(identity.run_id):
+            if (
+                event.type == "execution.progress"
+                and event.data.get("task_id") == str(identity.task_id)
+                and event.data["execution_id"] != execution_id
+            ):
+                name = str(event.data["execution_id"])
+                seconds = cast(float, event.data["active_seconds"])
+                earlier[name] = max(earlier.get(name, 0), seconds)
+        state = WatchdogState(active_seconds=spent + sum(earlier.values()))
         if soft := self.ledger.find(
             identity.run_id, "watchdog.soft_decision", f"{execution_id}:soft"
         ):
@@ -582,6 +594,7 @@ class AgentGraph:
                 key,
                 {
                     "execution_id": identity.execution_id,
+                    "task_id": identity.task_id,
                     "active_seconds": watchdog.state.active_seconds,
                 },
                 spec_id=identity.spec_id,

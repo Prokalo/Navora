@@ -276,6 +276,20 @@ its status write and `Master` skips the clarified move while there is no specifi
 `CANCEL` cancels the run alone. Each question is keyed by its own execution id, so a repeat
 question is asked again rather than answered with the previous reply.
 
+## Notifications (SPEC-002.8 VA-05/06, N5)
+
+- Every notification has a category (`action_required`, `warning`, `informational`), derived from
+  its kind, and `notification.requested` records it with the decision it concerns.
+- A pending request is announced again whenever the gate meets it, and a halt whose
+  notification failed is announced when the run resumes. Each failed attempt is its own
+  `notification.failed` event; a delivery stays the one event of its occurrence.
+- A hold is keyed by the number of authorizations spent so far, so a replay is one incident
+  and a hold after an authorized resume is another. A question asked again after an answer
+  is a new request. Both leave the first occurrence's key unchanged.
+- A clarified agent invocation keeps the active time its earlier questions used
+  (`execution.progress` now carries `task_id`); the wait for the answer costs none.
+  Limit: step and token budgets are still per invocation.
+
 ## Open authorization risks
 
 None of these was shown reachable from agent output, tool results or a resumed checkpoint.

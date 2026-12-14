@@ -1892,10 +1892,13 @@ class MasterGraph:
         gate = state["gate"]
         spec_id = UUID(gate["spec_id"])
         asking = gate["kind"] == "input"
+        # A question asked again after an answer is a new request, not the answered one.
+        answered = len(state.get("clarifications", {}).get(str(spec_id), ()))
         decision = self._await(
             run_id,
             spec_id,
-            f"{gate['kind']}:{gate['round_key']}:{spec_id}",
+            f"{gate['kind']}:{gate['round_key']}:{spec_id}"
+            + (f":{answered}" if asking and answered else ""),
             decision_type=DecisionType.INPUT if asking else DecisionType.INTERVENTION,
             action=gate["kind"],
             reason=gate["reason"],

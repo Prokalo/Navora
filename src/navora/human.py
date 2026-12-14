@@ -35,9 +35,33 @@ from navora.ledger.store import Ledger, LedgerConflict, PersistenceFailure
 from navora.policy import Policy
 
 
+class Category(StrEnum):
+    INFORMATIONAL = "informational"
+    WARNING = "warning"
+    ACTION_REQUIRED = "action_required"
+
+
+def categorize(kind: str) -> Category:
+    """A human decision, a halt, a hold or a quarantine needs someone; completion only informs."""
+    if kind.startswith("human.") or kind in {
+        "run.halted",
+        "run.held",
+        "execution.quarantined",
+    }:
+        return Category.ACTION_REQUIRED
+    return Category.INFORMATIONAL if kind.startswith("run.") else Category.WARNING
+
+
+def incident(ledger: Ledger, run_id: UUID) -> str:
+    """Tells a later hold of an operation from a replay of the first: an authorization was spent."""
+    spent = sum(item.type == "human.consumed" for item in ledger.events(run_id))
+    return f":{spent}" if spent else ""
+
+
 class Notification(Record):
     dedup_key: NonEmptyString
     kind: NonEmptyString
+    category: Category = Category.WARNING
     run_id: UUID
     spec_id: UUID
     message: NonEmptyString
@@ -103,6 +127,7 @@ class Notifier:
         notification = Notification(
             dedup_key=dedup_key,
             kind=kind,
+            category=categorize(kind),
             run_id=run_id,
             spec_id=spec_id,
             message=redact_text(message),
@@ -113,7 +138,12 @@ class Notifier:
                 run_id,
                 "notification.requested",
                 dedup_key,
-                {"dedup_key": dedup_key, "kind": kind},
+                {
+                    "dedup_key": dedup_key,
+                    "kind": kind,
+                    "category": notification.category,
+                    **({"decision_id": decision_id} if decision_id else {}),
+                },
                 spec_id=spec_id,
             )
         try:
@@ -121,10 +151,11 @@ class Notifier:
         # Record a failed delivery even when the transport raises.
         except Exception:  # noqa: BLE001
             delivered = False
+        # Each failed attempt is its own fact; a delivery is the one fact of its occurrence.
         self.ledger.record(
             run_id,
             f"notification.{'delivered' if delivered else 'failed'}",
-            dedup_key,
+            dedup_key if delivered else f"{dedup_key}:{self.ledger.head(run_id)}",
             {"dedup_key": dedup_key},
             spec_id=spec_id,
         )
@@ -200,6 +231,17 @@ class HumanGate:
                 and (binding.consumed or not expired)
             )
             if not expired or refused:
+                if (
+                    existing.status == DecisionStatus.PENDING
+                ):  # a failed send is retried
+                    self.notifier(
+                        run_id=run_id,
+                        spec_id=spec_id,
+                        kind=f"human.{decision_type.value.lower()}",
+                        dedup_key=f"decision:{decision_id}",
+                        message=existing.reason,
+                        decision_id=decision_id,
+                    )
                 return existing
             generation += 1
         now = self.ledger.clock()
