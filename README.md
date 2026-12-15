@@ -104,8 +104,8 @@ an answer.
 
 These pause or block instead of guessing:
 
-- a technical pause inside an agent step (assessment, planning, specification execution) offers
-  no resume;
+- inside an agent step only a spent model-retry budget can be resumed; a budget limit, an
+  interruption, a stuck model call or a failed diagnosis stays paused;
 - revising an L3 parent or a merged change, or revising without an authorized retry, records the
   revision and holds the work;
 - cancelling the rework of a completed L3 child halts the parent;

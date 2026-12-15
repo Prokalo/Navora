@@ -2,6 +2,7 @@
 
 import threading
 import time
+from datetime import timedelta
 
 import pytest
 import tool_harness as harness
@@ -14,6 +15,42 @@ from navora.tools.contracts import NOT_EXECUTED
 @pytest.fixture
 def rig(ledger, intake, tmp_path):
     return harness.Rig(ledger, intake, tmp_path)
+
+
+def release_decision(rig, name="decision-1"):
+    """A consumed RELEASE_QUARANTINE answer, written straight to the ledger as set-up."""
+    ref, now = harness.derive(name), rig.ledger.clock()
+    spec_id = rig.context().spec_id
+    decision = {
+        "decision_id": ref,
+        "spec_id": spec_id,
+        "decision_type": "QUARANTINE_RELEASE",
+        "reason": "stuck worker",
+        "available_actions": ["RELEASE_QUARANTINE"],
+        "requested_at": now,
+    }
+    rig.ledger.record(
+        rig.run_id,
+        "human.requested",
+        str(ref),
+        {"decision": decision, "action": "resume", "expires_at": now + timedelta(1)},
+    )
+    rig.ledger.record(
+        rig.run_id,
+        "human.decided",
+        str(ref),
+        {
+            "responder": "owner",
+            "decision": decision
+            | {
+                "status": "RESOLVED",
+                "selected_action": "RELEASE_QUARANTINE",
+                "resolved_at": now,
+            },
+        },
+    )
+    rig.ledger.record(rig.run_id, "human.consumed", str(ref), {"decision_id": ref})
+    return str(ref)
 
 
 def make(rig, spy, release):
@@ -45,20 +82,22 @@ def test_a_stopped_and_settled_operation_is_released_once_with_its_authorization
     )
     first = run(engine, rig.context())
     release.set()  # the worker finishes: now it provably cannot act
+    answer = release_decision(rig)
     time.sleep(0.5)
     assert (
-        engine.release(rig.run_id, first.operation_id, "too-early") is False
+        engine.release(rig.run_id, first.operation_id, answer) is False
     )  # the adapter cannot say whether it took effect
     spy.verdict = NOT_EXECUTED
-    assert engine.release(rig.run_id, first.operation_id, "decision-1") is True
+    assert engine.release(rig.run_id, first.operation_id, "invented") is False
+    assert engine.release(rig.run_id, first.operation_id, answer) is True
     assert not engine.control_for(rig.run_id).quarantined(str(first.operation_id))
     (released,) = [
         item
         for item in rig.ledger.events(rig.run_id)
         if item.type == "control.released"
     ]
-    assert released.data["decision"] == "decision-1"
-    assert engine.release(rig.run_id, first.operation_id, "decision-1") is False
+    assert released.data["decision"] == answer
+    assert engine.release(rig.run_id, first.operation_id, answer) is False
 
 
 def test_an_unknown_scope_cannot_be_shown_safe(rig):

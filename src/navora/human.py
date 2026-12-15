@@ -419,13 +419,16 @@ class HumanGate:
         if decision.status != DecisionStatus.RESOLVED:
             raise PersistenceFailure("Only recorded decisions can be consumed")
         binding = state.bindings[str(decision_id)]
-        if not binding.consumed and self.ledger.clock() >= binding.expires_at:
+        if binding.consumed:
+            return decision
+        if self.ledger.clock() >= binding.expires_at:
             raise PersistenceFailure("The authorization expired or was revoked")
         self.ledger.record(
             run_id,
             "human.consumed",
             str(decision_id),
-            {"decision_id": decision_id},
+            # The reducer repeats the check where a concurrent revocation cannot slip in.
+            {"decision_id": decision_id, "enforce_expiry": True},
             spec_id=decision.spec_id,
         )
         return decision

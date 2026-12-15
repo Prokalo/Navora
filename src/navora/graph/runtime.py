@@ -339,6 +339,9 @@ class Runtime:
 
     def _resume(self, run_id: UUID) -> RunOutcome:
         report = self.reconcile(run_id)
+        self._announce(
+            run_id
+        )  # whatever failed to send is retried, whatever comes next
         state = self.ledger.state(run_id)
         if report.unresolved:
             services = self.run_services(run_id)
@@ -377,13 +380,20 @@ class Runtime:
             if not self._lift_reconciliation_pause(run_id):
                 return self.outcome(run_id)  # nothing runs past a pending decision
             return self._drive(run_id, None)
-        self._announce_halts(run_id)
         return self.outcome(run_id)
 
-    def _announce_halts(self, run_id: UUID) -> None:
+    def _announce(self, run_id: UUID) -> None:
         """A halt whose notification failed is announced again; a delivered one never is."""
         state = self.ledger.state(run_id)
         assert state.run is not None
+        if state.notifications.get("completed") == "failed":
+            self.run_services(run_id).notifier(
+                run_id=run_id,
+                spec_id=state.run.root_spec_id,
+                kind="run.completed",
+                dedup_key="completed",
+                message="Execution completed",
+            )
         for item in self.ledger.events(run_id):
             if (
                 item.type in {"control.paused", "control.escalated"}

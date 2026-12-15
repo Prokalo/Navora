@@ -190,7 +190,8 @@ def test_rz_high2_through_the_runtime_the_run_pauses_and_notifies_once(
     outcome = factory.finish(factory.start())
 
     assert len(calls) == 1 + 3 and len(set(calls)) == 1
-    assert outcome.status == Status.PAUSED and outcome.pending is None
+    assert outcome.status == Status.PAUSED
+    assert outcome.pending.type == "RUNTIME_RECOVERY"  # only a human runs it again
     halted = [
         item
         for item in events(factory, outcome, "notification.requested")

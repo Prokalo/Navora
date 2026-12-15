@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -19,6 +20,7 @@ from navora.contracts.agent import (
 from navora.contracts.execution import (
     DiagnosticResult,
     IntegrationAttemptState,
+    ToolStatus,
     integration_attempt_id,
 )
 from navora.contracts.handoffs import InvocationBinding
@@ -81,6 +83,29 @@ class Services:
     def record(self, run_id, event_type, key, data=None, **fields):
         return self.ledger.record(run_id, event_type, key, data, **fields)
 
+    def _fresh(self, run_id: UUID, key: str, failed_at) -> str:
+        """After a RESUME a failed step runs as a new invocation; the failed one keeps its record."""
+        resumes = [
+            event.sequence
+            for decision in self.state(run_id).decisions.values()
+            if decision.selected_action == Action.RESUME
+            and (
+                event := self.ledger.find(
+                    run_id, "human.consumed", str(decision.decision_id)
+                )
+            )
+        ]
+        while (failed := failed_at(key)) is not None and any(
+            spent > failed for spent in resumes
+        ):
+            key = f"{key}:resume"
+        return key
+
+    def _agent_failed_at(self, run_id: UUID, question: int, key: str) -> int | None:
+        execution_id = derive(run_id, "execution", key, question)
+        event = self.ledger.find(run_id, "agent.failed", str(execution_id))
+        return event.sequence if event else None
+
     def agent(
         self,
         run_id: UUID,
@@ -119,7 +144,14 @@ class Services:
                 parent_spec_id=spec.parent_spec_id if spec else None,
                 task_id=derive(run_id, "task", key),
                 agent_id=derive("agent", role),
-                execution_id=derive(run_id, "execution", key, question),
+                execution_id=derive(
+                    run_id,
+                    "execution",
+                    self._fresh(
+                        run_id, key, partial(self._agent_failed_at, run_id, question)
+                    ),
+                    question,
+                ),
             )
             result = self.agents.run(
                 AgentInput(
@@ -155,6 +187,7 @@ class Services:
         **context,
     ) -> ToolResult:
         """A mandatory, graph-driven operation. No model chooses whether it happens."""
+        key = self._fresh(run_id, key, lambda each: self._failed_at(run_id, name, each))
         if name == "run_tests":
             arguments = self._test_arguments(arguments)
         return hold(
@@ -170,6 +203,18 @@ class Services:
                 ToolCall(call_id=key, name=name, arguments=arguments),
                 operation_key=f"{name}:{key}",
             )
+        )
+
+    def _failed_at(self, run_id: UUID, name: str, key: str) -> int | None:
+        """Where the ledger recorded this operation's terminal failure, if it did."""
+        operation_id = derive(run_id, "tool", f"{name}:{key}")
+        operation = self.state(run_id).operations.get(str(operation_id))
+        if operation is None or operation.status != ToolStatus.FAILED:
+            return None
+        return max(
+            event.sequence
+            for event in self.ledger.events(run_id)
+            if event.type == "tool.failed" and event.operation_id == operation_id
         )
 
     def _test_arguments(self, arguments: dict) -> dict:
@@ -368,14 +413,8 @@ class Services:
                 reservation=reservation,
                 approval=approval,
                 consumed=binding is not None and binding.consumed and not revoked,
-                lift_authorized=self._lifts(run_id, run, state.spec_id, lift)
-                or (
-                    reservation is not None
-                    and any(
-                        charge.grant_id and charge.scope_id == state.spec_id
-                        for charge in reservation.charges
-                    )
-                ),
+                lift_authorized=self._lifts(run_id, run, state.spec_id, lift),
+                resumed=self._resumed_since_moved(run_id, run, state.spec_id),
                 merged=run.delivery.merged_sha is not None,
                 deployed=run.delivery.deployed,
                 pending=self._pending(run, state.spec_id),
@@ -437,13 +476,59 @@ class Services:
             or (scope is not None and decision.spec_id != scope)
         ):
             return False
+        # An answer given before the latest pause was not about it.
+        spent = self.ledger.find(run_id, "human.consumed", authorization)
+        events = self.ledger.events(run_id)
+        paused = max(
+            (
+                event.sequence
+                for event in events
+                if event.data.get("status") == Status.PAUSED
+                and (
+                    event.type == "run.transitioned"
+                    or (event.type == "spec.transitioned" and event.spec_id == scope)
+                )
+            ),
+            default=0,
+        )
+        if spent is None or spent.sequence < paused:
+            return False
         kind = "run.transitioned" if scope is None else "spec.transitioned"
         return not any(
             event.type == kind
             and event.data.get("lift_ref") == authorization
             and (scope is None or event.spec_id == scope)
             and event.data.get("status") in {Status.RUNNING, Status.RETRYING}
-            for event in self.ledger.events(run_id)
+            for event in events
+        )
+
+    def _resumed_since_moved(
+        self, run_id: UUID, run: RunProjection, spec_id: UUID
+    ) -> bool:
+        """A RESUME or release spent after this specification last changed stage."""
+        answered = [
+            str(item.decision_id)
+            for item in run.decisions.values()
+            if item.selected_action in {Action.RESUME, Action.RELEASE_QUARANTINE}
+        ]
+        if not answered:
+            return False
+        events = self.ledger.events(run_id)
+        moved = max(
+            (
+                event.sequence
+                for event in events
+                if event.type == "spec.transitioned"
+                and event.spec_id == spec_id
+                and event.data.get("stage")
+            ),
+            default=0,
+        )
+        return any(
+            event.type == "human.consumed"
+            and event.data.get("decision_id") in answered
+            and event.sequence > moved
+            for event in events
         )
 
     @staticmethod
@@ -458,16 +543,26 @@ class Services:
         )
 
     def revoke_unused(
-        self, run_id: UUID, scopes: set[UUID] | None, reason: str
+        self,
+        run_id: UUID,
+        scopes: set[UUID] | None,
+        reason: str,
+        *,
+        approvals_only: bool = False,
     ) -> None:
         """Cancellation ends the authority nothing has spent; `None` means every scope."""
         run = self.state(run_id)
         for decision in run.decisions.values():
-            if (scopes is None or decision.spec_id in scopes) and not run.bindings[
-                str(decision.decision_id)
-            ].consumed:
+            if (
+                (scopes is None or decision.spec_id in scopes)
+                and (
+                    not approvals_only
+                    or decision.decision_type == DecisionType.APPROVAL
+                )
+                and not run.bindings[str(decision.decision_id)].consumed
+            ):
                 self.gate.revoke(run_id, decision.decision_id, reason)
-        for grant in run.grants.values():
+        for grant in () if approvals_only else run.grants.values():
             if (
                 (scopes is None or grant.spec_id in scopes)
                 and grant.revoked_at is None

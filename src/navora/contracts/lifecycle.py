@@ -129,6 +129,7 @@ def validate_stage(
     authorized_rework: bool = False,
     renewal: bool = False,
     revised: bool = False,
+    resumed: bool = False,
 ) -> None:
     """One required gate at a time. Only authorized rework may go back, and never forward.
 
@@ -144,6 +145,13 @@ def validate_stage(
         (Stage.MERGE, Stage.HUMAN_APPROVAL),
         (Stage.DEPLOY, Stage.HUMAN_APPROVAL),
         (Stage.HUMAN_APPROVAL, Stage.DEPLOY),  # the merged change is approved again
+    }:
+        return
+    # A human-resumed delivery step asks for approval, or runs its checks, once more.
+    if resumed and (current, stage) in {
+        (Stage.CI_CONFLICT_CHECK, Stage.GREPTILE_REVIEW),
+        (Stage.MERGE, Stage.HUMAN_APPROVAL),
+        (Stage.DEPLOY, Stage.HUMAN_APPROVAL),
     }:
         return
     parent = spec.complexity == Complexity.L3
@@ -247,6 +255,7 @@ def validate_transition(
     pending: bool = False,
     lift_authorized: bool = False,
     revised: bool = False,
+    resumed: bool = False,
 ) -> bool:
     """Return False for a no-op, True for an authorized change, and raise otherwise."""
     intent = TransitionIntent.model_validate(intent)
@@ -271,7 +280,7 @@ def validate_transition(
     if (
         intent.entity in {Entity.SPEC, Entity.RUN}
         and intent.previous_status == Status.PAUSED
-        and intent.next_status in {Status.RUNNING, Status.RETRYING}
+        and intent.next_status in {Status.RUNNING, Status.RETRYING, Status.BLOCKED}
         and not lift_authorized
     ):
         raise ValueError("Lifting a pause requires a human authorization for it")
@@ -355,6 +364,7 @@ def validate_transition(
             authorized_rework=authorized or recovering,
             renewal=renewing,
             revised=revised,
+            resumed=resumed,
         )
         # Expiry is the dispatch's to check: it starts the renewal from MERGE.
         if intent.next_stage == Stage.MERGE and not (approved and consumed):

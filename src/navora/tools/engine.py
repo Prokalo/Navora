@@ -941,12 +941,33 @@ class ToolEngine:
         except KeyError:
             return False
 
+    def release_authorized(self, run_id: UUID, authorization: str) -> bool:
+        """A consumed RELEASE_QUARANTINE decision that has released nothing yet."""
+        state = self.ledger.state(run_id)
+        decision, binding = (
+            state.decisions.get(authorization),
+            state.bindings.get(authorization),
+        )
+        return (
+            decision is not None
+            and binding is not None
+            and binding.consumed
+            and decision.selected_action == Action.RELEASE_QUARANTINE
+            and not any(
+                event.type == "control.released"
+                and event.data.get("decision") == authorization
+                for event in self.ledger.events(run_id)
+            )
+        )
+
     def release(self, run_id: UUID, operation_id: UUID, authorization: str) -> bool:
         """Lift the containment of one operation; False while it is not provably safe.
 
         A worker that may still act, or an effect the adapter cannot verify, keeps it closed.
         """
-        if not self._idle(run_id, operation_id):
+        if not self.release_authorized(run_id, authorization) or not self._idle(
+            run_id, operation_id
+        ):
             return False
         control = self.control_for(run_id)
         if self.settle(run_id, operation_id) in {

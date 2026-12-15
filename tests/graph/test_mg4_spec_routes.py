@@ -60,7 +60,11 @@ def test_master_consumes_spec_failure_routes(
     done = factory.start()
     (attempt,) = factory.attempts(done, target)
     assert failed == [str(attempt.attempt_id)]
-    assert done.status == status and done.pending is None
+    assert done.status == status
+    if route == Route.RUNTIME_RETRY:  # a spent runtime budget asks a human to resume
+        assert done.pending.type == "RUNTIME_RECOVERY"
+    else:
+        assert done.pending is None
     assert factory.count("create_pull_request") == 0
     assert attempt.status == (
         Status.FAILED if status == Status.BLOCKED else Status.RUNNING
@@ -72,6 +76,11 @@ def test_master_consumes_spec_failure_routes(
         factory.runtime._config(done.run_id)
     )
 
+    if route == Route.RUNTIME_RETRY:
+        assert snapshot.next == ("human",)
+        finished = factory.finish(factory.reply(done, Action.RESUME))
+        assert finished.status == Status.COMPLETED, finished
+        return
     if route != Route.RECONCILE:
         assert not snapshot.next
         return

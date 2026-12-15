@@ -76,7 +76,16 @@ RESUMABLE = {
     "deploy": "approval",
     "integrate": "integrate",
     "parent_tests": "parent_tests",
+    "orchestrate": "orchestrate",
+    "decompose": "decompose",
+    "execute": "execute",
+    "children": "children",
+    "parent_rework": "parent_rework",
 }
+# Only a transient failure leaves an agent step open; a budget or interruption closed its attempt.
+AGENT_STEPS = frozenset(
+    {"orchestrate", "decompose", "execute", "children", "parent_rework"}
+)
 
 NODES = (
     "orchestrate",
@@ -112,6 +121,9 @@ class MasterState(TypedDict, total=False):
     authorizations: dict[str, str]
     clarifications: dict[str, list[str]]
     recoveries: int
+    resumes: (
+        int  # human resumes within `recoveries`: they spend no infrastructure budget
+    )
     candidate: str
     test_ref: str  # the parent-test result the delivery gate re-resolves
     failure: dict
@@ -1307,7 +1319,8 @@ class MasterGraph:
             )
         if report.origin == FailureOrigin.INFRASTRUCTURE:
             # Runtime recovery spends no specification retry, but stays bounded.
-            if recoveries >= self.s.policy.factory.retries.runtime:
+            automatic = recoveries - state.get("resumes", 0)
+            if automatic >= self.s.policy.factory.retries.runtime:
                 return self._halted(
                     "infrastructure recovery is exhausted", Status.PAUSED
                 )
@@ -1962,7 +1975,9 @@ class MasterGraph:
             run = self.s.state(run_id)
             root = self._root(run_id)
             # Approvals of what was specified before no longer authorize delivery.
-            self.s.revoke_unused(run_id, {root}, "the specification was revised")
+            self.s.revoke_unused(
+                run_id, {root}, "the specification was revised", approvals_only=True
+            )
             if (
                 decision.additional_retry_budget is None
                 or (spec_id == root and run.spec(root).complexity == Complexity.L3)
@@ -2023,8 +2038,18 @@ class MasterGraph:
     ) -> dict:
         """RESUME or RELEASE_QUARANTINE: settle what is unsettled, then one new logical operation."""
         spec_id = UUID(gate["spec_id"])
-        if gate["kind"] == "quarantine" and not self.s.engine.release(
-            run_id, UUID(gate["operation_id"]), str(decision.decision_id)
+        if (
+            gate["kind"] == "quarantine"
+            # Already released on an earlier answer: only the effects remain to be settled.
+            # A scope nobody knows (a restart) is not released and stays refused.
+            and not any(
+                event.type == "control.released"
+                and event.data.get("scope") == gate["operation_id"]
+                for event in self.s.ledger.events(run_id)
+            )
+            and not self.s.engine.release(
+                run_id, UUID(gate["operation_id"]), str(decision.decision_id)
+            )
         ):
             return self._again(
                 gate,
@@ -2049,8 +2074,18 @@ class MasterGraph:
                 cause=Cause.DECISION_RESOLVED,
                 lift=str(decision.decision_id),
             )
+        operation = self.s.state(run_id).operations.get(gate.get("operation_id", ""))
+        if operation is not None and operation.status not in {
+            ToolStatus.FAILED,
+            ToolStatus.DENIED,
+        }:  # verified, or cleared to redispatch: the same key reuses it, never a blind replay
+            return {"next": gate["resume"]}
         # A fresh turn keys every operation anew: the exhausted ones keep their record.
-        return {"next": gate["resume"], "recoveries": state.get("recoveries", 0) + 1}
+        return {
+            "next": gate["resume"],
+            "recoveries": state.get("recoveries", 0) + 1,
+            "resumes": state.get("resumes", 0) + 1,
+        }
 
     def _cancel(self, run_id: UUID, spec_id: UUID, key: str) -> dict:
         known = self.s.state(run_id).specs.get(
@@ -2231,7 +2266,8 @@ class MasterGraph:
             dedup_key=key,
             message=failure["reason"],
         )
-        offer = self._offer(failure)
+        operation = self.s.state(run_id).operations.get(failure.get("operation_id", ""))
+        offer = self._offer(failure, operation is not None and unsettled(operation))
         if offer is None:
             return {"next": END}
         kind, node = offer
@@ -2239,7 +2275,8 @@ class MasterGraph:
             "next": "human",
             "gate": {
                 "kind": kind,
-                "spec_id": str(scope),
+                # The halt paused the run through its root, so the root is what is resumed.
+                "spec_id": str(root),
                 "round_key": key,
                 "resume": node,
                 "node": failure["node"],
@@ -2253,7 +2290,7 @@ class MasterGraph:
         }
 
     @staticmethod
-    def _offer(failure: dict) -> tuple[str, str] | None:
+    def _offer(failure: dict, unverified: bool) -> tuple[str, str] | None:
         """A technical pause a human may resume, and the node to re-enter. Else it stays halted."""
         node = RESUMABLE.get(failure.get("node", ""))
         if (
@@ -2263,11 +2300,14 @@ class MasterGraph:
         ):
             return None
         if failure.get("code") == "quarantined":
-            return "quarantine", node
-        if failure.get("category") in {
-            ErrorCategory.TRANSIENT_FAILURE.value,
-            ErrorCategory.BUDGET_EXCEEDED.value,
-            ErrorCategory.INTERRUPTED.value,
-        }:
-            return "runtime", node
-        return None
+            # An agent's stuck model call names no operation that could be shown stopped.
+            return ("quarantine", node) if "operation_id" in failure else None
+        resumable = {ErrorCategory.TRANSIENT_FAILURE.value}
+        if failure["node"] not in AGENT_STEPS:
+            resumable |= {
+                ErrorCategory.BUDGET_EXCEEDED.value,
+                ErrorCategory.INTERRUPTED.value,
+            }
+            if unverified:  # re-entry waits until the adapter says what happened
+                resumable.add(ErrorCategory.UNCERTAIN_SIDE_EFFECT.value)
+        return ("runtime", node) if failure.get("category") in resumable else None

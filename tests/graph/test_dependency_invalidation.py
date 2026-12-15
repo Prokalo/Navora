@@ -352,7 +352,10 @@ def test_a_test_that_cannot_run_during_revalidation_halts_without_spending_a_ret
 
     factory.world.perform = fail_revalidation
     outcome = factory.start()
-    assert outcome.status == Status.PAUSED and outcome.pending is None
+    assert outcome.status == Status.PAUSED
+    assert (
+        outcome.pending.type == "RUNTIME_RECOVERY"
+    )  # transient: a human may resume it
     assert retries(factory, outcome) == [1, 0, 0] and attempts(factory, outcome) == [
         2,
         1,

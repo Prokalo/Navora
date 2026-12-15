@@ -296,9 +296,9 @@ question is asked again rather than answered with the previous reply.
 unless the move carries a spent human authorization. `Services.move` and `run_status` take it as
 `lift=`, the id of a consumed decision whose answer releases a pause (RESUME,
 RELEASE_QUARANTINE, RETURN_TO_BUILDER, REVISE_AND_REPLAN, CLARIFY) for that scope (any scope for
-the run), not already used for a lift of that entity; a reservation backed by a human grant also
-ends a spec's pause. The id is recorded as `lift_ref`. A reservation, a resolved or cancelled
-decision, reconciliation or elapsed time lifts nothing.
+the run), consumed after the latest pause and not already used for a lift of that entity. PAUSED
+to BLOCKED needs it too, so a pause is not left by that route. The id is recorded as `lift_ref`. A
+reservation, a resolved or cancelled decision, reconciliation or elapsed time lifts nothing.
 
 `Runtime` no longer lifts a reconciliation pause when the effect is verified. It asks a
 RUNTIME_RECOVERY request, reported as the outcome's pending decision, and resumes on RESUME or
@@ -307,17 +307,22 @@ cancels the run on CANCEL. Master's own lifts after an answer cite that answer.
 ## Runtime recovery and quarantine release (SPEC-002.8 VA-10/11)
 
 A PAUSED halt from a transient, budget or interrupted operation in delivery, integration or parent
-tests asks RUNTIME_RECOVERY; a quarantined one asks QUARANTINE_RELEASE. RESUME re-enters that node
-with a new turn, so operations get new keys: the exhausted one keeps its record and no
-specification retry is spent. A failed merge or deploy goes back to approval. Deployment failures
-and BLOCKED halts offer nothing.
+tests asks RUNTIME_RECOVERY; a quarantined operation asks QUARANTINE_RELEASE, and an uncertain
+one asks only while the ledger still holds it unsettled. RESUME re-enters that node. A failed
+operation or agent invocation then runs under a new key (`:resume`, or a new delivery turn) and
+keeps its record; a verified or redispatchable one keeps its key, so its effect is not repeated.
+No specification retry is spent. A failed merge goes back to approval and a failed CI check runs
+the checks again (`validate_stage(resumed=)`). Deployment failures and BLOCKED halts offer nothing.
+In an agent step (assessment, planning, specification execution) only a transient failure asks:
+a budget or interruption closed the attempt.
 
 A release is denied while any worker under the operation is alive or the adapter cannot verify
 its effect (`ToolEngine.release`), and the request is asked again. An idle quarantined operation may
 now be settled. `control.released` records the decision.
 
-Limits: halts inside agent steps (assessment, planning, specification execution) offer no RESUME
-and stay paused. Quarantine is process-local until SPEC-002.9.
+`ToolEngine.release` requires a consumed RELEASE_QUARANTINE decision that has released nothing.
+Limits: a diagnosis that exhausts its model retries, and a stuck model call, offer nothing and
+stay paused. Quarantine is process-local until SPEC-002.9.
 
 ## Cancellation propagation (SPEC-002.8 VA-09)
 

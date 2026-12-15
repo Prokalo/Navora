@@ -931,7 +931,7 @@ def _human_requested(state, event, data):
     ):
         raise ValueError("Human requests are new and pending")
     asking_first = (  # the question that precedes any classified specification
-        decision.decision_type == DecisionType.INPUT
+        decision.decision_type in {DecisionType.INPUT, DecisionType.RUNTIME_RECOVERY}
         and not state.specs
         and state.run is not None
         and decision.spec_id == state.run.root_spec_id
@@ -970,6 +970,8 @@ def _human_consumed(state, event, data):
         or state.decisions[data["decision_id"]].status != DecisionStatus.RESOLVED
     ):
         raise ValueError("A resolved decision is consumed once")
+    if data.get("enforce_expiry") and event.timestamp >= binding.expires_at:
+        raise ValueError("The authorization expired or was revoked")
     state.bindings[data["decision_id"]] = evolve(binding, consumed=True)
 
 
