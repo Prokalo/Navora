@@ -13,6 +13,7 @@ from navora import human
 from navora.contracts.lifecycle import Cause
 from navora.contracts.state import Action, DecisionType, ErrorCategory, Status
 from navora.graph.master import NODES, RESUMABLE
+from navora.graph.models import ModelResponse
 from navora.graph.services import TransitionRejected
 from navora.ledger.store import PersistenceFailure
 
@@ -178,3 +179,15 @@ def test_release_needs_a_consumed_release_decision(tmp_path):
     assert engine.release(run.id, uuid4(), "decision-1") is False
     assert engine.release_authorized(run.id, "decision-1") is False
     assert engine.release_authorized(run.id, resumed(run)) is False
+
+
+@pytest.mark.parametrize("who", ["orchestrator:root", "builder:root"])
+def test_an_expired_question_asked_again_can_still_be_answered(tmp_path, clock, who):
+    scripts = {who: [ModelResponse(needs_input="Which currency?")]}
+    factory = Factory(tmp_path, clock=clock, scripts=scripts)
+    first = factory.start()
+    clock.advance(86401)
+    again = factory.runtime.resume(first.run_id)
+    assert again.pending.decision_id != first.pending.decision_id
+    done = factory.finish(factory.reply(again, Action.CLARIFY, instructions="EUR"))
+    assert done.status == Status.COMPLETED, done

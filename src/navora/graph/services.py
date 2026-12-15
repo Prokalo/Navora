@@ -502,9 +502,16 @@ class Services:
         ]
         if spent is None or (pauses and spent.sequence < pauses[-1].sequence):
             return False
-        # A clarification releases only the wait its own question opened.
+        # A clarification releases only a wait a question of its scope opened. A question
+        # asked again after expiry records no new pause, so any of them may have opened it.
+        questions = tuple(
+            str(item.decision_id)
+            for item in run.decisions.values()
+            if item.decision_type == DecisionType.INPUT
+            and item.spec_id == decision.spec_id
+        )
         if decision.selected_action == Action.CLARIFY and not (
-            pauses and pauses[-1].key.endswith(authorization)
+            pauses and pauses[-1].key.endswith(questions)
         ):
             return False
         kind = "run.transitioned" if scope is None else "spec.transitioned"
