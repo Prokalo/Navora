@@ -969,6 +969,16 @@ class ToolEngine:
             run_id, operation_id
         ):
             return False
+        # An answer given before this quarantine was not about it.
+        spent = self.ledger.find(run_id, "human.consumed", authorization)
+        quarantined = [
+            event.sequence
+            for event in self.ledger.events(run_id)
+            if event.type == "control.quarantined"
+            and event.data.get("scope") == str(operation_id)
+        ]
+        if spent is None or (quarantined and spent.sequence < quarantined[-1]):
+            return False
         control = self.control_for(run_id)
         if self.settle(run_id, operation_id) in {
             ToolStatus.RUNNING,
@@ -1609,6 +1619,7 @@ class ToolEngine:
 
     def _result(self, context, operation_id, *, reused: bool = False) -> ToolResult:
         operation = self._operation(context, operation_id)
+        assert operation is not None  # a result is only built for a recorded operation
         output = (
             self.ledger.evidence(operation.result_ref) if operation.result_ref else None
         )
@@ -1621,6 +1632,11 @@ class ToolEngine:
                 context.run_id, "tool.requested", str(operation_id)
             ).data["call_id"],
             result_ref=operation.result_ref,
-            error=operation.error,
+            # Whoever handles a failure must be able to name the operation that failed.
+            error=(
+                operation.error.model_copy(update={"operation_id": operation_id})
+                if operation.error and operation.error.operation_id is None
+                else operation.error
+            ),
             reused=reused,
         )

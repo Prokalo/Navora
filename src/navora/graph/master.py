@@ -4,7 +4,7 @@ Graph state holds only routing keys and the ledger cursor; every fact lives in t
 ledger. Interrupts happen here and nowhere else.
 """
 
-from typing import TypedDict
+from typing import TypedDict, cast
 from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
@@ -541,6 +541,7 @@ class MasterGraph:
             return self._halted(
                 f"{activity} failed: {result.error.kind}",
                 Status.BLOCKED if blocked else Status.PAUSED,
+                result.error if outcome == Route.RUNTIME_RETRY else None,
             )
         return self._stopped(
             root,
@@ -2023,15 +2024,23 @@ class MasterGraph:
             "category": (
                 ErrorCategory.UNCERTAIN_SIDE_EFFECT
                 if quarantined
-                else ErrorCategory.INTERRUPTED
+                else ErrorCategory.TRANSIENT_FAILURE  # resumable at every node
             ).value,
+            **({"code": "quarantined"} if quarantined else {}),
             **(
-                {"code": "quarantined", "operation_id": gate["operation_id"]}
-                if quarantined
-                else {}
+                {"operation_id": gate["operation_id"]} if "operation_id" in gate else {}
             ),
         }
         return update
+
+    def _released(self, run_id: UUID, scope: str) -> bool:
+        found = [
+            event.type
+            for event in self.s.ledger.events(run_id)
+            if event.type in {"control.quarantined", "control.released"}
+            and event.data.get("scope") == scope
+        ]
+        return bool(found) and found[-1] == "control.released"
 
     def _recovered(
         self, run_id: UUID, state: MasterState, gate: dict, decision: HumanDecisionState
@@ -2040,13 +2049,9 @@ class MasterGraph:
         spec_id = UUID(gate["spec_id"])
         if (
             gate["kind"] == "quarantine"
-            # Already released on an earlier answer: only the effects remain to be settled.
+            # Already released since it was last quarantined: only its effects remain.
             # A scope nobody knows (a restart) is not released and stays refused.
-            and not any(
-                event.type == "control.released"
-                and event.data.get("scope") == gate["operation_id"]
-                for event in self.s.ledger.events(run_id)
-            )
+            and not self._released(run_id, gate["operation_id"])
             and not self.s.engine.release(
                 run_id, UUID(gate["operation_id"]), str(decision.decision_id)
             )
@@ -2075,6 +2080,22 @@ class MasterGraph:
                 lift=str(decision.decision_id),
             )
         operation = self.s.state(run_id).operations.get(gate.get("operation_id", ""))
+        if (
+            operation is not None
+            and operation.name == "merge_pull_request"
+            and operation.status == ToolStatus.COMPLETED
+            and operation.result_ref is not None
+            and (output := cast(dict, self.s.ledger.evidence(operation.result_ref)))[
+                "merged"
+            ]
+        ):  # a verified merge is history: only its deployment is still to be approved
+            self.s.record(
+                run_id,
+                "delivery.updated",
+                f"merged:{state['candidate']}",
+                {"merged_sha": output["merged_sha"]},
+                spec_id=self._root(run_id),
+            )
         if operation is not None and operation.status not in {
             ToolStatus.FAILED,
             ToolStatus.DENIED,
@@ -2239,8 +2260,12 @@ class MasterGraph:
             spec_id=scope,
         )
         status = Status(failure["status"])
-        cause = Cause.FAIL_CLOSED if status == Status.BLOCKED else Cause.INTERVENTION
         run = self.s.state(run_id)
+        # A pause ends only by a human answer, so a fail-closed halt leaves it paused.
+        assert run.run is not None
+        if status == Status.BLOCKED and run.run.status == Status.PAUSED:
+            status = Status.PAUSED
+        cause = Cause.FAIL_CLOSED if status == Status.BLOCKED else Cause.INTERVENTION
         if str(root) in run.specs and run.spec(root).status in {
             Status.RUNNING,
             Status.WAITING,

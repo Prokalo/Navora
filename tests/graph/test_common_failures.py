@@ -53,9 +53,13 @@ def test_a_parent_failure_follows_its_route_and_never_becomes_spec_rework(
     if where == Route.CLARIFY:
         assert outcome.pending.type == "INPUT"
     else:
-        assert outcome.pending is None and outcome.status == (
+        assert outcome.status == (
             Status.BLOCKED if where in {Route.BLOCK, Route.DENY} else Status.PAUSED
         )
+        if where == Route.RUNTIME_RETRY:  # only a spent runtime budget can be resumed
+            assert outcome.pending.type == "RUNTIME_RECOVERY"
+        else:
+            assert outcome.pending is None
     assert (
         len(state.specs) == 1 and state.reservations == {}
     )  # nothing dispatched or charged

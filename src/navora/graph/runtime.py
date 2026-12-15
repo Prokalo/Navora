@@ -408,6 +408,19 @@ class Runtime:
                     message=str(item.data["reason"]),
                 )
 
+    def _quarantined(self, run_id: UUID) -> list[str]:
+        """Operations the ledger last saw contained, whatever this process remembers."""
+        last: dict[str, str] = {}
+        for event in self.ledger.events(run_id):
+            if event.type in {"control.quarantined", "control.released"}:
+                last[str(event.data["scope"])] = event.type
+        operations = self.ledger.state(run_id).operations
+        return [
+            scope
+            for scope, kind in last.items()
+            if kind == "control.quarantined" and scope in operations
+        ]
+
     def _lift_reconciliation_pause(self, run_id: UUID) -> bool:
         """Every effect is verified now, but only a human RESUME lets the run go on (O-29).
 
@@ -425,12 +438,25 @@ class Runtime:
         if not moves[-1].key.startswith("unresolved:"):
             return True
         services, pause = self.run_services(run_id), moves[-1].key
+        held = self._quarantined(run_id)
+        key = f"resume:{pause}"
+        if held:  # each answer releases one scope, so a later one is a new request
+            spent = sum(
+                item.selected_action == Action.RELEASE_QUARANTINE
+                and state.bindings[str(item.decision_id)].consumed
+                for item in state.decisions.values()
+            )
+            key = f"release:{pause}:{spent}"
         decision = services.gate.request(
             run_id,
             state.run.root_spec_id,
-            f"resume:{pause}",
-            decision_type=DecisionType.RUNTIME_RECOVERY,
-            action=f"resume:{pause}",
+            key,
+            decision_type=(
+                DecisionType.QUARANTINE_RELEASE
+                if held
+                else DecisionType.RUNTIME_RECOVERY
+            ),
+            action=key,
             reason="Every effect of the paused operation is verified; resume?",
         )
         if decision.status == DecisionStatus.PENDING:
@@ -439,6 +465,13 @@ class Runtime:
         if decision.selected_action == Action.CANCEL:
             services.cancel_run(run_id, f"cancel:{decision.decision_id}")
             return False
+        for scope in held:
+            if not services.engine.release(
+                run_id, UUID(scope), str(decision.decision_id)
+            ):
+                return False  # not shown safe: stays paused
+        if self._quarantined(run_id):
+            return False  # one answer releases one scope; the next resume asks again
         if state.specs.get(str(state.run.root_spec_id)) is not None:
             services.move(  # the request paused the root while it asked
                 run_id,

@@ -13,6 +13,7 @@ from navora import human
 from navora.contracts.lifecycle import Cause
 from navora.contracts.state import Action, DecisionType, ErrorCategory, Status
 from navora.graph.master import NODES, RESUMABLE
+from navora.graph.services import TransitionRejected
 from navora.ledger.store import PersistenceFailure
 
 
@@ -86,13 +87,75 @@ def test_a_resume_after_any_delivery_step_completes_the_run(
 
 
 def test_a_revision_replayed_after_a_crash_keeps_its_grant(tmp_path):
+    factory = Factory(tmp_path, scripts={"review:root": [False] * 3})
+    paused = factory.start()
+
+    def crash(point):
+        if point == "before_checkpoint:human":
+            raise Crash(point)
+
+    factory.restart(crash=crash)
+    with pytest.raises(Crash):
+        factory.reply(
+            paused,
+            Action.REVISE_AND_REPLAN,
+            instructions="Euros only",
+            additional_retry_budget=2,
+        )
+    done = factory.restart().resume(paused.run_id)
+    (grant,) = factory.state(done).grants.values()
+    assert grant.revoked_at is None and grant.granted == 2
+
+
+class Crash(BaseException):
+    """Process death: nothing in the runtime may catch it."""
+
+
+def test_an_unrelated_answer_does_not_lift_a_technical_pause(tmp_path):
     run = Run(Factory(tmp_path))
-    decision = granted(run)
-    grant = run.services.retries.grant(run.id, decision.decision_id)
-    run.services.revoke_unused(
-        run.id, {run.root}, "the specification was revised", approvals_only=True
-    )
-    assert run.ledger.state(run.id).grants[str(grant.grant_id)].revoked_at is None
+    approved(run)
+    reach(run, Status.PAUSED)
+    decision = ask(run, "unrelated", DecisionType.INPUT)
+    decide(run, decision, "CLARIFY", instructions="EUR")
+    run.services.gate.consume(run.id, decision.decision_id)
+    lift = str(decision.decision_id)
+    run.refused(run.move, cause=Cause.RECONCILIATION, status=Status.RUNNING, lift=lift)
+    run.refused(run.run_status, Status.RUNNING, Cause.RECONCILIATION, lift=lift)
+
+
+def test_a_fail_closed_halt_on_a_paused_run_stays_paused(tmp_path, monkeypatch):
+    failing(monkeypatch, "push_branch", category=ErrorCategory.TRANSIENT_FAILURE)
+    factory = Factory(tmp_path)
+    real = factory.runtime.run_services
+
+    def broken(run_id):
+        services = real(run_id)
+        request = services.gate.request
+
+        def refuse(*args, **kwargs):
+            if kwargs["decision_type"] == DecisionType.RUNTIME_RECOVERY:
+                raise TransitionRejected("the request is not authorized")
+            return request(*args, **kwargs)
+
+        services.gate.request = refuse
+        return services
+
+    monkeypatch.setattr(factory.runtime, "run_services", broken)
+    outcome = factory.start()
+    assert outcome.status == Status.PAUSED and outcome.pending is None
+
+
+def test_an_answer_given_before_a_quarantine_releases_nothing(tmp_path):
+    run = Run(Factory(tmp_path))
+    approved(run)
+    early = resumed(run, action=Action.RELEASE_QUARANTINE)
+    engine, scope = run.services.engine, uuid4()
+    control = engine.control_for(run.id)
+    control.register(str(scope), status=Status.RUNNING)
+    control.quarantine(str(scope), "stuck worker")
+    assert engine.release(run.id, scope, early) is False
+    later = resumed(run, action=Action.RELEASE_QUARANTINE)
+    assert control.quarantined(str(scope)) and later != early
 
 
 def test_an_undelivered_completion_is_announced_on_resume(tmp_path):

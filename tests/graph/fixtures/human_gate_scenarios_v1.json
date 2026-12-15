@@ -1,0 +1,481 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "approval",
+      "family": "ordinary approval",
+      "given": {},
+      "steps": [
+        {
+          "reply": "APPROVE"
+        }
+      ],
+      "expect": {
+        "offered": [
+          "APPROVE",
+          "CANCEL",
+          "REJECT"
+        ],
+        "gate": "CONSUMED",
+        "status": "COMPLETED",
+        "pending": null,
+        "merges": 1,
+        "deploys": 1,
+        "grants": 0,
+        "events": {
+          "human.consumed": 1
+        },
+        "notified": {
+          "human.approval": 1,
+          "run.completed": 1
+        }
+      }
+    },
+    {
+      "id": "wrong-owner",
+      "family": "wrong owner",
+      "given": {},
+      "steps": [
+        {
+          "reply": "APPROVE",
+          "with": {
+            "actor": "intruder"
+          },
+          "refused": true
+        }
+      ],
+      "expect": {
+        "gate": "PENDING",
+        "status": "WAITING",
+        "pending": "APPROVAL",
+        "merges": 0,
+        "deploys": 0,
+        "events": {
+          "human.rejected": 0,
+          "human.decided": 0
+        }
+      }
+    },
+    {
+      "id": "wrong-token",
+      "family": "wrong-token reply before reconciliation",
+      "given": {},
+      "steps": [
+        {
+          "reply": "APPROVE",
+          "with": {
+            "token": "forged"
+          },
+          "refused": true,
+          "unchanged": true
+        }
+      ],
+      "expect": {
+        "gate": "PENDING",
+        "status": "WAITING",
+        "pending": "APPROVAL",
+        "merges": 0,
+        "events": {
+          "human.rejected": 0
+        }
+      }
+    },
+    {
+      "id": "stale-approval",
+      "family": "stale approval renewal",
+      "given": {},
+      "steps": [
+        {
+          "advance_days": 2
+        },
+        {
+          "reply": "APPROVE",
+          "refused": true
+        },
+        {
+          "resume": true
+        }
+      ],
+      "expect": {
+        "status": "WAITING",
+        "pending": "APPROVAL",
+        "merges": 0,
+        "events": {
+          "human.requested": 2
+        }
+      }
+    },
+    {
+      "id": "clarification",
+      "family": "pre-classification clarification",
+      "given": {
+        "needs_input": {
+          "orchestrator:root": [
+            "Which market?"
+          ]
+        }
+      },
+      "steps": [
+        {
+          "reply": "CLARIFY",
+          "fields": {
+            "instructions": "Europe"
+          }
+        }
+      ],
+      "expect": {
+        "offered": [
+          "CANCEL",
+          "CLARIFY"
+        ],
+        "gate": "CONSUMED",
+        "status": "WAITING",
+        "pending": "APPROVAL",
+        "merges": 0,
+        "events": {
+          "spec.initialized": 1
+        },
+        "notified": {
+          "human.input": 1
+        }
+      }
+    },
+    {
+      "id": "retry-exhaustion",
+      "family": "retry exhaustion and one grant",
+      "given": {
+        "scripts": {
+          "review:root": [
+            false,
+            false,
+            false,
+            false,
+            false
+          ]
+        }
+      },
+      "steps": [
+        {
+          "reply": "RETURN_TO_BUILDER",
+          "fields": {
+            "instructions": "Again",
+            "additional_retry_budget": 1
+          }
+        }
+      ],
+      "expect": {
+        "offered": [
+          "CANCEL",
+          "RETURN_TO_BUILDER",
+          "REVISE_AND_REPLAN"
+        ],
+        "gate": "CONSUMED",
+        "status": "PAUSED",
+        "pending": "INTERVENTION",
+        "merges": 0,
+        "grants": 1,
+        "grant_units_used": 1
+      }
+    },
+    {
+      "id": "revision-dependencies",
+      "family": "revision with dependencies",
+      "given": {
+        "score": 90,
+        "children": [
+          [
+            "db"
+          ],
+          [
+            "api",
+            "db"
+          ],
+          [
+            "docs"
+          ]
+        ],
+        "scripts": {
+          "review:db": [
+            false,
+            false,
+            false
+          ]
+        }
+      },
+      "steps": [
+        {
+          "reply": "REVISE_AND_REPLAN",
+          "fields": {
+            "instructions": "Again",
+            "additional_retry_budget": 1
+          }
+        }
+      ],
+      "expect": {
+        "gate": "CONSUMED",
+        "status": "WAITING",
+        "pending": "APPROVAL",
+        "grants": 1,
+        "attempts": {
+          "db": 4,
+          "api": 1,
+          "docs": 1
+        }
+      }
+    },
+    {
+      "id": "partial-cancellation",
+      "family": "partial L3 cancellation",
+      "given": {
+        "score": 90,
+        "children": [
+          [
+            "db"
+          ],
+          [
+            "docs"
+          ]
+        ],
+        "scripts": {
+          "review:db": [
+            false,
+            false,
+            false
+          ]
+        }
+      },
+      "steps": [
+        {
+          "reply": "CANCEL"
+        }
+      ],
+      "expect": {
+        "gate": "CANCELLED",
+        "status": "PAUSED",
+        "pending": null,
+        "merges": 0,
+        "specs": {
+          "db": "CANCELLED",
+          "docs": "COMPLETED"
+        },
+        "events": {
+          "delivery.updated": 0
+        }
+      }
+    },
+    {
+      "id": "uncertain-effect",
+      "family": "uncertain effect",
+      "given": {
+        "fail": {
+          "operation": "push_branch",
+          "category": "uncertain_side_effect"
+        }
+      },
+      "steps": [],
+      "expect": {
+        "status": "PAUSED",
+        "pending": null,
+        "merges": 0,
+        "deploys": 0,
+        "events": {
+          "control.paused": 1
+        },
+        "notified": {
+          "run.halted": 1
+        }
+      }
+    },
+    {
+      "id": "quarantine-release",
+      "family": "unsafe quarantine release",
+      "given": {
+        "fail": {
+          "operation": "push_branch",
+          "category": "uncertain_side_effect",
+          "code": "quarantined"
+        }
+      },
+      "steps": [
+        {
+          "reply": "RELEASE_QUARANTINE"
+        }
+      ],
+      "expect": {
+        "gate": "CONSUMED",
+        "status": "PAUSED",
+        "pending": "QUARANTINE_RELEASE",
+        "merges": 0,
+        "events": {
+          "control.released": 0,
+          "human.requested": 2
+        }
+      }
+    },
+    {
+      "id": "runtime-resume",
+      "family": "runtime resume",
+      "given": {
+        "fail": {
+          "operation": "push_branch",
+          "category": "transient_failure"
+        }
+      },
+      "steps": [
+        {
+          "reply": "RESUME"
+        }
+      ],
+      "expect": {
+        "offered": [
+          "CANCEL",
+          "RESUME"
+        ],
+        "gate": "CONSUMED",
+        "status": "WAITING",
+        "pending": "APPROVAL",
+        "grants": 0
+      }
+    },
+    {
+      "id": "notification-outage",
+      "family": "notification outage",
+      "given": {
+        "transport_down": true
+      },
+      "steps": [
+        {
+          "resume": true
+        },
+        {
+          "transport_up": true
+        },
+        {
+          "resume": true
+        }
+      ],
+      "expect": {
+        "status": "WAITING",
+        "pending": "APPROVAL",
+        "merges": 0,
+        "notified": {
+          "human.approval": 1
+        },
+        "events": {
+          "notification.delivered": 1
+        }
+      }
+    },
+    {
+      "id": "double-spend",
+      "family": "one-grant double-spend",
+      "given": {
+        "scripts": {
+          "review:root": [
+            false,
+            false,
+            false
+          ]
+        }
+      },
+      "steps": [
+        {
+          "reply": "RETURN_TO_BUILDER",
+          "fields": {
+            "instructions": "Again",
+            "additional_retry_budget": 1
+          }
+        },
+        {
+          "reply_again": true,
+          "refused": true
+        }
+      ],
+      "expect": {
+        "grants": 1,
+        "grant_units_used": 1
+      }
+    },
+    {
+      "id": "lifecycle-bypass",
+      "family": "direct lifecycle bypass",
+      "given": {},
+      "steps": [
+        {
+          "move": {
+            "stage": "MERGE",
+            "cause": "dispatch"
+          },
+          "refused": true
+        }
+      ],
+      "expect": {
+        "gate": "PENDING",
+        "status": "WAITING",
+        "pending": "APPROVAL",
+        "merges": 0
+      }
+    },
+    {
+      "id": "wait-lift",
+      "family": "unresolved wait lift",
+      "given": {},
+      "steps": [
+        {
+          "run_status": {
+            "status": "RUNNING",
+            "cause": "reconciliation"
+          },
+          "refused": true
+        }
+      ],
+      "expect": {
+        "gate": "PENDING",
+        "status": "WAITING",
+        "pending": "APPROVAL"
+      }
+    },
+    {
+      "id": "gate-transition",
+      "family": "invalid gate transition",
+      "given": {},
+      "steps": [
+        {
+          "reply": "CANCEL"
+        },
+        {
+          "request_again": true,
+          "refused": true
+        }
+      ],
+      "expect": {
+        "status": "CANCELLED",
+        "merges": 0
+      }
+    },
+    {
+      "id": "unauthorized-lift",
+      "family": "unauthorized paused lift",
+      "given": {
+        "fail": {
+          "operation": "push_branch",
+          "category": "transient_failure"
+        }
+      },
+      "steps": [
+        {
+          "run_status": {
+            "status": "RUNNING",
+            "cause": "dispatch"
+          },
+          "refused": true
+        }
+      ],
+      "expect": {
+        "status": "PAUSED",
+        "pending": "RUNTIME_RECOVERY",
+        "merges": 0
+      }
+    }
+  ]
+}

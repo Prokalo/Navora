@@ -9,6 +9,7 @@ import tool_harness as harness
 from test_ry_quarantine_process import limits, stuck
 from tool_harness import Spy, read_tool, run, write_tool
 
+from navora.contracts.state import Status
 from navora.tools.contracts import NOT_EXECUTED
 
 
@@ -103,3 +104,17 @@ def test_a_stopped_and_settled_operation_is_released_once_with_its_authorization
 def test_an_unknown_scope_cannot_be_shown_safe(rig):
     engine = harness.Rig.engine(rig, read_tool(Spy()), policy_=limits())
     assert engine.release(rig.run_id, harness.derive("nothing"), "x") is False
+
+
+def test_releasing_one_scope_leaves_another_quarantined(rig):
+    spy, release = Spy(), threading.Event()
+    engine = make(rig, spy, release)()
+    first = run(engine, rig.context(), "read_thing")
+    control = engine.control_for(rig.run_id)
+    control.register("another", status=Status.RUNNING)
+    control.quarantine("another", "stuck elsewhere")
+    release.set()
+    time.sleep(0.5)
+    spy.verdict = NOT_EXECUTED
+    assert engine.release(rig.run_id, first.operation_id, release_decision(rig))
+    assert control.quarantined("another")

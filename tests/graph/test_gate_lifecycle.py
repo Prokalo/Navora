@@ -4,8 +4,8 @@ from threading import Barrier, BrokenBarrierError, Thread
 
 import pytest
 from factory import Factory
-from mg_support import effects, roles
-from test_adversarial_transitions import Run
+from mg_support import effects, l3, roles
+from test_adversarial_transitions import Run, approved
 from test_gate_replies import reply_to
 from test_gate_transitions import ask, expire
 
@@ -68,6 +68,21 @@ def test_each_category_offers_its_typed_actions_and_accepts_a_valid_reply(run, n
     assert status(run, decision) == human.GateStatus.PENDING
     resolved = decide(run, decision, action, **fields)
     assert resolved.status == DecisionStatus.RESOLVED
+    assert status(run, decision) == human.GateStatus.AUTHORIZED
+
+
+@pytest.mark.parametrize("name", CATEGORIES)
+@pytest.mark.parametrize("level", ["l2", "l3"])
+def test_every_category_uses_the_same_gate_at_each_level(tmp_path, level, name):
+    factory = (
+        l3(tmp_path) if level == "l3" else Factory(tmp_path, score=60)
+    )  # L1 is above
+    run = Run(factory)
+    _, action, fields = CATEGORIES[name]
+    if name != "APPROVAL":
+        approved(run)  # the delivery approval is not what is being tested
+    decision = ask(run, name.lower(), DecisionType(name))
+    decide(run, decision, action, **fields)
     assert status(run, decision) == human.GateStatus.AUTHORIZED
 
 

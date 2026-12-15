@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import cast
 from uuid import UUID
 
 from navora.contracts.agent import (
@@ -104,7 +105,13 @@ class Services:
     def _agent_failed_at(self, run_id: UUID, question: int, key: str) -> int | None:
         execution_id = derive(run_id, "execution", key, question)
         event = self.ledger.find(run_id, "agent.failed", str(execution_id))
-        return event.sequence if event else None
+        # Only a spent runtime budget runs again: a question that was answered is history.
+        if event is None:
+            return None
+        error = cast(dict, event.data["result"])["error"]
+        return (
+            event.sequence if error["kind"] == ErrorCategory.TRANSIENT_FAILURE else None
+        )
 
     def agent(
         self,
@@ -209,7 +216,12 @@ class Services:
         """Where the ledger recorded this operation's terminal failure, if it did."""
         operation_id = derive(run_id, "tool", f"{name}:{key}")
         operation = self.state(run_id).operations.get(str(operation_id))
-        if operation is None or operation.status != ToolStatus.FAILED:
+        if (
+            operation is None
+            or operation.status != ToolStatus.FAILED
+            or operation.error is None
+            or operation.error.kind != ErrorCategory.TRANSIENT_FAILURE
+        ):
             return None
         return max(
             event.sequence
@@ -479,19 +491,21 @@ class Services:
         # An answer given before the latest pause was not about it.
         spent = self.ledger.find(run_id, "human.consumed", authorization)
         events = self.ledger.events(run_id)
-        paused = max(
-            (
-                event.sequence
-                for event in events
-                if event.data.get("status") == Status.PAUSED
-                and (
-                    event.type == "run.transitioned"
-                    or (event.type == "spec.transitioned" and event.spec_id == scope)
-                )
-            ),
-            default=0,
-        )
-        if spent is None or spent.sequence < paused:
+        pauses = [
+            event
+            for event in events
+            if event.data.get("status") == Status.PAUSED
+            and (
+                event.type == "run.transitioned"
+                or (event.type == "spec.transitioned" and event.spec_id == scope)
+            )
+        ]
+        if spent is None or (pauses and spent.sequence < pauses[-1].sequence):
+            return False
+        # A clarification releases only the wait its own question opened.
+        if decision.selected_action == Action.CLARIFY and not (
+            pauses and pauses[-1].key.endswith(authorization)
+        ):
             return False
         kind = "run.transitioned" if scope is None else "spec.transitioned"
         return not any(

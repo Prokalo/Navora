@@ -322,7 +322,11 @@ def resumed(run, spec=None, *, spend=True, action=Action.RESUME):
         run.id,
         scope,
         f"resume:{uuid4()}",
-        decision_type=DecisionType.RUNTIME_RECOVERY,
+        decision_type=(
+            DecisionType.QUARANTINE_RELEASE
+            if action == Action.RELEASE_QUARANTINE
+            else DecisionType.RUNTIME_RECOVERY
+        ),
         action="resume",
         reason="Resume?",
     )
