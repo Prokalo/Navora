@@ -41,7 +41,7 @@ A standalone L1/L2 spec enters at Builder. An L3 parent enters at Tests after su
 | 4 | Delivery Controller | Commit, push, create or update the PR; for L3, deliver only the parent branch as one PR. | Operation-specific failures before the pre-merge gate are unspecified. |
 | 5 | Greptile PR Review | Review every PR. | Results feed pre-merge checks. |
 | 6 | CI + Conflict Check | Check CI and merge conflicts. | Any failed required pre-merge check → shared rework. |
-| 7 | Human Approval | Required before merge, after all pre-merge checks pass. | Rejected approval → shared rework. |
+| 7 | Human Approval | Required before merge, after all pre-merge checks pass. | Rejection pauses delivery and asks for Return to Builder, Revise, or Cancel. |
 | 8 | Merge to main | Merge only after approval. | Failed merge → shared rework. |
 | 9 | Auto Deploy | Automatic deployment after successful merge. | Failed deployment → immediate human escalation; no autonomous production changes. |
 | 10 | Done | Deployment succeeded. | — |

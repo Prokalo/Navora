@@ -15,8 +15,7 @@ BUDGET = {"additional_retry_budget": 1}
 # action -> (setup, answer fields, status after, merges, deploys, builder calls)
 ROUTES = {
     Action.APPROVE: ({}, {}, Status.COMPLETED, 1, 1, 1),
-    # The merge it asked for is blocked; the approved rework policy takes it back to the Builder.
-    Action.REJECT: ({}, {}, Status.WAITING, 0, 0, 2),
+    Action.REJECT: ({}, {}, Status.PAUSED, 0, 0, 1),
     Action.CLARIFY: (
         {"scripts": ASKS},
         {"instructions": "EUR"},

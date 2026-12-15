@@ -22,7 +22,7 @@ Test files are under `tests/graph/`.
 | VA-10 | PASS, limits below | `test_runtime_recovery.py`, `test_agent_resume.py`, `test_recovery_real_engine.py` |
 | VA-11 | PASS | `test_quarantine_release.py`, `test_recovery_real_engine.py::test_a_stuck_worker_is_released_only_after_it_stopped` |
 | VA-12 | PASS | `test_clarification.py` |
-| VA-13 | **BLOCKED for REJECT** (owner decision); other seven actions PASS | `test_action_routes.py`, `test_gate_transitions.py` |
+| VA-13 | PASS | `test_action_routes.py`, `test_gate_transitions.py`, `test_mg_downstream.py`, `test_failure_routes.py`, `test_cc_completion.py` |
 | VA-14 | PASS | mapping below |
 | VA-15 | PASS | results below |
 | VA-16 | PASS | `test_gate_transitions.py` (merged in #19) |
@@ -67,32 +67,57 @@ parallel paths from the Foundation; 002.9 owns consolidating them.
 | | Baseline `3b7a30c` | Final |
 |---|---|---|
 | `make all` | pass | pass |
-| Tests | 2149 passed, 24 xfailed | 2364 passed, 8 xfailed |
+| Tests | 2149 passed, 24 xfailed | 2371 passed, 8 xfailed |
 | Coverage | 96% | 96% |
 | Both offline demos | exit 0 | exit 0 |
 
 RED was shown before implementation for VA-16/17, VA-01 to VA-07, VA-12, VA-14, VA-18 to VA-20
-and every review finding. Tests for VA-08 to VA-11, VA-13 and VA-21 were written with or after
-the code.
+and every review finding. The merge rejection, deployment rejection, restart after expiry,
+and unauthorized continuation regressions also failed before the fix. Other tests for VA-08
+to VA-11, VA-13 and VA-21 were written with or after the code.
 
-## Strict xfails
+## SPEC-002.9 handoff
 
 16 cases were promoted to ordinary tests across #19 and #20. Four markers (8 cases) remain in
-`test_adversarial_transitions.py`. None is one of the VA-16 to VA-21 targets, and all need
-trusted in-process code calling `Services`; no reply or agent output reaches them. Proposed for
-002.9 with event authenticity:
+`test_adversarial_transitions.py::test_a_status_move_needs_the_record_its_cause_claims`,
+each covering a specification and a run. These cases require trusted in-process access
+to `Services`. Replies and agent outputs have no route to those calls, so the cases
+do not block 002.8. SPEC-002.9 owns the following acceptance criteria. For each case,
+assert refusal with an unchanged ledger head through `Services` and the direct ledger
+write path, then remove the strict xfail.
 
-- `GATE_PASSED` evidence references are never resolved;
-- `GATE_FAILED` needs no evidence of a failed gate;
-- `CANCELLATION` needs no recorded CANCEL decision;
-- `DECISION_REQUESTED` is accepted without a pending decision.
+| Case | SPEC-002.9 trace | Acceptance criterion |
+|---|---|---|
+| `GATE_PASSED` | PS02, PS05 | Refuse completion if the evidence is missing, forged, or belongs to a different gate or scope. |
+| `GATE_FAILED` | PS02, PS06 | Require a recorded failure for the gate and scope in the transition. |
+| `CANCELLATION` | PS06 | Require a recorded applicable CANCEL decision for the scope. Reject reuse for an independent cancellation. |
+| `DECISION_REQUESTED` | PS06 | Require a pending decision for the scope when the wait is committed. |
 
-## Open for the owner
+## Delivery rejection
 
-**REJECT.** SPEC-002.8 section 7 says "Block the requested operation; no dispatch". The approved
-core graph (SPEC-002, "Reject" to rework) and the current code send a rejected delivery approval
-back to the Builder, which spends a retry. Section 1 says to surface such a conflict rather than
-change approved behavior, so it is unchanged.
+Section 7 governs both merge and deployment rejection. The decision persists and pauses the
+specification and run with no new operations, model calls, or retry charges. The follow-up
+intervention offers Return to Builder, Revise, and Cancel. A rejection recorded before a crash
+still opens the intervention after restart, including after the approval request's expiry.
+After a merge, Return to Builder and Revise record the decision and hold the change. Cancel
+ends the run before deployment. Post-merge rework policy is still open.
+
+## Concurrency and locking review
+
+- `Runtime.start`, `resume` and `reply` take the same per-database, per-run nonblocking
+  file lock before driving the graph. A competing reply fails before a write. Runtime
+  recovery enters through `resume` and restarts the recorded rejection route.
+- The decision append and projection update share a SQLite write transaction. The
+  decision ID fixes the append key, and the reducer allows one resolution. The
+  consumption reducer checks the binding's expiry against the event timestamp, so a
+  revocation committed first prevents consumption. Rejection grants no continuation
+  authority and does not enter consumption or retry reservation.
+- `Services.move` and `run_status` rely on the enclosing runtime lock across their
+  state read, validation, and append. Standalone in-process calls lack that protection.
+  Standalone `Runtime.reconcile` also lacks the enclosing lock. SPEC-002.9 PS04/PS06
+  should verify transaction-time authority when a recorder races a revoke or another
+  writer, including grant creation after consumption, and prevent standalone
+  reconciliation from racing execution. These paths require trusted in-process callers.
 
 ## Limits
 

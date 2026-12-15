@@ -100,6 +100,11 @@ anything is written, and authorizes one thing once. Answers: `APPROVE` / `REJECT
 `CANCEL` where cancelling is still possible. A paused or quarantined scope is lifted only by such
 an answer.
 
+Rejecting a merge or deployment pauses the run and opens an intervention request for
+`RETURN_TO_BUILDER`, `REVISE_AND_REPLAN`, or `CANCEL`. The rejection dispatches no work
+and spends no retries. After merge, Return to Builder and Revise record the decision
+and hold the merged change. Cancel ends the run before deployment.
+
 ### Where it stops on purpose
 
 These pause or block instead of guessing:

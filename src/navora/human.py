@@ -224,11 +224,15 @@ class HumanGate:
                 break
             binding = state.bindings[str(decision_id)]
             expired = self.ledger.clock() >= binding.expires_at
-            # An answer nobody spent in time asks again; a spent one is never asked twice.
+            # A recorded rejection is final even if recovery happens after expiry.
             refused = (
                 existing.status == DecisionStatus.RESOLVED
                 and existing.selected_action != Action.APPROVE
-                and (binding.consumed or not expired)
+                and (
+                    existing.selected_action == Action.REJECT
+                    or binding.consumed
+                    or not expired
+                )
             )
             if not expired or refused:
                 if (

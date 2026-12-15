@@ -262,10 +262,17 @@ ledger projection. A refusal writes nothing.
   `human.invalidated` and revokes the retry grant made from it (`retry.grant_changed`).
 - A retry grant needs a consumed decision, carries the decision's expiry, and pays for at
   most its `granted` retries while it is unrevoked and unexpired.
-- A competing reply that loses the race is `DecisionRejected`. `Master._await` consumes the
-  decision before it lifts the wait. The binding records the responding `chat_id`.
-- Limit: the expiry check on `consume` is read-then-write, not a reducer rule, so a
-  revocation in between is only caught at dispatch. Runtime entry points hold the run lock.
+- A competing reply that loses the decision write is `DecisionRejected`. The binding
+  records the responding `chat_id`. `Master._await` consumes a decision before lifting
+  a wait. A recorded `REJECT` grants no authority, remains final after expiry, and
+  opens an INTERVENTION request keyed by the rejection ID. Recovery can open the
+  same request after interruption without dispatch or retry charges.
+- A rejection of deployment leaves the merged commit in place. Cancel ends the run.
+  Return to Builder and Revise record the answer and hold the merged change pending
+  a policy for post-merge rework.
+- Runtime execution entry points hold the per-run file lock. At consumption, the
+  reducer checks expiry in the append transaction and refuses a revocation that
+  committed first. Dispatch checks current authority again.
 
 ## Clarification before classification (SPEC-002.8 VA-12, O-18)
 

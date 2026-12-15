@@ -136,6 +136,9 @@ resume inside agent steps, parent-level revision, and durable quarantine (O-31).
 
 ### 02.9 Event sourcing and persistence
 
+The [SPEC-002.8 handoff](SPEC-002.8-CLOSEOUT.md#spec-0029-handoff) adds acceptance criteria
+for direct lifecycle writes under PS02, PS05, and PS06.
+
 | ID | Obligation |
 |---|---|
 | O-21 | **Consolidate the event streams.** The runtime writes `ledger.LedgerEvent` with free-form data. The typed version 2 `contracts.Event` has no producer, and `SQLiteStore` refuses it. GC14 requires one. |

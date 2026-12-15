@@ -1628,6 +1628,8 @@ class MasterGraph:
                 }
             )
             return None
+        if decision.selected_action == Action.REJECT:
+            return decision
         consumed = self.s.gate.consume(
             run_id, decision.decision_id
         )  # spend, then continue
@@ -1663,6 +1665,25 @@ class MasterGraph:
         )
         if decision is None:
             return {"next": "approval"}  # still unanswered: pause again
+        if decision.selected_action == Action.REJECT:
+            key = f"rejected:{decision.decision_id}"
+            reason = f"{'Deployment' if merged else 'Merge'} was rejected. Choose how to proceed."
+            self.s.move(
+                run_id, root, key, status=Status.PAUSED, cause=Cause.INTERVENTION
+            )
+            self.s.run_status(
+                run_id, Status.PAUSED, key, reason, cause=Cause.INTERVENTION
+            )
+            return {
+                "next": "human",
+                "gate": {
+                    "kind": "delivery_rejected",
+                    "spec_id": str(root),
+                    "round_key": key,
+                    "scopes": [str(root)],
+                    "reason": reason,
+                },
+            }
         self.s.move(
             run_id,
             root,
@@ -1672,15 +1693,6 @@ class MasterGraph:
         )
         if decision.selected_action == Action.CANCEL:
             return self._cancel(run_id, root, str(decision.decision_id))
-        if decision.selected_action != Action.APPROVE:
-            if merged:
-                return self._halted(
-                    "deployment of the merged change was not authorized", Status.PAUSED
-                )
-            return {
-                "next": "rework",
-                "failure": {"stage": "delivery", "candidate": candidate},
-            }
         return {
             "next": "deploy" if merged else "merge",
             "decision_id": str(decision.decision_id),
@@ -1988,6 +2000,13 @@ class MasterGraph:
                 return self._halted(
                     "the revision is recorded; the affected work is held", Status.PAUSED
                 )
+        if (
+            gate["kind"] == "delivery_rejected"
+            and self.s.state(run_id).delivery.merged_sha is not None
+        ):
+            return self._halted(
+                "the decision is recorded; the merged change is held", Status.PAUSED
+            )
         self.s.retries.grant(run_id, decision.decision_id)
         if gate["kind"] == "attribution":
             # Nobody is attributed, so the human's instructions drive a parent rework.

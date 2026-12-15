@@ -19,7 +19,7 @@ from navora.human import HumanReply
 
 def bypass(reason):
     return pytest.mark.xfail(
-        strict=True, raises=pytest.fail.Exception, reason=f"UNRESOLVED: {reason}"
+        strict=True, raises=pytest.fail.Exception, reason=f"SPEC-002.9: {reason}"
     )
 
 
