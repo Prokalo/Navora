@@ -258,6 +258,8 @@ class DecisionType(StrEnum):
     APPROVAL = "APPROVAL"
     INTERVENTION = "INTERVENTION"
     INPUT = "INPUT"
+    RUNTIME_RECOVERY = "RUNTIME_RECOVERY"
+    QUARANTINE_RELEASE = "QUARANTINE_RELEASE"
 
 
 class DecisionStatus(StrEnum):
@@ -272,6 +274,8 @@ class Action(StrEnum):
     REVISE_AND_REPLAN = "REVISE_AND_REPLAN"
     CANCEL = "CANCEL"
     CLARIFY = "CLARIFY"
+    RESUME = "RESUME"
+    RELEASE_QUARANTINE = "RELEASE_QUARANTINE"
 
 
 DECISION_ACTIONS = {
@@ -280,7 +284,27 @@ DECISION_ACTIONS = {
         {Action.RETURN_TO_BUILDER, Action.REVISE_AND_REPLAN, Action.CANCEL}
     ),
     DecisionType.INPUT: frozenset({Action.CLARIFY}),
+    DecisionType.RUNTIME_RECOVERY: frozenset({Action.RESUME}),
+    DecisionType.QUARANTINE_RELEASE: frozenset({Action.RELEASE_QUARANTINE}),
 }
+# Offered only while cancelling is legal. The required sets above never change, so old
+# decisions still replay.
+OPTIONAL_ACTIONS = {
+    DecisionType.APPROVAL: frozenset({Action.CANCEL}),
+    DecisionType.INPUT: frozenset({Action.CANCEL}),
+    DecisionType.RUNTIME_RECOVERY: frozenset({Action.CANCEL}),
+    DecisionType.QUARANTINE_RELEASE: frozenset({Action.CANCEL}),
+}
+
+
+def offers_valid_actions(decision_type: DecisionType, actions) -> bool:
+    """Every required action, and only those or the optional ones, each once."""
+    actions = tuple(actions)
+    required = DECISION_ACTIONS[decision_type]
+    optional = OPTIONAL_ACTIONS.get(decision_type, frozenset())
+    return required <= set(actions) <= required | optional and len(set(actions)) == len(
+        actions
+    )
 
 
 class HumanDecisionState(Record):
@@ -301,10 +325,8 @@ class HumanDecisionState(Record):
 
     @model_validator(mode="after")
     def validate_decision(self) -> Self:
-        expected = DECISION_ACTIONS[self.decision_type]
-        if set(self.available_actions) != expected or len(
-            self.available_actions
-        ) != len(expected):
+        offered = set(self.available_actions)
+        if not offers_valid_actions(self.decision_type, self.available_actions):
             raise ValueError("Actions must match the decision type")
         if self.decision_type == DecisionType.APPROVAL and not (
             self.pr_url and self.commit_sha
@@ -317,15 +339,19 @@ class HumanDecisionState(Record):
             ):
                 raise ValueError("Pending decisions cannot contain a response")
         elif (
-            self.selected_action not in expected
+            self.selected_action not in offered
             or self.resolved_at is None
             or self.resolved_at < self.requested_at
         ):
             raise ValueError(
                 "Resolved decision requires a valid action and resolution time"
             )
-        if (self.selected_action == Action.RETURN_TO_BUILDER) != (
-            self.additional_retry_budget is not None
+        # A revision may carry a budget; without one it is recorded and held.
+        budgeted = self.additional_retry_budget is not None
+        if (self.selected_action == Action.RETURN_TO_BUILDER and not budgeted) or (
+            budgeted
+            and self.selected_action
+            not in {Action.RETURN_TO_BUILDER, Action.REVISE_AND_REPLAN}
         ):
             raise ValueError(
                 "Return to Builder requires explicit additional retry authorization"

@@ -541,7 +541,10 @@ class ToolEngine:
             if (
                 not held
                 or operation.status not in _INTERRUPTED
-                or self._contained(run_id, operation_id)
+                or (
+                    self._contained(run_id, operation_id)
+                    and not self._idle(run_id, operation_id)
+                )
             ):
                 return operation.status
             request = self.ledger.find(run_id, "tool.requested", str(operation_id))
@@ -931,6 +934,61 @@ class ToolEngine:
                 except KeyError:
                     control.register(name, parent=parent, status=Status.RUNNING)
         return str(operation_id)
+
+    def _idle(self, run_id: UUID, operation_id: UUID) -> bool:
+        try:
+            return self.control_for(run_id).idle(str(operation_id))
+        except KeyError:
+            return False
+
+    def release_authorized(self, run_id: UUID, authorization: str) -> bool:
+        """A consumed RELEASE_QUARANTINE decision that has released nothing yet."""
+        state = self.ledger.state(run_id)
+        decision, binding = (
+            state.decisions.get(authorization),
+            state.bindings.get(authorization),
+        )
+        return (
+            decision is not None
+            and binding is not None
+            and binding.consumed
+            and decision.selected_action == Action.RELEASE_QUARANTINE
+            and not any(
+                event.type == "control.released"
+                and event.data.get("decision") == authorization
+                for event in self.ledger.events(run_id)
+            )
+        )
+
+    def release(self, run_id: UUID, operation_id: UUID, authorization: str) -> bool:
+        """Lift the containment of one operation; False while it is not provably safe.
+
+        A worker that may still act, or an effect the adapter cannot verify, keeps it closed.
+        """
+        if not self.release_authorized(run_id, authorization) or not self._idle(
+            run_id, operation_id
+        ):
+            return False
+        # An answer given before this quarantine was not about it.
+        spent = self.ledger.find(run_id, "human.consumed", authorization)
+        quarantined = [
+            event.sequence
+            for event in self.ledger.events(run_id)
+            if event.type == "control.quarantined"
+            and event.data.get("scope") == str(operation_id)
+        ]
+        if spent is None or (quarantined and spent.sequence < quarantined[-1]):
+            return False
+        control = self.control_for(run_id)
+        if self.settle(run_id, operation_id) in {
+            ToolStatus.RUNNING,
+            ToolStatus.VALIDATING,
+            ToolStatus.RECONCILING,
+            ToolStatus.PAUSED,
+        }:
+            return False
+        control.settle_below(str(operation_id), "verified by reconciliation")
+        return control.release(str(operation_id), authorization)
 
     def _contained(self, run_id: UUID, operation_id: UUID) -> bool:
         try:
@@ -1561,6 +1619,7 @@ class ToolEngine:
 
     def _result(self, context, operation_id, *, reused: bool = False) -> ToolResult:
         operation = self._operation(context, operation_id)
+        assert operation is not None  # a result is only built for a recorded operation
         output = (
             self.ledger.evidence(operation.result_ref) if operation.result_ref else None
         )
@@ -1573,6 +1632,11 @@ class ToolEngine:
                 context.run_id, "tool.requested", str(operation_id)
             ).data["call_id"],
             result_ref=operation.result_ref,
-            error=operation.error,
+            # Whoever handles a failure must be able to name the operation that failed.
+            error=(
+                operation.error.model_copy(update={"operation_id": operation_id})
+                if operation.error and operation.error.operation_id is None
+                else operation.error
+            ),
             reused=reused,
         )

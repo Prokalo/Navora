@@ -101,7 +101,7 @@ def test_requests_notify_once_and_resolve_once(gate, ledger, run_id, approval):
         {"pr_url": "pr/2"},
         {"spec_id": derive("other")},
         {"project_id": derive("other")},
-        {"action": Action.CANCEL},
+        {"action": Action.RETURN_TO_BUILDER},
         {"decision_id": derive("unknown")},
     ],
 )
@@ -255,6 +255,7 @@ def test_retry_grants_cannot_be_invented_or_spent_in_another_specification(
             additional_retry_budget=1,
         )
     )
+    gate.consume(run_id, decision.decision_id)
     valid = RetryEngine(ledger, Policy()).grant(run_id, decision.decision_id)
     before = ledger.state(run_id)
     events = ledger.events(run_id)

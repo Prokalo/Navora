@@ -132,7 +132,11 @@ def snapshot():
             ),
             commit_sha="example-sha" if kind == DecisionType.APPROVAL else None,
         )
-        for kind in DecisionType
+        for kind in (  # the checkpoint store publishes only these three
+            DecisionType.APPROVAL,
+            DecisionType.INTERVENTION,
+            DecisionType.INPUT,
+        )
     )
     return Checkpoint(
         link=CheckpointLink(thread_id=str(run.run_id), checkpoint_id="fake-checkpoint"),

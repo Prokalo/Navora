@@ -18,6 +18,9 @@ from navora.contracts.lifecycle import Cause
 from navora.contracts.state import (
     TERMINAL,
     AcceptanceCriterion,
+    Action,
+    DecisionStatus,
+    DecisionType,
     ErrorCategory,
     ExecutionError,
     Record,
@@ -29,9 +32,9 @@ from navora.graph.master import MasterGraph
 from navora.graph.models import ModelAdapter
 from navora.graph.recovery import ReconciliationReport, reconcile, run_lock, unsettled
 from navora.graph.retry import RetryEngine
-from navora.graph.services import Services, TransitionRejected
+from navora.graph.services import Services
 from navora.graph.workflow_tools import CURRENT, HISTORICAL, Backend, workflow_tools
-from navora.human import HumanGate, HumanReply, Notifier, Transport
+from navora.human import HumanGate, HumanReply, Notifier, Transport, incident
 from navora.ledger.projection import UnpinnedConfiguration
 from navora.ledger.store import Ledger, PersistenceFailure
 from navora.policy import Policy
@@ -288,7 +291,8 @@ class Runtime:
                 run_id=run_id,
                 spec_id=self.ledger.state(run_id).run.root_spec_id,
                 kind="run.held",
-                dedup_key=f"held:{held.error.code}:{held.operation_id}",
+                dedup_key=f"held:{held.error.code}:{held.operation_id}"
+                + incident(self.ledger, run_id),
                 message=held.error.message,
             )
             return RunOutcome(run_id=run_id, status=Status.BLOCKED, error=held.error)
@@ -297,11 +301,27 @@ class Runtime:
     def outcome(self, run_id: UUID) -> RunOutcome:
         snapshot = self.graph(run_id).graph.get_state(self._config(run_id))
         pending = None
+        state = self.ledger.state(run_id)
+        assert state.run is not None
         if snapshot.interrupts:
             pending = PendingDecision.model_validate(snapshot.interrupts[0].value)
-        return RunOutcome(
-            run_id=run_id, status=self.ledger.state(run_id).run.status, pending=pending
-        )
+        elif state.run.status in {
+            Status.PAUSED,
+            Status.WAITING,
+        }:  # asked outside the graph
+            asked = [
+                item
+                for item in state.decisions.values()
+                if item.status == DecisionStatus.PENDING
+            ]
+            if asked:
+                pending = PendingDecision(
+                    decision_id=asked[-1].decision_id,
+                    spec_id=asked[-1].spec_id,
+                    type=asked[-1].decision_type.value,
+                    reason=asked[-1].reason,
+                )
+        return RunOutcome(run_id=run_id, status=state.run.status, pending=pending)
 
     def reconcile(self, run_id: UUID) -> ReconciliationReport:
         self._require_pinned(run_id)  # reconciliation records events
@@ -319,6 +339,9 @@ class Runtime:
 
     def _resume(self, run_id: UUID) -> RunOutcome:
         report = self.reconcile(run_id)
+        self._announce(
+            run_id
+        )  # whatever failed to send is retried, whatever comes next
         state = self.ledger.state(run_id)
         if report.unresolved:
             services = self.run_services(run_id)
@@ -359,28 +382,112 @@ class Runtime:
             return self._drive(run_id, None)
         return self.outcome(run_id)
 
-    def _lift_reconciliation_pause(self, run_id: UUID) -> bool:
-        """Every effect is verified now. A pause with any other cause is left alone.
+    def _announce(self, run_id: UUID) -> None:
+        """A halt whose notification failed is announced again; a delivered one never is."""
+        state = self.ledger.state(run_id)
+        assert state.run is not None
+        if state.notifications.get("completed") == "failed":
+            self.run_services(run_id).notifier(
+                run_id=run_id,
+                spec_id=state.run.root_spec_id,
+                kind="run.completed",
+                dedup_key="completed",
+                message="Execution completed",
+            )
+        for item in self.ledger.events(run_id):
+            if (
+                item.type in {"control.paused", "control.escalated"}
+                and item.key.startswith("halt:")
+                and state.notifications.get(item.key) != "delivered"
+            ):
+                self.run_services(run_id).notifier(
+                    run_id=run_id,
+                    spec_id=state.run.root_spec_id,
+                    kind="run.halted",
+                    dedup_key=item.key,
+                    message=str(item.data["reason"]),
+                )
 
-        False when a pending decision still holds that pause.
+    def _quarantined(self, run_id: UUID) -> list[str]:
+        """Operations the ledger last saw contained, whatever this process remembers."""
+        last: dict[str, str] = {}
+        for event in self.ledger.events(run_id):
+            if event.type in {"control.quarantined", "control.released"}:
+                last[str(event.data["scope"])] = event.type
+        operations = self.ledger.state(run_id).operations
+        return [
+            scope
+            for scope, kind in last.items()
+            if kind == "control.quarantined" and scope in operations
+        ]
+
+    def _lift_reconciliation_pause(self, run_id: UUID) -> bool:
+        """Every effect is verified now, but only a human RESUME lets the run go on (O-29).
+
+        False while the pause stands: its request is pending, or it was cancelled.
         """
-        if self.ledger.state(run_id).run.status != Status.PAUSED:
+        state = self.ledger.state(run_id)
+        assert state.run is not None
+        if state.run.status != Status.PAUSED:
             return True
         moves = [
             item
             for item in self.ledger.events(run_id)
             if item.type == "run.transitioned"
         ]
-        if moves[-1].key.startswith("unresolved:"):
-            try:
-                self.run_services(run_id).run_status(
-                    run_id,
-                    Status.RUNNING,
-                    f"verified:{self.ledger.head(run_id)}",
-                    cause=Cause.RECONCILIATION,
-                )
-            except TransitionRejected:
-                return False
+        if not moves[-1].key.startswith("unresolved:"):
+            return True
+        services, pause = self.run_services(run_id), moves[-1].key
+        held = self._quarantined(run_id)
+        key = f"resume:{pause}"
+        if held:  # each answer releases one scope, so a later one is a new request
+            spent = sum(
+                item.selected_action == Action.RELEASE_QUARANTINE
+                and state.bindings[str(item.decision_id)].consumed
+                for item in state.decisions.values()
+            )
+            key = f"release:{pause}:{spent}"
+        decision = services.gate.request(
+            run_id,
+            state.run.root_spec_id,
+            key,
+            decision_type=(
+                DecisionType.QUARANTINE_RELEASE
+                if held
+                else DecisionType.RUNTIME_RECOVERY
+            ),
+            action=key,
+            reason="Every effect of the paused operation is verified; resume?",
+        )
+        if decision.status == DecisionStatus.PENDING:
+            return False
+        services.gate.consume(run_id, decision.decision_id)
+        if decision.selected_action == Action.CANCEL:
+            services.cancel_run(run_id, f"cancel:{decision.decision_id}")
+            return False
+        for scope in held:
+            if not services.engine.release(
+                run_id, UUID(scope), str(decision.decision_id)
+            ):
+                return False  # not shown safe: stays paused
+        if self._quarantined(run_id):
+            return False  # one answer releases one scope; the next resume asks again
+        if state.specs.get(str(state.run.root_spec_id)) is not None:
+            services.move(  # the request paused the root while it asked
+                run_id,
+                state.run.root_spec_id,
+                f"verified:{decision.decision_id}",
+                status=Status.RUNNING,
+                cause=Cause.RECONCILIATION,
+                lift=str(decision.decision_id),
+            )
+        services.run_status(
+            run_id,
+            Status.RUNNING,
+            f"verified:{decision.decision_id}",
+            cause=Cause.RECONCILIATION,
+            lift=str(decision.decision_id),
+        )
         return True
 
     def reply(self, reply: HumanReply) -> RunOutcome:
@@ -388,8 +495,10 @@ class Runtime:
         with run_lock(self.ledger.path, reply.run_id):
             if refused := self._refused(reply.run_id):
                 return refused
+            gate = self.run_services(reply.run_id).gate
+            gate.authenticate(reply)  # nothing is written or reconciled before this
             self.reconcile(reply.run_id)
-            self.run_services(reply.run_id).gate.submit(reply)
+            gate.submit(reply)
             return self._resume(reply.run_id)
 
     def recover(self) -> tuple[RunOutcome, ...]:

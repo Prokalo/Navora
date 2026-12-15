@@ -235,6 +235,119 @@ ledger projection. A refusal writes nothing.
 - `run_status` now requires a `cause`. A verified-effect pause is not lifted while a
   request is pending. Replay is unchanged: earlier ledgers are not rechecked.
 
+## Reply authentication, single-use reservations, gate writes (SPEC-002.8 VA-18/19/20)
+
+- `HumanGate.authenticate` checks the transport token, actor and chat. `Runtime.reply` calls
+  it before reconciliation and `submit` calls it before reading the request, so a reply that
+  fails writes nothing. An authenticated reply that is invalid is still recorded as
+  `human.rejected`. `HumanReply.token` is left out of its `repr`.
+- A reservation authorizes a move only under DISPATCH, AUTHORIZED_RETRY or
+  INTEGRATION_REWORK, only while it is the newest one covering the specification, and once
+  per kind: one stage move back to a given stage, and one start of RETRYING.
+- A finished specification does not change stage without changing status.
+- The gate's own `spec.transitioned` write goes through `validate_transition`.
+  `TransitionRejected` now lives in `contracts/lifecycle.py` and is re-exported by
+  `graph/services.py`.
+
+## Human gate lifecycle (SPEC-002.8 VA-01/02/03/04/07/14)
+
+- Five request categories: APPROVAL, INPUT (clarification), INTERVENTION (spec recovery),
+  RUNTIME_RECOVERY, QUARANTINE_RELEASE. `RESUME` and `RELEASE_QUARANTINE` are new actions.
+  The required actions of the three old types are unchanged, so old decisions replay;
+  `CANCEL` is an optional extra, offered to an approval only until the change is merged.
+- `gate_status` derives PENDING, AUTHORIZED, REJECTED, EXPIRED, CANCELLED, CONSUMED or REVOKED
+  from the decision, its binding, the clock and `human.invalidated`. Nothing new is stored.
+- `consume` refuses an authorization that expired or was revoked; a consumed one replays
+  harmlessly. An answer nobody spent in time is asked again. `HumanGate.revoke` records
+  `human.invalidated` and revokes the retry grant made from it (`retry.grant_changed`).
+- A retry grant needs a consumed decision, carries the decision's expiry, and pays for at
+  most its `granted` retries while it is unrevoked and unexpired.
+- A competing reply that loses the decision write is `DecisionRejected`. The binding
+  records the responding `chat_id`. `Master._await` consumes a decision before lifting
+  a wait. A recorded `REJECT` grants no authority, remains final after expiry, and
+  opens an INTERVENTION request keyed by the rejection ID. Recovery can open the
+  same request after interruption without dispatch or retry charges.
+- A rejection of deployment leaves the merged commit in place. Cancel ends the run.
+  Return to Builder and Revise record the answer and hold the merged change pending
+  a policy for post-merge rework.
+- Runtime execution entry points hold the per-run file lock. At consumption, the
+  reducer checks expiry in the append transaction and refuses a revocation that
+  committed first. Dispatch checks current authority again.
+
+## Clarification before classification (SPEC-002.8 VA-12, O-18)
+
+A first assessment that needs more information now asks instead of blocking. The question is
+an INPUT request bound to the intake's own `spec_id` (the run's root), which the `human.requested`
+reducer accepts only while no specification is classified and only for that id. The gate skips
+its status write and `Master` skips the clarified move while there is no specification;
+`CANCEL` cancels the run alone. Each question is keyed by its own execution id, so a repeat
+question is asked again rather than answered with the previous reply.
+
+## Notifications (SPEC-002.8 VA-05/06, N5)
+
+- Every notification has a category (`action_required`, `warning`, `informational`), derived from
+  its kind, and `notification.requested` records it with the decision it concerns.
+- A pending request is announced again whenever the gate meets it, and a halt whose
+  notification failed is announced when the run resumes. Each failed attempt is its own
+  `notification.failed` event; a delivery stays the one event of its occurrence.
+- A hold is keyed by the number of authorizations spent so far, so a replay is one incident
+  and a hold after an authorized resume is another. A question asked again after an answer
+  is a new request. Both leave the first occurrence's key unchanged.
+- A clarified agent invocation keeps the active time its earlier questions used
+  (`execution.progress` now carries `task_id`); the wait for the answer costs none.
+  Limit: step and token budgets are still per invocation.
+
+## Authorized lift of a pause (SPEC-002.8 VA-21, O-29)
+
+`validate_transition` refuses PAUSED to RUNNING or RETRYING for a specification or a run
+unless the move carries a spent human authorization. `Services.move` and `run_status` take it as
+`lift=`, the id of a consumed decision whose answer releases a pause (RESUME,
+RELEASE_QUARANTINE, RETURN_TO_BUILDER, REVISE_AND_REPLAN, CLARIFY) for that scope (any scope for
+the run), consumed after the latest pause and not already used for a lift of that entity. PAUSED
+to BLOCKED needs it too, so a pause is not left by that route. The id is recorded as `lift_ref`. A
+reservation, a resolved or cancelled decision, reconciliation or elapsed time lifts nothing.
+
+`Runtime` no longer lifts a reconciliation pause when the effect is verified. It asks a
+RUNTIME_RECOVERY request, reported as the outcome's pending decision, and resumes on RESUME or
+cancels the run on CANCEL. Master's own lifts after an answer cite that answer.
+
+## Runtime recovery and quarantine release (SPEC-002.8 VA-10/11)
+
+A PAUSED halt from a transient, budget or interrupted operation in delivery, integration or parent
+tests asks RUNTIME_RECOVERY; a quarantined operation asks QUARANTINE_RELEASE, and an uncertain
+one asks only while the ledger still holds it unsettled. RESUME re-enters that node. A failed
+operation or agent invocation then runs under a new key (`:resume`, or a new delivery turn) and
+keeps its record; a verified or redispatchable one keeps its key, so its effect is not repeated.
+No specification retry is spent. A failed merge goes back to approval and a failed CI check runs
+the checks again (`validate_stage(resumed=)`). Deployment failures and BLOCKED halts offer nothing.
+In an agent step (assessment, planning, specification execution) only a transient failure asks:
+a budget or interruption closed the attempt.
+
+A release is denied while any worker under the operation is alive or the adapter cannot verify
+its effect (`ToolEngine.release`), and the request is asked again. An idle quarantined operation may
+now be settled. `control.released` records the decision.
+
+`ToolEngine.release` requires a consumed RELEASE_QUARANTINE decision that has released nothing.
+Limits: a diagnosis that exhausts its model retries, and a stuck model call, offer nothing and
+stay paused. Quarantine is process-local until SPEC-002.9.
+
+## Cancellation propagation (SPEC-002.8 VA-09)
+
+Cancelling a child revokes its unspent approvals and retry grants, releases the run's pause and
+lets its independent siblings finish; dependents stay BLOCKED and the parent then halts PAUSED
+without integrating. Cancelling the run revokes everything unspent. `RetryEngine` reserves
+nothing for a cancelled specification. Cancelling the rework of an already COMPLETED child halts
+the parent, since its recorded history stays.
+
+## Specification revision (SPEC-002.8 VA-08)
+
+The consumed REVISE_AND_REPLAN answer is the revision record: its instructions join that
+specification's constraints, so `spec_revision` changes and earlier artifacts stop matching.
+With an authorized `additional_retry_budget` it follows the grant-funded rework path (readiness
+and dependents are withdrawn there), and an L2 specification is researched and planned again.
+Unused delivery approvals are revoked. The work is held PAUSED when there is no budget, the
+change is already merged, or an L3 root is revised (impact cannot be established).
+
 ## Open authorization risks
 
 None of these was shown reachable from agent output, tool results or a resumed checkpoint.
@@ -244,10 +357,7 @@ Through `Services.move` / `run_status`, so trusted in-process code only:
 
 - Forward stage moves other than MERGE, DEPLOY and DONE need no authority.
 - A renewal may go to DEPLOY on an approval that is resolved but not yet consumed.
-- A retry reservation is never spent: it authorizes any later backward move or RETRYING (test).
 - Several causes need no matching record, and `GATE_PASSED` accepts any evidence ref (test).
-- A finished specification can still change stage, and a backward rework move ignores its
-  cause (test).
 - Validation and append are not one transaction; a concurrent writer can change the facts
   in between. Runtime entry points hold the run lock, `Services.move` itself does not.
 
@@ -258,11 +368,6 @@ With direct `Ledger.record` access:
 - One reservation permits repeated rework attempts, one decision permits several grants,
   and `config.changed` is unchecked.
 - The hash chain has no key, so database write access can forge any history.
-
-From the reply channel:
-
-- A reply with a wrong token is rejected only after reconciliation, and each one appends
-  two events. It needs a real `run_id` and `decision_id`.
 
 ## Agent invocation evidence (SPEC-002.6)
 

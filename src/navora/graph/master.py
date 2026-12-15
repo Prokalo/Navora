@@ -4,7 +4,7 @@ Graph state holds only routing keys and the ledger cursor; every fact lives in t
 ledger. Interrupts happen here and nowhere else.
 """
 
-from typing import TypedDict
+from typing import TypedDict, cast
 from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
@@ -52,6 +52,7 @@ from navora.contracts.state import (
     DecisionType,
     ErrorCategory,
     ExecutionError,
+    HumanDecisionState,
     Role,
     SpecState,
     Stage,
@@ -66,6 +67,25 @@ from navora.graph.services import Services, TransitionRejected
 from navora.graph.spec import SpecGraph, SpecOutcome, current_versions, rework_key
 from navora.identifiers import derive
 from navora.ledger.store import IntegrityFailure
+
+# Master nodes a human may resume after a technical pause, and where each re-enters.
+RESUMABLE = {
+    "deliver": "deliver",
+    "checks": "checks",
+    "merge": "approval",
+    "deploy": "approval",
+    "integrate": "integrate",
+    "parent_tests": "parent_tests",
+    "orchestrate": "orchestrate",
+    "decompose": "decompose",
+    "execute": "execute",
+    "children": "children",
+    "parent_rework": "parent_rework",
+}
+# Only a transient failure leaves an agent step open; a budget or interruption closed its attempt.
+AGENT_STEPS = frozenset(
+    {"orchestrate", "decompose", "execute", "children", "parent_rework"}
+)
 
 NODES = (
     "orchestrate",
@@ -101,6 +121,9 @@ class MasterState(TypedDict, total=False):
     authorizations: dict[str, str]
     clarifications: dict[str, list[str]]
     recoveries: int
+    resumes: (
+        int  # human resumes within `recoveries`: they spend no infrastructure budget
+    )
     candidate: str
     test_ref: str  # the parent-test result the delivery gate re-resolves
     failure: dict
@@ -139,6 +162,8 @@ class MasterGraph:
                     if invalid
                     else self._adapt(run_id, name, state) or method(run_id, state)
                 )
+                if update.get("next") == "halt":  # where a recovery would re-enter
+                    update["failure"] = {"node": name, **update["failure"]}
             except TransitionRejected as error:
                 if name == "halt":
                     raise
@@ -225,6 +250,17 @@ class MasterGraph:
             "assessment",
             clarifications=clarifications,
         )
+        if result.error and route(result.error) == Route.CLARIFY:
+            # O-18: missing information asks a human before anything is classified.
+            return self._stopped(
+                self._root(run_id),  # the intake's own specification
+                SpecOutcome(
+                    kind="needs_input",
+                    round_key=str(result.identity.execution_id),  # one per question
+                    reason=result.error.message,
+                ),
+                "orchestrate",
+            )
         if result.error:
             # RE09 and EC: a spent runtime budget, a quarantine or a controlled stop pauses, never blocks.
             spent = route(result.error) in {Route.RUNTIME_RETRY, Route.PAUSE}
@@ -505,6 +541,7 @@ class MasterGraph:
             return self._halted(
                 f"{activity} failed: {result.error.kind}",
                 Status.BLOCKED if blocked else Status.PAUSED,
+                result.error if outcome == Route.RUNTIME_RETRY else None,
             )
         return self._stopped(
             root,
@@ -596,6 +633,8 @@ class MasterGraph:
         stopped = None
         for child in self._ordered_children(run_id):
             run = self.s.state(run_id)
+            if run.spec(child.spec_id).status == Status.CANCELLED:
+                continue
             if (
                 run.ready(child.spec_id)
                 and run.spec(child.spec_id).status == Status.COMPLETED
@@ -636,6 +675,15 @@ class MasterGraph:
                 stopped = stopped or (child.spec_id, outcome)
         if stopped:
             return self._stopped(*stopped, "children")
+        run = self.s.state(run_id)
+        if any(
+            run.spec(child.spec_id).status == Status.CANCELLED
+            for child in self._ordered_children(run_id)
+        ):
+            return self._halted(
+                "a child was cancelled; the parent cannot deliver incomplete work",
+                Status.PAUSED,
+            )
         return {"next": "integrate"}
 
     # Integration ----------------------------------------------------------
@@ -1272,7 +1320,8 @@ class MasterGraph:
             )
         if report.origin == FailureOrigin.INFRASTRUCTURE:
             # Runtime recovery spends no specification retry, but stays bounded.
-            if recoveries >= self.s.policy.factory.retries.runtime:
+            automatic = recoveries - state.get("resumes", 0)
+            if automatic >= self.s.policy.factory.retries.runtime:
                 return self._halted(
                     "infrastructure recovery is exhausted", Status.PAUSED
                 )
@@ -1336,7 +1385,7 @@ class MasterGraph:
 
     def _open_grant(self, run_id: UUID, spec_id: UUID) -> bool:
         return any(
-            grant.spec_id == spec_id and grant.used < grant.granted
+            grant.spec_id == spec_id and grant.usable(self.s.ledger.clock())
             for grant in self.s.state(run_id).grants.values()
         )
 
@@ -1579,13 +1628,22 @@ class MasterGraph:
                 }
             )
             return None
-        self.s.run_status(
-            run_id,
-            Status.RUNNING,
-            f"answered:{decision.decision_id}",
-            cause=Cause.DECISION_RESOLVED,
-        )
-        return self.s.gate.consume(run_id, decision.decision_id)
+        if decision.selected_action == Action.REJECT:
+            return decision
+        consumed = self.s.gate.consume(
+            run_id, decision.decision_id
+        )  # spend, then continue
+        if (
+            decision.selected_action != Action.CANCEL
+        ):  # a cancel ends the pause, it lifts none
+            self.s.run_status(
+                run_id,
+                Status.RUNNING,
+                f"answered:{decision.decision_id}",
+                cause=Cause.DECISION_RESOLVED,
+                lift=str(decision.decision_id),
+            )
+        return consumed
 
     def _approval(self, run_id: UUID, state: MasterState) -> dict:
         root, candidate = self._root(run_id), state["candidate"]
@@ -1607,6 +1665,25 @@ class MasterGraph:
         )
         if decision is None:
             return {"next": "approval"}  # still unanswered: pause again
+        if decision.selected_action == Action.REJECT:
+            key = f"rejected:{decision.decision_id}"
+            reason = f"{'Deployment' if merged else 'Merge'} was rejected. Choose how to proceed."
+            self.s.move(
+                run_id, root, key, status=Status.PAUSED, cause=Cause.INTERVENTION
+            )
+            self.s.run_status(
+                run_id, Status.PAUSED, key, reason, cause=Cause.INTERVENTION
+            )
+            return {
+                "next": "human",
+                "gate": {
+                    "kind": "delivery_rejected",
+                    "spec_id": str(root),
+                    "round_key": key,
+                    "scopes": [str(root)],
+                    "reason": reason,
+                },
+            }
         self.s.move(
             run_id,
             root,
@@ -1614,15 +1691,8 @@ class MasterGraph:
             status=Status.RUNNING,
             cause=Cause.DECISION_RESOLVED,
         )
-        if decision.selected_action != Action.APPROVE:
-            if merged:
-                return self._halted(
-                    "deployment of the merged change was not authorized", Status.PAUSED
-                )
-            return {
-                "next": "rework",
-                "failure": {"stage": "delivery", "candidate": candidate},
-            }
+        if decision.selected_action == Action.CANCEL:
+            return self._cancel(run_id, root, str(decision.decision_id))
         return {
             "next": "deploy" if merged else "merge",
             "decision_id": str(decision.decision_id),
@@ -1876,35 +1946,66 @@ class MasterGraph:
         gate = state["gate"]
         spec_id = UUID(gate["spec_id"])
         asking = gate["kind"] == "input"
+        recovery = gate["kind"] in {"runtime", "quarantine"}
+        # A question asked again after an answer is a new request, not the answered one.
+        answered = len(state.get("clarifications", {}).get(str(spec_id), ()))
         decision = self._await(
             run_id,
             spec_id,
-            f"{gate['kind']}:{gate['round_key']}:{spec_id}",
-            decision_type=DecisionType.INPUT if asking else DecisionType.INTERVENTION,
-            action=gate["kind"],
+            f"{gate['kind']}:{gate['round_key']}:{spec_id}"
+            + (f":{answered}" if asking and answered else ""),
+            decision_type={
+                "input": DecisionType.INPUT,
+                "runtime": DecisionType.RUNTIME_RECOVERY,
+                "quarantine": DecisionType.QUARANTINE_RELEASE,
+            }.get(gate["kind"], DecisionType.INTERVENTION),
+            action=f"resume:{gate['round_key']}" if recovery else gate["kind"],
             reason=gate["reason"],
         )
         if decision is None:
             return {"next": "human"}
+        if decision.selected_action == Action.CANCEL:
+            return self._cancel(run_id, spec_id, str(decision.decision_id))
+        if recovery:
+            return self._recovered(run_id, state, gate, decision)
         if asking:
             clarifications = dict(state.get("clarifications", {}))
             clarifications[str(spec_id)] = [
                 *clarifications.get(str(spec_id), ()),
                 decision.instructions,
             ]
-            self.s.move(
-                run_id,
-                spec_id,
-                f"clarified:{decision.decision_id}",
-                status=Status.RUNNING,
-                cause=Cause.DECISION_RESOLVED,
-            )
+            if str(spec_id) in self.s.state(run_id).specs:  # none before classification
+                self.s.move(
+                    run_id,
+                    spec_id,
+                    f"clarified:{decision.decision_id}",
+                    status=Status.RUNNING,
+                    cause=Cause.DECISION_RESOLVED,
+                    lift=str(decision.decision_id),
+                )
             return {"next": gate["resume"], "clarifications": clarifications}
-        if decision.selected_action == Action.CANCEL:
-            return self._cancel(run_id, spec_id, str(decision.decision_id))
         if decision.selected_action == Action.REVISE_AND_REPLAN:
+            run = self.s.state(run_id)
+            root = self._root(run_id)
+            # Approvals of what was specified before no longer authorize delivery.
+            self.s.revoke_unused(
+                run_id, {root}, "the specification was revised", approvals_only=True
+            )
+            if (
+                decision.additional_retry_budget is None
+                or (spec_id == root and run.spec(root).complexity == Complexity.L3)
+                or run.delivery.merged_sha is not None
+            ):
+                # No authorized retry, or an impact that cannot be established: hold.
+                return self._halted(
+                    "the revision is recorded; the affected work is held", Status.PAUSED
+                )
+        if (
+            gate["kind"] == "delivery_rejected"
+            and self.s.state(run_id).delivery.merged_sha is not None
+        ):
             return self._halted(
-                "revised-specification re-entry has no approved policy", Status.PAUSED
+                "the decision is recorded; the merged change is held", Status.PAUSED
             )
         self.s.retries.grant(run_id, decision.decision_id)
         if gate["kind"] == "attribution":
@@ -1920,6 +2021,7 @@ class MasterGraph:
                     status=Status.RETRYING,
                     cause=Cause.AUTHORIZED_RETRY,
                     authorization=self._reservation(run_id, spec_id),
+                    lift=str(decision.decision_id),
                 )
             if spec_id == self._root(run_id):
                 self.s.move(
@@ -1928,12 +2030,109 @@ class MasterGraph:
                     f"resumed:{decision.decision_id}",
                     status=Status.RUNNING,
                     cause=Cause.AUTHORIZED_RETRY,
+                    lift=str(decision.decision_id),
                 )
         return update
 
-    def _cancel(self, run_id: UUID, spec_id: UUID, key: str) -> dict:
+    def _again(self, gate: dict, reason: str) -> dict:
+        """Not safe yet: stay paused and ask again, for the same node, under a new request."""
+        update = self._halted(reason, Status.PAUSED)
+        quarantined = gate["kind"] == "quarantine"
+        update["failure"] |= {
+            "node": gate["node"],
+            "category": (
+                ErrorCategory.UNCERTAIN_SIDE_EFFECT
+                if quarantined
+                else ErrorCategory.TRANSIENT_FAILURE  # resumable at every node
+            ).value,
+            **({"code": "quarantined"} if quarantined else {}),
+            **(
+                {"operation_id": gate["operation_id"]} if "operation_id" in gate else {}
+            ),
+        }
+        return update
+
+    def _released(self, run_id: UUID, scope: str) -> bool:
+        found = [
+            event.type
+            for event in self.s.ledger.events(run_id)
+            if event.type in {"control.quarantined", "control.released"}
+            and event.data.get("scope") == scope
+        ]
+        return bool(found) and found[-1] == "control.released"
+
+    def _recovered(
+        self, run_id: UUID, state: MasterState, gate: dict, decision: HumanDecisionState
+    ) -> dict:
+        """RESUME or RELEASE_QUARANTINE: settle what is unsettled, then one new logical operation."""
+        spec_id = UUID(gate["spec_id"])
         if (
-            self.s.state(run_id).spec(spec_id).status != Status.COMPLETED
+            gate["kind"] == "quarantine"
+            # Already released since it was last quarantined: only its effects remain.
+            # A scope nobody knows (a restart) is not released and stays refused.
+            and not self._released(run_id, gate["operation_id"])
+            and not self.s.engine.release(
+                run_id, UUID(gate["operation_id"]), str(decision.decision_id)
+            )
+        ):
+            return self._again(
+                gate,
+                "quarantine release denied: the operation is not shown to be stopped",
+            )
+        for item in self.s.state(run_id).operations.values():
+            if unsettled(item) and self.s.engine.settle(run_id, item.operation_id) in {
+                ToolStatus.RUNNING,
+                ToolStatus.RECONCILING,
+                ToolStatus.PAUSED,
+            }:
+                return self._again(
+                    gate, "reconciliation required: an effect could not be verified"
+                )
+        spec = self.s.state(run_id).specs.get(str(spec_id))
+        if spec is not None and spec.status == Status.PAUSED:
+            self.s.move(
+                run_id,
+                spec_id,
+                f"recovered:{decision.decision_id}",
+                status=Status.RUNNING,
+                cause=Cause.DECISION_RESOLVED,
+                lift=str(decision.decision_id),
+            )
+        operation = self.s.state(run_id).operations.get(gate.get("operation_id", ""))
+        if (
+            operation is not None
+            and operation.name == "merge_pull_request"
+            and operation.status == ToolStatus.COMPLETED
+            and operation.result_ref is not None
+            and (output := cast(dict, self.s.ledger.evidence(operation.result_ref)))[
+                "merged"
+            ]
+        ):  # a verified merge is history: only its deployment is still to be approved
+            self.s.record(
+                run_id,
+                "delivery.updated",
+                f"merged:{state['candidate']}",
+                {"merged_sha": output["merged_sha"]},
+                spec_id=self._root(run_id),
+            )
+        if operation is not None and operation.status not in {
+            ToolStatus.FAILED,
+            ToolStatus.DENIED,
+        }:  # verified, or cleared to redispatch: the same key reuses it, never a blind replay
+            return {"next": gate["resume"]}
+        # A fresh turn keys every operation anew: the exhausted ones keep their record.
+        return {
+            "next": gate["resume"],
+            "recoveries": state.get("recoveries", 0) + 1,
+            "resumes": state.get("resumes", 0) + 1,
+        }
+
+    def _cancel(self, run_id: UUID, spec_id: UUID, key: str) -> dict:
+        known = self.s.state(run_id).specs.get(
+            str(spec_id)
+        )  # none before classification
+        if (
+            known is not None and known.status != Status.COMPLETED
         ):  # finished history stays
             self.s.move(
                 run_id,
@@ -1942,7 +2141,9 @@ class MasterGraph:
                 status=Status.CANCELLED,
                 cause=Cause.CANCELLATION,
             )
-        if spec_id == self._root(run_id):
+        root = spec_id == self._root(run_id)
+        self.s.revoke_unused(run_id, None if root else {spec_id}, "cancelled")
+        if root:
             self.s.run_status(
                 run_id,
                 Status.CANCELLED,
@@ -1951,11 +2152,21 @@ class MasterGraph:
                 cause=Cause.CANCELLATION,
             )
             return {"next": END}
-        # How cancelling one child propagates is undecided, so the run stays paused.
-        return self._halted(
-            "a child was cancelled; parent propagation has no approved policy",
-            Status.PAUSED,
+        if known is not None and known.status == Status.COMPLETED:
+            # Its history stays COMPLETED, so nothing could mark it: the parent stops here.
+            return self._halted(
+                "a completed child's rework was cancelled; the parent cannot deliver",
+                Status.PAUSED,
+            )
+        # Its independent siblings may still finish; the parent cannot integrate without it.
+        self.s.run_status(
+            run_id,
+            Status.RUNNING,
+            f"cancel-child:{key}",
+            cause=Cause.DECISION_RESOLVED,
+            lift=key,
         )
+        return {"next": "children"}
 
     def _legacy(self, reason: str) -> dict:
         """An execution checkpoint in a shape this code cannot resume: blocked, never guessed."""
@@ -1994,7 +2205,19 @@ class MasterGraph:
         escalate: ErrorCategory | None = None,
     ) -> dict:
         """`escalate` names a category the halt already recorded itself: it only marks the intent record."""
-        typed = {"code": error.code, "category": str(error.kind)} if error else {}
+        typed = (
+            {
+                "code": error.code,
+                "category": str(error.kind),
+                **(
+                    {"operation_id": str(error.operation_id)}
+                    if error.operation_id
+                    else {}
+                ),
+            }
+            if error
+            else {}
+        )
         return {
             "next": "halt",
             "failure": {
@@ -2056,8 +2279,12 @@ class MasterGraph:
             spec_id=scope,
         )
         status = Status(failure["status"])
-        cause = Cause.FAIL_CLOSED if status == Status.BLOCKED else Cause.INTERVENTION
         run = self.s.state(run_id)
+        # A pause ends only by a human answer, so a fail-closed halt leaves it paused.
+        assert run.run is not None
+        if status == Status.BLOCKED and run.run.status == Status.PAUSED:
+            status = Status.PAUSED
+        cause = Cause.FAIL_CLOSED if status == Status.BLOCKED else Cause.INTERVENTION
         if str(root) in run.specs and run.spec(root).status in {
             Status.RUNNING,
             Status.WAITING,
@@ -2083,4 +2310,48 @@ class MasterGraph:
             dedup_key=key,
             message=failure["reason"],
         )
-        return {"next": END}
+        operation = self.s.state(run_id).operations.get(failure.get("operation_id", ""))
+        offer = self._offer(failure, operation is not None and unsettled(operation))
+        if offer is None:
+            return {"next": END}
+        kind, node = offer
+        return {
+            "next": "human",
+            "gate": {
+                "kind": kind,
+                # The halt paused the run through its root, so the root is what is resumed.
+                "spec_id": str(root),
+                "round_key": key,
+                "resume": node,
+                "node": failure["node"],
+                "reason": failure["reason"],
+                **(
+                    {"operation_id": failure["operation_id"]}
+                    if "operation_id" in failure
+                    else {}
+                ),
+            },
+        }
+
+    @staticmethod
+    def _offer(failure: dict, unverified: bool) -> tuple[str, str] | None:
+        """A technical pause a human may resume, and the node to re-enter. Else it stays halted."""
+        node = RESUMABLE.get(failure.get("node", ""))
+        if (
+            node is None
+            or failure["status"] != Status.PAUSED.value
+            or "escalate" in failure
+        ):
+            return None
+        if failure.get("code") == "quarantined":
+            # An agent's stuck model call names no operation that could be shown stopped.
+            return ("quarantine", node) if "operation_id" in failure else None
+        resumable = {ErrorCategory.TRANSIENT_FAILURE.value}
+        if failure["node"] not in AGENT_STEPS:
+            resumable |= {
+                ErrorCategory.BUDGET_EXCEEDED.value,
+                ErrorCategory.INTERRUPTED.value,
+            }
+            if unverified:  # re-entry waits until the adapter says what happened
+                resumable.add(ErrorCategory.UNCERTAIN_SIDE_EFFECT.value)
+        return ("runtime", node) if failure.get("category") in resumable else None

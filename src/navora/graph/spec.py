@@ -188,8 +188,18 @@ class SpecGraph:
             return END
         run = self.s.state(state["run_id"])
         spec = run.spec(state["spec_id"])
-        first = run.attempts[state["attempt_id"]].number == 1
-        return "research" if first and spec.complexity == Complexity.L2 else "build"
+        attempt = run.attempts[state["attempt_id"]]
+        earlier = [
+            item
+            for item in run.attempts_for(spec.spec_id)
+            if item.number < attempt.number
+        ]
+        # A plan made before a revision no longer covers the specification.
+        replan = not earlier or any(
+            item.resolved_at >= earlier[-1].started_at
+            for item in self._revisions(state)
+        )
+        return "research" if replan and spec.complexity == Complexity.L2 else "build"
 
     def _begin(self, state: SpecGraphState) -> dict:
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
@@ -644,6 +654,7 @@ class SpecGraph:
                     run.spec(spec_id),
                     stage,
                     authorized_rework=run.attempts[attempt_id].permit != "initial",
+                    revised=bool(self._revisions(state)),
                 )
             except ValueError as error:
                 return self._halt(state, str(error))
@@ -740,11 +751,27 @@ class SpecGraph:
             reason=f"{attempt.failure_stage} failed and no retry is authorized",
         )
 
+    def _revisions(self, state) -> list:
+        run = self.s.state(state["run_id"])
+        return [
+            item
+            for item in run.decisions.values()
+            if item.selected_action == Action.REVISE_AND_REPLAN
+            and str(item.spec_id) == state["spec_id"]
+            and run.bindings[str(item.decision_id)].consumed
+        ]
+
     def _specification(self, state) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
         run = self.s.state(state["run_id"])
         child = run.child_specs.get(state["spec_id"])
         intake = run.intake
-        constraints = (*intake.requirement_texts, *intake.constraint_texts)
+        assert intake is not None
+        constraints = (
+            *intake.requirement_texts,
+            *intake.constraint_texts,
+            # An owner's revision is part of the specification from then on.
+            *(f"Revision: {item.instructions}" for item in self._revisions(state)),
+        )
         if child:
             return (
                 child.specification,

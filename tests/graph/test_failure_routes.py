@@ -137,10 +137,16 @@ def test_two_failed_checks_in_one_round_charge_once(tmp_path):
     assert used(factory, done, "root") == [1]
 
 
-def test_rejection_reworks_and_requires_a_fresh_approval(tmp_path):
+@pytest.mark.parametrize("action", [Action.RETURN_TO_BUILDER, Action.REVISE_AND_REPLAN])
+def test_rejection_requires_explicit_rework_and_fresh_approval(tmp_path, action):
     factory = Factory(tmp_path)
     first = factory.start()
-    second = factory.reply(first, action=Action.REJECT)
+    paused = factory.reply(first, action=Action.REJECT)
+    assert paused.pending.type == "INTERVENTION"
+    assert used(factory, paused, "root") == [0]
+    second = factory.reply(
+        paused, action, instructions="Rework billing", additional_retry_budget=1
+    )
     assert (
         second.pending.type == "APPROVAL"
         and second.pending.decision_id != first.pending.decision_id
@@ -451,9 +457,9 @@ def test_rejection_instructions_reach_the_builder(tmp_path):
         return original(request)
 
     factory.runtime.model.complete = spy
-    factory.finish(
-        factory.reply(
-            factory.start(), action=Action.REJECT, instructions="Use decimal amounts"
-        )
+    paused = factory.reply(
+        factory.start(), action=Action.REJECT, instructions="Use decimal amounts"
     )
+    assert not any("Use decimal amounts" in content for content in seen)
+    factory.finish(factory.reply(paused, **RETURN))
     assert any("Use decimal amounts" in content for content in seen)

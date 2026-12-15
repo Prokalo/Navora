@@ -18,6 +18,7 @@ from navora.contracts.execution import (
     authorize_transition,
 )
 from navora.contracts.state import (
+    TERMINAL,
     Action,
     Complexity,
     DecisionStatus,
@@ -28,6 +29,10 @@ from navora.contracts.state import (
     Stage,
     Status,
 )
+
+
+class TransitionRejected(ValueError):
+    """A status or stage change the lifecycle does not authorize. The run fails closed."""
 
 
 class Entity(StrEnum):
@@ -123,6 +128,8 @@ def validate_stage(
     *,
     authorized_rework: bool = False,
     renewal: bool = False,
+    revised: bool = False,
+    resumed: bool = False,
 ) -> None:
     """One required gate at a time. Only authorized rework may go back, and never forward.
 
@@ -138,6 +145,13 @@ def validate_stage(
         (Stage.MERGE, Stage.HUMAN_APPROVAL),
         (Stage.DEPLOY, Stage.HUMAN_APPROVAL),
         (Stage.HUMAN_APPROVAL, Stage.DEPLOY),  # the merged change is approved again
+    }:
+        return
+    # A human-resumed delivery step asks for approval, or runs its checks, once more.
+    if resumed and (current, stage) in {
+        (Stage.CI_CONFLICT_CHECK, Stage.GREPTILE_REVIEW),
+        (Stage.MERGE, Stage.HUMAN_APPROVAL),
+        (Stage.DEPLOY, Stage.HUMAN_APPROVAL),
     }:
         return
     parent = spec.complexity == Complexity.L3
@@ -161,6 +175,15 @@ def validate_stage(
         ):
             return
         if not parent and stage == Stage.BUILD and position > path.index(Stage.BUILD):
+            return
+        # A revised L2 specification is researched and planned again.
+        if (
+            revised
+            and not parent
+            and stage == Stage.RESEARCH
+            and stage in path
+            and position > path.index(stage)
+        ):
             return
     raise ValueError(f"Stage cannot move from {current} to {stage}")
 
@@ -230,12 +253,21 @@ def validate_transition(
     consumed: bool = False,
     deployed: bool = False,
     pending: bool = False,
+    lift_authorized: bool = False,
+    revised: bool = False,
+    resumed: bool = False,
 ) -> bool:
     """Return False for a no-op, True for an authorized change, and raise otherwise."""
     intent = TransitionIntent.model_validate(intent)
     if not intent.changes:
         return False
     intent.check_allowlist()
+    if (
+        intent.next_stage != intent.previous_stage
+        and intent.previous_status in TERMINAL
+        and intent.next_status == intent.previous_status
+    ):
+        raise ValueError("A finished specification does not change stage")
     # Whatever the cause, only a human answer releases what is waiting on one.
     holds = {Status.WAITING, Status.PAUSED, Status.BLOCKED}
     if (
@@ -244,6 +276,14 @@ def validate_transition(
         and intent.next_status not in holds | {Status.FAILED, Status.CANCELLED}
     ):
         raise ValueError("A pending decision holds this wait")
+    # A pause ends only with a spent human authorization for that scope (O-29).
+    if (
+        intent.entity in {Entity.SPEC, Entity.RUN}
+        and intent.previous_status == Status.PAUSED
+        and intent.next_status in {Status.RUNNING, Status.RETRYING, Status.BLOCKED}
+        and not lift_authorized
+    ):
+        raise ValueError("Lifting a pause requires a human authorization for it")
     if (
         intent.entity == Entity.RUN
         and intent.previous_status != intent.next_status == Status.COMPLETED
@@ -323,6 +363,8 @@ def validate_transition(
             intent.next_stage,
             authorized_rework=authorized or recovering,
             renewal=renewing,
+            revised=revised,
+            resumed=resumed,
         )
         # Expiry is the dispatch's to check: it starts the renewal from MERGE.
         if intent.next_stage == Stage.MERGE and not (approved and consumed):

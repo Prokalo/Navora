@@ -5,7 +5,10 @@ from factory import DELIVERY as FAILED_GATE
 from factory import Factory
 from mg_support import effects, events, l3, stages, used
 
+from navora.contracts.lifecycle import Cause, TransitionRejected
 from navora.contracts.state import Action, ErrorCategory, Stage, Status
+from navora.graph.recovery import RunLocked, run_lock
+from navora.human import DecisionRejected
 
 DELIVERY = (
     "push_branch",
@@ -59,13 +62,129 @@ def test_a_pending_approval_is_not_a_delivery(tmp_path):
     assert effects(factory, "merge_pull_request", "deploy") == []
 
 
-def test_a_rejected_approval_reworks_and_never_merges(tmp_path):
-    factory = Factory(tmp_path)
+@pytest.mark.parametrize(
+    ("merged", "followup"),
+    [
+        (False, None),
+        (True, Action.CANCEL),
+        (True, Action.RETURN_TO_BUILDER),
+        (True, Action.REVISE_AND_REPLAN),
+    ],
+    ids=["merge", "deploy-cancel", "deploy-return", "deploy-revise"],
+)
+def test_a_rejected_approval_pauses_without_dispatch_or_retry(
+    tmp_path, clock, merged, followup
+):
+    factory = Factory(tmp_path, clock=clock)
     first = factory.start()
+    if merged:
+        perform = factory.world.perform
+
+        def slow_merge(name, context, arguments):
+            result = perform(name, context, arguments)
+            if name == "merge_pull_request":
+                clock.advance(86401)
+            return result
+
+        factory.world.perform = slow_merge
+        first = factory.reply(first)
+        assert "deployment" in first.pending.reason
+    before = factory.state(first)
+    model_calls = list(factory.world.invocations)
     second = factory.reply(first, action=Action.REJECT)
-    assert second.status == Status.WAITING and used(factory, second, "root") == [1]
+    after = factory.state(second)
+    assert second.status == factory.spec(second, "root").status == Status.PAUSED
+    assert second.pending.type == "INTERVENTION"
+    assert (
+        after.decisions[str(first.pending.decision_id)].selected_action == Action.REJECT
+    )
+    assert set(after.decisions[str(second.pending.decision_id)].available_actions) == {
+        Action.RETURN_TO_BUILDER,
+        Action.REVISE_AND_REPLAN,
+        Action.CANCEL,
+    }
+    assert after.operations == before.operations
+    assert factory.world.invocations == model_calls
+    assert after.reservations == before.reservations
+    assert after.retry_counters == before.retry_counters
+    assert after.delivery == before.delivery
+    assert used(factory, second, "root") == [0]
+    if followup:
+        fields = (
+            {}
+            if followup == Action.CANCEL
+            else {
+                "instructions": "Change the delivery",
+                "additional_retry_budget": 1,
+            }
+        )
+        held = factory.reply(second, followup, **fields)
+        assert held.status == (
+            Status.CANCELLED if followup == Action.CANCEL else Status.PAUSED
+        )
+        assert factory.state(held).delivery == after.delivery
+        assert factory.state(held).reservations == after.reservations
+        assert factory.state(held).operations == after.operations
+        assert factory.world.invocations == model_calls
+
+
+def test_rejection_survives_restart_before_the_workflow_can_pause(
+    tmp_path, clock, monkeypatch
+):
+    factory = Factory(tmp_path, clock=clock)
+    waiting = factory.start()
+
+    def crash(run_id):
+        raise Crash
+
+    monkeypatch.setattr(factory.runtime, "_resume", crash)
+    with pytest.raises(Crash):
+        factory.reply(waiting, Action.REJECT)
+    clock.advance(86401)
+    (paused,) = factory.restart().recover()
+    assert paused.status == Status.PAUSED and paused.pending.type == "INTERVENTION"
+    assert factory.runtime.resume(waiting.run_id) == paused
+    assert used(factory, paused, "root") == [0]
     assert effects(factory, "merge_pull_request", "deploy") == []
-    assert second.pending.decision_id != first.pending.decision_id
+
+
+def test_rejection_cannot_be_replayed_or_used_to_continue(tmp_path):
+    factory = Factory(tmp_path)
+    waiting = factory.start()
+    paused = factory.reply(waiting, Action.REJECT)
+    before = factory.state(paused)
+    for action in (Action.REJECT, Action.APPROVE):
+        with pytest.raises(DecisionRejected, match="already been used"):
+            factory.reply(waiting, action)
+    for action in (Action.APPROVE, Action.RESUME):
+        with pytest.raises(DecisionRejected, match="not offered"):
+            factory.reply(paused, action)
+    services = factory.runtime.run_services(paused.run_id)
+    with pytest.raises(TransitionRejected, match="pending decision"):
+        services.run_status(
+            paused.run_id,
+            Status.RUNNING,
+            "forged-lift",
+            cause=Cause.DECISION_RESOLVED,
+            lift=str(waiting.pending.decision_id),
+        )
+    assert factory.runtime.resume(paused.run_id) == paused
+    assert factory.state(paused).operations == before.operations
+    assert len(factory.events(paused, "human.decided")) == 1
+    assert factory.reply(paused, Action.CANCEL).status == Status.CANCELLED
+    assert effects(factory, "merge_pull_request", "deploy") == []
+
+
+def test_a_competing_reply_cannot_run_while_the_run_is_locked(tmp_path):
+    factory = Factory(tmp_path)
+    waiting = factory.start()
+    ledger = factory.runtime.ledger
+    head = ledger.head(waiting.run_id)
+    with run_lock(ledger.path, waiting.run_id), pytest.raises(RunLocked):
+        factory.reply(waiting, Action.APPROVE)
+    assert ledger.head(waiting.run_id) == head
+    assert factory.reply(waiting, Action.REJECT).pending.type == "INTERVENTION"
+    assert effects(factory, "merge_pull_request", "deploy") == []
 
 
 @pytest.mark.parametrize("script", [{"greptile": [False]}, {"ci": [False]}])

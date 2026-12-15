@@ -14,11 +14,12 @@ from mg_support import events, l3
 from navora.contracts.lifecycle import CAUSES, Cause
 from navora.contracts.state import Action, DecisionType, Stage, Status
 from navora.graph.services import TransitionRejected
+from navora.human import HumanReply
 
 
 def bypass(reason):
     return pytest.mark.xfail(
-        strict=True, raises=pytest.fail.Exception, reason=f"UNRESOLVED: {reason}"
+        strict=True, raises=pytest.fail.Exception, reason=f"SPEC-002.9: {reason}"
     )
 
 
@@ -193,13 +194,16 @@ def test_the_genuine_form_of_each_status_move_is_accepted_and_replays_are_inert(
     l1, current, target, cause
 ):
     """Positive control for every refusal here, and a spent key never acts twice."""
+    lift = {}
     if target == Status.RUNNING:
         approved(l1)  # the wait is answered
     if target == Status.COMPLETED:
         l1.delivery(deployed=True)
     reach(l1, current)
-    l1.move(cause=cause, status=target, key="k", evidence=("e",))
-    l1.run_status(target, cause, key="k", evidence=("e",))
+    if current == Status.PAUSED and target == Status.RUNNING:
+        lift = {"lift": resumed(l1)}  # a pause ends only with a human answer
+    l1.move(cause=cause, status=target, key="k", evidence=("e",), **lift)
+    l1.run_status(target, cause, key="k", evidence=("e",), **lift)
     assert (l1.spec().status, l1.status()) == (target, target)
     head = l1.ledger.head(l1.id)
     l1.move("forged", Cause.DISPATCH, status=current, key="k")
@@ -292,7 +296,6 @@ def test_the_approval_gate_cannot_be_walked_past(l1):
     l1.refused(l1.move, stage=Stage.MERGE)
 
 
-@bypass("stage-only moves ignore a terminal status")
 @pytest.mark.parametrize("final", [Status.COMPLETED, Status.FAILED, Status.CANCELLED])
 def test_a_finished_spec_never_changes_stage(l1, final):
     consume(l1, approved(l1))  # the MERGE gate is open: only the status refuses
@@ -310,6 +313,38 @@ def approved(run, action=Action.APPROVE):
     run.factory.reply(run.outcome, action)
     assert run.spec().current_stage == Stage.HUMAN_APPROVAL
     return str(run.outcome.pending.decision_id)
+
+
+def resumed(run, spec=None, *, spend=True, action=Action.RESUME):
+    """A RESUME for a scope, consumed unless told otherwise: what ends a pause."""
+    scope = spec or run.root
+    decision = run.services.gate.request(
+        run.id,
+        scope,
+        f"resume:{uuid4()}",
+        decision_type=(
+            DecisionType.QUARANTINE_RELEASE
+            if action == Action.RELEASE_QUARANTINE
+            else DecisionType.RUNTIME_RECOVERY
+        ),
+        action="resume",
+        reason="Resume?",
+    )
+    run.services.gate.submit(
+        HumanReply(
+            decision_id=decision.decision_id,
+            project_id=run.ledger.state(run.id).run.project_id,
+            run_id=run.id,
+            spec_id=scope,
+            actor="owner",
+            chat_id="chat",
+            token="mock-token",
+            action=action,
+        )
+    )
+    if spend:
+        run.services.gate.consume(run.id, decision.decision_id)
+    return str(decision.decision_id)
 
 
 def consume(run, ref):
@@ -560,19 +595,16 @@ def spent(run):
     return ref
 
 
-@bypass("any covering reservation authorizes going back, however old or used")
 def test_a_spent_reservation_reopens_no_stage(l1):
     l1.refused(rework, l1, spent(l1))
 
 
-@bypass("any covering reservation authorizes RETRYING, however old or used")
 def test_a_spent_reservation_cannot_retry(l1):
     ref = spent(l1)
     reach(l1, Status.RUNNING)
     l1.refused(l1.move, ref, Cause.AUTHORIZED_RETRY, status=Status.RETRYING)
 
 
-@bypass("a backward stage move never looks at its cause")
 @pytest.mark.parametrize(
     "cause", [Cause.CANCELLATION, Cause.GATE_PASSED, Cause.APPROVAL_RENEWAL]
 )

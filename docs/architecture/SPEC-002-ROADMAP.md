@@ -16,7 +16,7 @@ live in `specs/`, which is not version controlled.
 | 02.5 | Agent graph, context builder, budgets, alerts | `graph/agent.py`, `context/` | Implemented early; does not use the 02.2 contracts |
 | 02.6 | Master, spec and diagnostic routing; integration mocks | `graph/master.py`, `spec.py`, `diagnostic.py`, `graph/evidence_index.py` | **Complete offline** against SPEC-002.6, owner-approved 2026-12-11; frozen matrix in [SPEC-002.6-ACCEPTANCE-MATRIX.md](SPEC-002.6-ACCEPTANCE-MATRIX.md), open items below ([closeout](SPEC-002.6-CLOSEOUT.md)) |
 | 02.7 | Retries, reservations, watchdogs | `graph/retry.py`, `graph/attempts.py`, `graph/supervised.py`, `backoff.py`, `watchdog.py`, `control.py`, `tools/engine.py` | **Complete offline** against SPEC-002.7, owner-approved 2026-12-12; evidence, decision map and deferrals in the [closeout](SPEC-002.7-CLOSEOUT.md) and [decision map](SPEC-002.7-DECISION-MAP.md) |
-| 02.8 | Human gate, mock Telegram, resume | `human.py` | Implemented early; open policies below |
+| 02.8 | Human gate, mock Telegram, resume | `human.py` | Implemented offline with mocks; limits in [ledger recovery](SPEC-002-LEDGER-RECOVERY.md) |
 | 02.9 | Event sourcing, projections, checkpoints, reconciliation | `ledger/`, `graph/recovery.py`, `graph/runtime.py` | Implemented early; two event streams remain |
 | 02.10 | Offline validation and regressions | `tests/`, demos | Passing, but must be repeated once 02.3–02.9 are closed |
 
@@ -124,6 +124,9 @@ SPEC-002.8 (O-29), SPEC-002.9 (O-30 to O-32), Phase 03 (O-33 to O-35) and Phase 
 
 ### 02.8 Human gate
 
+Delivered offline by SPEC-002.8, which covers O-18, O-19, O-29, O-20 and N5 below. Still open:
+resume inside agent steps, parent-level revision, and durable quarantine (O-31).
+
 | ID | Obligation |
 |---|---|
 | O-18 | **Clarification during the initial assessment.** The run is `BLOCKED` with no pending decision, because the gate needs a classified specification. `PreClassificationState` is the contract. |
@@ -132,6 +135,9 @@ SPEC-002.8 (O-29), SPEC-002.9 (O-30 to O-32), Phase 03 (O-33 to O-35) and Phase 
 | O-20 | Undecided policies that pause the run today: revise and replan; propagating one child's cancellation (a finished child stays `COMPLETED`); recovery from exhausted technical or model failures. |
 
 ### 02.9 Event sourcing and persistence
+
+The [SPEC-002.8 handoff](SPEC-002.8-CLOSEOUT.md#spec-0029-handoff) adds acceptance criteria
+for direct lifecycle writes under PS02, PS05, and PS06.
 
 | ID | Obligation |
 |---|---|

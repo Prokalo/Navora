@@ -15,7 +15,7 @@ from navora.contracts.execution import (
     categorize,
     route,
 )
-from navora.contracts.state import ErrorCategory, ExecutionError, Record
+from navora.contracts.state import ErrorCategory, ExecutionError, Record, Status
 from navora.identifiers import derive
 from navora.ledger.projection import RunProjection, StaleCounter
 from navora.ledger.store import Ledger, LedgerConflict, PersistenceFailure
@@ -229,6 +229,12 @@ class RetryEngine:
             return self._same_scopes(existing, scopes)
         charges, exhausted = [], []
         for kind, spec_id in dict.fromkeys(scopes):
+            spec = state.specs.get(str(spec_id))
+            if (
+                spec is not None and spec.status == Status.CANCELLED
+            ):  # nothing is paid for it
+                exhausted.append(spec_id)
+                continue
             counter = _used(state, kind, spec_id)
             if counter < self._limit(kind):
                 charges.append(
@@ -241,8 +247,7 @@ class RetryEngine:
                     for item in state.grants.values()
                     if kind == BudgetKind.SPECIFICATION
                     and item.spec_id == spec_id
-                    and item.used < item.granted
-                    and item.revoked_at is None
+                    and item.usable(self.ledger.clock())
                 ),
                 None,
             )
@@ -310,6 +315,9 @@ class RetryEngine:
         if existing := state.grants.get(str(decision_id)):
             return existing
         decision = state.decisions[str(decision_id)]
+        binding = state.bindings[str(decision_id)]
+        if not binding.consumed:
+            raise PersistenceFailure("Only a consumed decision grants retries")
         grant = HumanRetryGrant(
             grant_id=decision_id,
             decision_id=decision_id,
@@ -318,6 +326,7 @@ class RetryEngine:
             reason=decision.instructions,
             granted_at=decision.resolved_at,
             granted=decision.additional_retry_budget,
+            expires_at=binding.expires_at,
         )
         self.ledger.record(
             run_id,

@@ -1553,3 +1553,33 @@ def test_ta_mismatched_tool_reply_never_reaches_model_context(
     assert rejected.error.code == "tool_correlation"
     assert len(model.requests) == 1
     assert not world.events("agent.completed")
+
+
+def test_a_clarified_invocation_keeps_the_time_its_question_already_used(world):
+    """Waiting for a human costs no time, and the answer does not buy a fresh budget."""
+    asked = world.request()
+    first = asked.identity
+    world.ledger.record(
+        first.run_id,
+        "execution.progress",
+        f"{first.execution_id}:0:context",
+        {
+            "execution_id": first.execution_id,
+            "task_id": first.task_id,
+            "active_seconds": 10,
+        },
+        spec_id=first.spec_id,
+    )
+    answered = asked.model_copy(
+        update={
+            "identity": first.model_copy(update={"execution_id": derive("answered")})
+        }
+    )
+    model = Script(final())
+    policy = Policy().restrict(
+        inactivity_timeout_seconds=6, absolute_timeout_seconds=10
+    )
+
+    result = world.run(model, policy, call=answered, monotonic=lambda: 0.0)
+
+    assert result.error.code == "agent_timeout" and model.requests == []

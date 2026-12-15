@@ -99,7 +99,7 @@ def test_a_refused_merge_cites_the_merge_result(tmp_path):
     cited(factory, done, "merge_pull_request")
 
 
-def test_a_rejected_approval_has_nothing_to_reproduce_and_escalates(tmp_path):
+def test_a_rejected_l3_approval_pauses_without_diagnosis(tmp_path):
     factory = l3(
         tmp_path,
         {"diagnose": [{**DELIVERY, "infrastructure": True}]},  # attributable to no gate
@@ -107,9 +107,7 @@ def test_a_rejected_approval_has_nothing_to_reproduce_and_escalates(tmp_path):
     waiting = factory.start()
     paused = factory.reply(waiting, action=Action.REJECT, instructions="no")
     assert paused.pending.type == "INTERVENTION"
-    (concluded,) = factory.events(paused, "diagnosis.concluded")
-    report = concluded.data["report"]
-    assert report["origin"] == "unknown" and not report["verified"]
+    assert factory.events(paused, "diagnosis.concluded") == []
     assert factory.world.consumed == []
     assert factory.events(paused, "retry.reserved") == []
     assert factory.count("run_ci_checks") == 1  # no runtime recovery was started

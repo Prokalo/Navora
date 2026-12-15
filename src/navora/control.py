@@ -223,6 +223,45 @@ class ExecutionControl:
         s.token.cancel(reason)
         self.record("control.quarantined", key, {"scope": scope, "reason": reason})
 
+    def idle(self, scope: str) -> bool:
+        """True when every worker of the scope and of the attempts under it has stopped."""
+        with self._lock:
+            s = self._scopes[scope]
+            return all(
+                self.terminator.stopped(x.name) for x in [s, *self._descendants(scope)]
+            )
+
+    def settle_below(self, scope: str, evidence: str) -> None:
+        """The effects of an idle scope were verified: they are no longer uncertain."""
+        with self._lock:
+            pending = [
+                (x.name, op)
+                for x in [self._scopes[scope], *self._descendants(scope)]
+                for op in sorted(x.uncertain)
+            ]
+        for name, op in pending:
+            self.reconciled(name, op, evidence)
+
+    def release(self, scope: str, authorization: str) -> bool:
+        """O-29: end a quarantine, but only once nothing below it can still act or is unsettled."""
+        with self._lock:
+            s = self._scopes[scope]
+            below = [s, *self._descendants(scope)]
+            if (
+                not s.quarantined
+                or any(x.uncertain or x.in_flight for x in below)
+                or not all(self.terminator.stopped(x.name) for x in below)
+            ):
+                return False
+            for x in below:  # the attempts under it were contained with it
+                x.quarantined = x.blocked = False
+            self._seq += 1
+            key = f"{scope}:{self._seq}"
+        self.record(
+            "control.released", key, {"scope": scope, "decision": authorization}
+        )
+        return True
+
     def uncertain(self, scope: str) -> frozenset[str]:
         return frozenset(self._scopes[scope].uncertain)
 

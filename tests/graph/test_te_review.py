@@ -6,7 +6,7 @@ from factory import Factory
 from tool_harness import Crash, Spy, git, repository, run, write_tool
 
 from navora.contracts.execution import ToolStatus
-from navora.contracts.state import Status
+from navora.contracts.state import Action, Status
 from navora.graph.models import ModelResponse
 from navora.tools.contracts import Revocation, Revocations, ToolCall, UncertainEffect
 from navora.tools.git_tags import fetch_git_tags
@@ -184,7 +184,9 @@ def test_a_run_paused_by_reconciliation_continues_once_verified(tmp_path, source
     revoke(source, "merge_pull_request")
     assert factory.restart().resume(waiting.run_id).status == Status.PAUSED
     source.write_text(EMPTY)
-    completes(factory, factory.runtime.resume(waiting.run_id))
+    asked = factory.runtime.resume(waiting.run_id)  # verified, but only a human resumes
+    assert asked.status == Status.PAUSED and asked.pending.type == "RUNTIME_RECOVERY"
+    completes(factory, factory.reply(asked, Action.RESUME))
 
 
 # Medium and Low ----------------------------------------------------------------
@@ -272,6 +274,20 @@ def test_a_specification_named_like_a_secret_does_not_stop_the_run(tmp_path):
     assert outcome.status == Status.COMPLETED and factory.count("run_tests") >= 1
 
 
+def test_cancelling_a_verified_pause_ends_the_run_without_dispatching(tmp_path, source):
+    factory = Factory(tmp_path, revocations=source)
+    waiting = factory.start()
+    die_during(factory, "merge_pull_request")
+    with pytest.raises(Crash):
+        factory.reply(waiting)
+    revoke(source, "merge_pull_request")
+    assert factory.restart().resume(waiting.run_id).status == Status.PAUSED
+    source.write_text(EMPTY)
+    asked = factory.runtime.resume(waiting.run_id)
+    done = factory.reply(asked, Action.CANCEL)
+    assert done.status == Status.CANCELLED and factory.count("deploy") == 0
+
+
 def test_the_same_effect_can_be_found_unverified_twice(tmp_path, source):
     factory = Factory(tmp_path, revocations=source)
     waiting = factory.start()
@@ -281,7 +297,9 @@ def test_the_same_effect_can_be_found_unverified_twice(tmp_path, source):
     revoke(source, "merge_pull_request")
     assert factory.restart().resume(waiting.run_id).status == Status.PAUSED
     source.write_text(EMPTY)
-    completes(factory, factory.runtime.resume(waiting.run_id))
+    asked = factory.runtime.resume(waiting.run_id)  # verified, but only a human resumes
+    assert asked.status == Status.PAUSED and asked.pending.type == "RUNTIME_RECOVERY"
+    completes(factory, factory.reply(asked, Action.RESUME))
 
 
 def test_an_effect_that_stays_unverified_is_announced_once(tmp_path, source):
