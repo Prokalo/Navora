@@ -40,7 +40,14 @@ deferred work.
   reports lines and branches exercised by the test suite.
 
 ## Pull requests and documentation
-
+- Break work into logical, self-contained checkpoints 
+  (e.g., contracts/schemas, core graph/ledger logic, tests, wiring). Never accumulate an 
+  entire spec or task into a single giant commit or one final push.
+- After completing and verifying each logical unit locally 
+  (`uv run --locked pytest` on the relevant test path), commit with a Conventional Commit message 
+  and push immediately to the active PR branch (`git push`).
+- Open the PR as a draft (`gh pr create --draft`) on the first milestone push, keep pushing incremental 
+  checkpoints to the same branch, and run `make all` before marking the PR ready (`gh pr ready`).
 - Use [the PR template](.github/pull_request_template.md) and record the checks actually run.
 - Update [README.md](README.md) when setup, commands, configuration, or documented
   behavior changes. Update the relevant architecture notes in `docs/architecture/`
