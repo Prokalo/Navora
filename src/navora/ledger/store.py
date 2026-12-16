@@ -327,6 +327,23 @@ class Ledger:
                 delivery_operations=delivery_operations,
             )
 
+    def _record_validated_attempt(
+        self, run_id, event_type, key, data, *, spec_id, validated_cursor
+    ) -> LedgerEvent:
+        """Commit the specification graph's validation against its exact cursor."""
+        if event_type not in {"attempt.finished", "readiness.granted"}:
+            raise ValueError("Specification validation records an outcome or readiness")
+        with self._connect(write=True) as db:
+            return self._append(
+                db,
+                run_id,
+                event_type,
+                key,
+                data,
+                spec_id=spec_id,
+                validated_cursor=validated_cursor,
+            )
+
     def _resolve_human(
         self,
         run_id: UUID,
@@ -2118,6 +2135,7 @@ class Ledger:
         typed_payload: Record | None = None,
         reused_evidence: tuple[EvidenceLink, ...] = (),
         delivery_operations: tuple[UUID, ...] = (),
+        validated_cursor: int | None = None,
     ) -> LedgerEvent:
         event_id = derive(
             run_id, "intake.accepted" if runtime_intake else event_type, key
@@ -2240,6 +2258,10 @@ class Ledger:
                     .model_validate(data)
                     .model_dump(mode="json", exclude_defaults=True)
                 )
+                if not refs and isinstance(
+                    stored_payload, AttemptFinished | ReadinessGranted
+                ):
+                    refs = existing.evidence_refs
             derived_cause = (
                 is_decision
                 or is_transition
@@ -2545,7 +2567,10 @@ class Ledger:
                             decode_ledger_event(reservation[0])
                         ).event_id
             elif isinstance(producer, CommittedEvent):
-                if producer.spec_id != spec_id or producer.attempt_id is None:
+                if (
+                    producer.spec_id != spec_id
+                    or str(producer.attempt_id) != attempt_id
+                ):
                     raise ValueError(
                         "Attempt outcome does not match its recorded scope"
                     )
@@ -2554,6 +2579,29 @@ class Ledger:
                     if event_type == "attempt.finished"
                     else ReadinessGranted.model_validate(data)
                 )
+                if isinstance(typed_payload, ReadinessGranted) or (
+                    isinstance(typed_payload, AttemptFinished)
+                    and typed_payload.status == Status.COMPLETED
+                ):
+                    if validated_cursor != state.cursor or pending_decision(
+                        state, spec_id
+                    ):
+                        raise TransitionRejected(
+                            "The outcome requires current specification graph evidence"
+                        )
+                    result_refs = (
+                        typed_payload.evidence_refs
+                        if isinstance(typed_payload, AttemptFinished)
+                        else state.attempts[attempt_id].evidence_refs
+                        + (
+                            (typed_payload.evidence_ref,)
+                            if typed_payload.evidence_ref
+                            else ()
+                        )
+                    )
+                    reused_evidence = self._attempt_evidence_links(
+                        db, event, result_refs
+                    )
                 causation_id = producer.event_id
         if isinstance(typed_payload, RoundRecoveryRecorded):
             reservation = self._find_row(
@@ -2910,6 +2958,47 @@ class Ledger:
                 ),
             )
         return event
+
+    def _attempt_evidence_links(self, db, event, refs) -> tuple[EvidenceLink, ...]:
+        links = []
+        for ref in dict.fromkeys(refs):
+            rows = db.execute(
+                "SELECT event FROM event_log WHERE run_id=? AND "
+                "json_extract(event, '$.event_type') IN ('agent.completed', 'tool.completed') "
+                "AND json_extract(event, '$.payload.result_ref')=?",
+                (str(event.run_id), ref),
+            ).fetchall()
+            if len(rows) != 1:
+                raise TransitionRejected(
+                    "Attempt evidence requires one committed result"
+                )
+            producer = decode_ledger_event(rows[0][0])
+            assert isinstance(producer, CommittedEvent)
+            if (
+                producer.spec_id != event.spec_id
+                or producer.config_ref != event.config_version
+                or ref not in {link.ref for link in producer.evidence_refs}
+            ):
+                raise TransitionRejected(
+                    "Attempt evidence does not match its committed scope"
+                )
+            self._read_evidence(db, ref)
+            links.append(
+                EvidenceLink(
+                    kind=(
+                        "agent_result"
+                        if producer.event_type == "agent.completed"
+                        else "tool_result"
+                    ),
+                    ref=ref,
+                    producer_event_id=producer.event_id,
+                )
+            )
+        return tuple(
+            sorted(
+                links, key=lambda link: (link.kind, link.ref, link.producer_event_id)
+            )
+        )
 
     @staticmethod
     def _insert_event(

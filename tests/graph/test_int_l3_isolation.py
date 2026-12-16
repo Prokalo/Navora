@@ -7,6 +7,7 @@ from mg_support import events
 from ra_support import make_family, used
 
 from navora.contracts.budgets import ReworkOrigin
+from navora.contracts.evidence import EvidenceError
 from navora.contracts.lifecycle import Cause
 from navora.contracts.state import Action, DecisionType, Status
 from navora.graph.master import MasterGraph
@@ -72,6 +73,22 @@ def test_rv17_integration_resumes_only_once_every_child_is_valid_again(tmp_path)
     assert state.readiness[str(factory.spec(done, "docs").spec_id)] == docs_before
     types = [item.type for item in events(factory, done)]
     assert types.index("retry.granted") < min(types.index(t) for t in INTEGRATION_TYPES)
+
+
+def test_unverified_readiness_pauses_dependents_and_preserves_independent_work(
+    tmp_path, monkeypatch
+):
+    def unavailable(*_args):
+        raise EvidenceError("The recorded readiness proof is unavailable")
+
+    monkeypatch.setattr(MasterGraph, "_ready_evidence", unavailable)
+    factory = build(tmp_path)
+    paused = factory.start()
+    assert paused.status == Status.PAUSED
+    api = factory.spec(paused, "api")
+    assert not factory.state(paused).attempts_for(api.spec_id)
+    assert factory.spec(paused, "docs").status == Status.COMPLETED
+    assert not events(factory, paused, *INTEGRATION_TYPES)
 
 
 def test_rv17_delivery_is_refused_while_an_independent_child_is_not_ready(tmp_path):

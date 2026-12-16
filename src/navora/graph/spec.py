@@ -422,6 +422,7 @@ class SpecGraph:
         )
         if attempt.commit_sha is None or test_ref is None:
             return self._unverified(attempt, "no recorded commit or runner report")
+        validated_cursor = index.state.cursor
         ready = self._accept(
             {
                 "run_id": str(run_id),
@@ -435,12 +436,13 @@ class SpecGraph:
             return self._unverified(attempt, ready.error.message)
         if tuple(ready.evidence_refs) != tuple(attempt.evidence_refs):
             return self._unverified(attempt, "the stored references differ")
-        self.s.record(
+        self.s.ledger._record_validated_attempt(
             run_id,
             "readiness.granted",
             str(attempt.attempt_id),
             {"attempt_id": attempt.attempt_id},
             spec_id=spec_id,
+            validated_cursor=validated_cursor,
         )
         return None
 
@@ -516,6 +518,7 @@ class SpecGraph:
                 )
             try:  # O-10: readiness is only ever built by `validate_readiness`
                 index = LedgerEvidenceIndex(self.s.ledger, run_id)
+                run = index.state
                 test = self._test_evidence(index, report.result_ref)
                 if test.passed:
                     review_ref = next(
@@ -540,7 +543,7 @@ class SpecGraph:
                     reason=f"evidence rejected: {error}",
                 )
             if test.passed:
-                self.s.record(
+                self.s.ledger._record_validated_attempt(
                     run_id,
                     "readiness.granted",
                     revalidation_key(key),
@@ -551,6 +554,7 @@ class SpecGraph:
                         "dependency_versions": checked,
                     },
                     spec_id=spec_id,
+                    validated_cursor=run.cursor,
                 )
                 return SpecOutcome(kind="validated", attempt_id=attempt_id)
             self.s.record(
@@ -1026,10 +1030,11 @@ class SpecGraph:
             return self._halt(state, f"evidence rejected: {error}")
         if not test.passed:
             return self._gate_failed(state, "tests", (report.result_ref,))
+        validated_cursor = self.s.state(run_id).cursor
         ready = self._accept(state, sha, report.result_ref)
         if isinstance(ready, FailureIntent):
             return self._halt(state, f"evidence rejected: {ready.error.message}")
-        self.s.record(
+        finished = self.s.ledger._record_validated_attempt(
             run_id,
             "attempt.finished",
             attempt_id,
@@ -1041,13 +1046,15 @@ class SpecGraph:
                 "evidence_refs": ready.evidence_refs,
             },
             spec_id=spec_id,
+            validated_cursor=validated_cursor,
         )
-        self.s.record(
+        self.s.ledger._record_validated_attempt(
             run_id,
             "readiness.granted",
             attempt_id,
             {"attempt_id": attempt_id},
             spec_id=spec_id,
+            validated_cursor=finished.sequence,
         )
         self._finish_child(run_id, spec_id, UUID(attempt_id))
         return {"outcome": SpecOutcome(kind="validated", attempt_id=attempt_id)}

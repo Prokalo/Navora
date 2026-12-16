@@ -40,17 +40,17 @@ def grants(monkeypatch):
 
 def crash_before(leaf, event_type):
     """The process dies just before the ledger would record `event_type`."""
-    real = leaf.services.record
+    real = leaf.ledger._record_validated_attempt
 
     def record(run_id, kind, *args, **fields):
         if kind == event_type:
             raise Crash(kind)
         return real(run_id, kind, *args, **fields)
 
-    leaf.services.record = record
+    leaf.ledger._record_validated_attempt = record
     with pytest.raises(Crash):
         leaf.run()
-    leaf.services.record = real
+    leaf.ledger._record_validated_attempt = real
 
 
 # F8: a completed attempt without readiness ------------------------------------------

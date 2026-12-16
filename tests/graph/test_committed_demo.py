@@ -1769,6 +1769,59 @@ def test_attempt_finish_cannot_cross_specification_scope(demo_ledger, committed_
     assert demo_ledger.state(event.run_id) == before == demo_ledger.replay(event.run_id)
 
 
+@pytest.mark.parametrize("kind", ["attempt.finished", "readiness.granted"])
+def test_ps02_new_outcome_requires_current_graph_validation(
+    demo_ledger, committed_demo, kind
+):
+    event = projection_event(committed_demo[kind])
+    before = demo_ledger.events(event.run_id)
+    with pytest.raises(
+        ValueError, match="requires current specification graph evidence"
+    ):
+        demo_ledger.record(
+            event.run_id, kind, "unvalidated", event.data, spec_id=event.spec_id
+        )
+    assert demo_ledger.events(event.run_id) == before
+    assert committed_demo[kind].evidence_refs
+
+
+def test_ps02_the_validated_writer_requires_scoped_result_links(
+    demo_ledger, committed_demo, committed_receipts
+):
+    outcome = projection_event(committed_demo["attempt.finished"])
+    run_id = outcome.run_id
+    before = demo_ledger.state(run_id)
+    foreign_ref = next(
+        link.ref
+        for row in committed_receipts
+        if row.event_type == "agent.completed" and row.spec_id != outcome.spec_id
+        for link in row.evidence_refs
+    )
+    for ref, reason in (
+        ("sha256:" + "0" * 64, "requires one committed result"),
+        (foreign_ref, "does not match its committed scope"),
+    ):
+        with pytest.raises(TransitionRejected, match=reason):
+            demo_ledger._record_validated_attempt(
+                run_id,
+                outcome.type,
+                "unverified-evidence",
+                {**outcome.data, "evidence_refs": [ref]},
+                spec_id=outcome.spec_id,
+                validated_cursor=before.cursor,
+            )
+    with pytest.raises(ValueError, match="records an outcome or readiness"):
+        demo_ledger._record_validated_attempt(
+            run_id,
+            "spec.transitioned",
+            "unsupported",
+            {},
+            spec_id=outcome.spec_id,
+            validated_cursor=before.cursor,
+        )
+    assert demo_ledger.state(run_id) == before == demo_ledger.replay(run_id)
+
+
 def test_workflow_facts_require_their_own_predecessor(demo_ledger, committed_demo):
     run_id = committed_demo["intake.accepted"].run_id
     before = demo_ledger.state(run_id)

@@ -673,6 +673,20 @@ class MasterGraph:
                         cause=Cause.DEPENDENCY,
                     )
                 continue
+            if child.dependency_ids:
+                evidence = LedgerEvidenceIndex(self.s.ledger, run_id)
+                try:
+                    for item in child.dependency_ids:
+                        self._ready_evidence(evidence, item, run.readiness[str(item)])
+                except EvidenceError:
+                    stopped = stopped or (
+                        child.spec_id,
+                        SpecOutcome(
+                            kind="halted",
+                            reason="A prerequisite has no verified readiness evidence",
+                        ),
+                    )
+                    continue
             outcome = self._run_spec(run_id, child.spec_id, state)
             if outcome.kind != "validated":
                 if outcome.route in {

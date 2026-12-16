@@ -479,6 +479,11 @@ settlement stale. If the current negative settlement has expired or the clock is
 uncertain, recovery rechecks the adapter or holds the operation. Unknown outcomes
 stay paused for reconciliation.
 
+The specification graph verifies review and runner evidence before recording an
+attempt's completion or readiness. These receipts link to the scoped result
+events and commit only at the cursor that authorized the outcome. Dependent
+children recheck prerequisite evidence before dispatch.
+
 ## Authorization gaps recorded at the SPEC-002.8 closeout
 
 The SPEC-002.8 closeout found no route to these gaps from agent output,
