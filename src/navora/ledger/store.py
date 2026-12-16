@@ -1330,8 +1330,9 @@ class Ledger:
             and fact.operation_id == operation.operation_id
             and fact.operation_attempt_id == operation.operation_attempt_id
             and fact.payload.ordinal == operation.attempts
-            and dispatch.timestamp <= fact.timestamp <= now
-            and (now - fact.timestamp).total_seconds()
+            and fact.payload.observed_at is not None
+            and dispatch.timestamp <= fact.payload.observed_at <= fact.timestamp <= now
+            and (now - fact.payload.observed_at).total_seconds()
             <= Policy.model_validate(
                 state.config
             ).factory.execution_control.settlement_seconds
@@ -3743,9 +3744,13 @@ class Ledger:
             and intent.spec_id == settlement.spec_id
             and intent.operation_attempt_id == settlement.operation_attempt_id
             and state.config is not None
-            and intent.timestamp <= settlement.timestamp
+            and settlement.payload.observed_at is not None
+            and intent.timestamp
+            <= settlement.payload.observed_at
+            <= settlement.timestamp
+            <= now
             and 0
-            <= (now - settlement.timestamp).total_seconds()
+            <= (now - settlement.payload.observed_at).total_seconds()
             <= Policy.model_validate(
                 state.config
             ).factory.execution_control.settlement_seconds

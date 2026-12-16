@@ -981,7 +981,10 @@ def test_recovery_and_watchdog_use_the_current_tool_dispatch(
             operation_id=operation_id,
         )
     recovery = OperationRecoveryRecorded(
-        operation_id=operation_id, ordinal=ordinal, outcome="not_executed"
+        operation_id=operation_id,
+        ordinal=ordinal,
+        outcome="not_executed",
+        observed_at=ledger.clock(),
     )
     with pytest.raises(ValueError, match="requires a recorded tool operation"):
         ledger._record_operation_recovery(

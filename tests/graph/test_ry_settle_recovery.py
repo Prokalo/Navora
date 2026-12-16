@@ -479,6 +479,33 @@ def test_negative_aging_out_before_the_dispatch_transaction_pauses(rig, monkeypa
     assert rig.ledger.replay(rig.run_id) == rig.ledger.state(rig.run_id)
 
 
+@pytest.mark.parametrize("delay", [SETTLEMENT + 1, -1, None])
+def test_ps24_freshness_uses_adapter_observation(rig, monkeypatch, delay):
+    spy, tool, operation_id = _cut_short_mutation(rig)
+    engine, _ = world(rig, tool)
+    write = rig.ledger._record_tool_settlement
+
+    def delay_write(run_id, op, payload, **fields):
+        assert payload.observed_at == rig.ledger.clock()
+        if delay is None:
+            payload = payload.model_copy(update={"observed_at": None})
+        else:
+            rig.ledger.clock.advance(delay)
+        return write(run_id, op, payload, **fields)
+
+    with monkeypatch.context() as delayed:
+        delayed.setattr(rig.ledger, "_record_tool_settlement", delay_write)
+        assert engine.settle(rig.run_id, operation_id) == ToolStatus.RETRYING
+    (proof,) = rig.events("operation.settled")
+    assert ("observed_at" in proof.data) == (delay is not None)
+    if delay == -1:
+        rig.ledger.clock.advance(2)
+    spy.verdict = None
+    assert run(engine, rig.context()).status == ToolStatus.PAUSED
+    assert len(spy.calls) == 1 and len(spy.reconciled) == 2
+    assert rig.ledger.replay(rig.run_id) == rig.ledger.state(rig.run_id)
+
+
 @pytest.mark.parametrize("answer", [None, "garbage"])
 def test_ry_settlement_a_stale_verdict_and_an_inconclusive_answer_pause_without_dispatch(
     rig, answer

@@ -233,6 +233,7 @@ def test_release_writer_requires_a_fresh_negative_after_the_quarantine(
                 outcome="no_effect",
                 source="reconciler",
                 result_ref=None,
+                observed_at=rig.ledger.clock(),
             ),
         )
 

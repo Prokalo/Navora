@@ -944,6 +944,10 @@ class ToolEngine:
             self.crash("before_execution")
             operation = self._known(context, operation_id)
             attempt, attempt_id = operation.attempts, operation.operation_attempt_id
+            dispatch_id = (
+                intent.event_id if intent.type == "operation.dispatch_intent" else None
+            )
+            observed_at = None
 
             def work(
                 ctx: Context,
@@ -951,6 +955,8 @@ class ToolEngine:
                 intent=intent,
                 predecessor=predecessor,
             ):
+                nonlocal observed_at
+
                 def guarded(milestone: str = "progress") -> None:
                     with (
                         ctx.guard()
@@ -990,7 +996,10 @@ class ToolEngine:
                         if not signals:
                             break
                     ctx.enter()
-                return handler(invocation, arguments)
+                try:
+                    return handler(invocation, arguments)
+                finally:
+                    observed_at = self.ledger.clock()
 
             try:
                 supervised = run_supervised(
@@ -1046,7 +1055,13 @@ class ToolEngine:
             except (TransientFailure, OperationTimeout) as failure:
                 if isinstance(failure, TransientFailure):
                     self._record_settlement(
-                        context, tool, operation_id, "no_effect", "handler"
+                        context,
+                        tool,
+                        operation_id,
+                        "no_effect",
+                        "handler",
+                        dispatch_id=dispatch_id,
+                        observed_at=observed_at,
                     )
                 stamp()
                 error = _error(
@@ -1102,7 +1117,9 @@ class ToolEngine:
                 ) is not None:
                     return resolved
                 continue
-            return self._complete(context, tool, operation_id, output)
+            return self._complete(
+                context, tool, operation_id, output, dispatch_id, observed_at
+            )
 
     def _dispatch_scope(
         self,
@@ -1522,7 +1539,9 @@ class ToolEngine:
             return False
         return watchdog.snapshot().active_seconds < watchdog.timeout.absolute_seconds
 
-    def _complete(self, context, tool, operation_id, output) -> ToolResult:
+    def _complete(
+        self, context, tool, operation_id, output, dispatch_id, observed_at
+    ) -> ToolResult:
         self._advance(context, operation_id, "tool.validating")
         try:
             content = _sanitized(tool, output)
@@ -1534,7 +1553,15 @@ class ToolEngine:
             )
             if tool.replay_policy == ReplayPolicy.SAFE_READ:
                 return self._finish(context, operation_id, "tool.failed", error)
-            self._record_settlement(context, tool, operation_id, "unknown", "handler")
+            self._record_settlement(
+                context,
+                tool,
+                operation_id,
+                "unknown",
+                "handler",
+                dispatch_id=dispatch_id,
+                observed_at=observed_at,
+            )
             return self._pause(
                 context,
                 operation_id,
@@ -1545,7 +1572,14 @@ class ToolEngine:
                 ),
             )
         self._record_settlement(
-            context, tool, operation_id, "completed", "handler", content
+            context,
+            tool,
+            operation_id,
+            "completed",
+            "handler",
+            content,
+            dispatch_id=dispatch_id,
+            observed_at=observed_at,
         )
         return self._commit_result(context, operation_id, content)
 
@@ -1562,20 +1596,29 @@ class ToolEngine:
         return self._result(context, operation_id)
 
     def _record_settlement(
-        self, context, tool, operation_id, outcome, source, content=None
+        self,
+        context,
+        tool,
+        operation_id,
+        outcome,
+        source,
+        content=None,
+        *,
+        dispatch_id,
+        observed_at,
     ):
-        intent, _ = self.ledger._latest_tool_effects(context.run_id, operation_id)
-        if intent is not None:
+        if dispatch_id is not None:
             result_ref = evidence_ref(content) if outcome == "completed" else None
             self.ledger._record_tool_settlement(
                 context.run_id,
                 operation_id,
                 OperationSettled(
-                    dispatch_event_id=intent.event_id,
+                    dispatch_event_id=dispatch_id,
                     adapter_version=tool.version,
                     outcome=outcome,
                     source=source,
                     result_ref=result_ref,
+                    observed_at=observed_at,
                 ),
                 evidence=(content,) if result_ref is not None else (),
             )
@@ -1589,6 +1632,7 @@ class ToolEngine:
                     operation_id=operation_id,
                     ordinal=attempt,
                     outcome="not_executed",
+                    observed_at=observed_at,
                 ),
             )
 
@@ -1635,6 +1679,7 @@ class ToolEngine:
             if tool is not None
             else None
         )
+        observed_at = None
         if reconcile is not None and tool.replay_policy != ReplayPolicy.NEVER:
             operation = self._known(context, operation_id)
             try:
@@ -1656,9 +1701,17 @@ class ToolEngine:
             # An adapter failure leaves the effect unverified.
             except Exception:  # noqa: BLE001
                 outcome = None
+            finally:
+                observed_at = self.ledger.clock()
         if outcome is NOT_EXECUTED:
             self._record_settlement(
-                context, tool, operation_id, "no_effect", "reconciler"
+                context,
+                tool,
+                operation_id,
+                "no_effect",
+                "reconciler",
+                dispatch_id=intent.event_id if intent is not None else None,
+                observed_at=observed_at,
             )
             if not in_place:
                 self._advance(context, operation_id, "tool.retrying")
@@ -1672,12 +1725,25 @@ class ToolEngine:
                 if in_place:  # RUNNING reaches COMPLETED only through validation
                     self._advance(context, operation_id, "tool.validating")
                 self._record_settlement(
-                    context, tool, operation_id, "completed", "reconciler", content
+                    context,
+                    tool,
+                    operation_id,
+                    "completed",
+                    "reconciler",
+                    content,
+                    dispatch_id=intent.event_id if intent is not None else None,
+                    observed_at=observed_at,
                 )
                 return self._commit_result(context, operation_id, content)
         if intent is not None and tool is not None:
             self._record_settlement(
-                context, tool, operation_id, "unknown", "reconciler"
+                context,
+                tool,
+                operation_id,
+                "unknown",
+                "reconciler",
+                dispatch_id=intent.event_id if intent is not None else None,
+                observed_at=observed_at,
             )
         return self._finish(
             context,

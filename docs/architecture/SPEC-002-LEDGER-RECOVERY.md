@@ -472,12 +472,14 @@ keeps the provider's valid Retry-After floor available even if the process exits
 after the retry reservation and before the plan commits. A classified terminal
 model error is restored without another provider call.
 
-`operation.settled` records the adapter's outcome against the exact dispatch.
+`operation.settled` records the adapter's outcome and observation time against
+the exact dispatch.
 Recovery can finish a completed operation from its validated evidence even if the
 process exited before `tool.completed`. A new dispatch makes earlier negative
-settlement stale. If the current negative settlement has expired or the clock is
-uncertain, recovery rechecks the adapter or holds the operation. Unknown outcomes
-stay paused for reconciliation.
+settlement stale. The freshness bound runs from the observation time. A historical
+negative verdict without this time, an expired observation, or uncertain clock
+ordering requires a fresh adapter observation or a hold. Unknown outcomes stay
+paused for reconciliation.
 
 The specification graph verifies review and runner evidence before recording an
 attempt's completion or readiness. These receipts link to the scoped result

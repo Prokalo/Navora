@@ -246,6 +246,7 @@ class OperationSettled(Record):
     outcome: Literal["completed", "no_effect", "unknown"]
     source: Literal["handler", "reconciler"]
     result_ref: EvidenceRef | None
+    observed_at: Timestamp | None = Field(None, exclude_if=lambda value: value is None)
 
 
 class ToolError(ToolLifecycle):
@@ -393,6 +394,7 @@ class OperationRecoveryRecorded(Record):
     operation_id: UUID4
     ordinal: Budget
     outcome: Literal["not_executed", "redispatch_same_attempt"]
+    observed_at: Timestamp | None = Field(None, exclude_if=lambda value: value is None)
 
 
 class AgentCorrection(InvocationAudit):
