@@ -1,7 +1,7 @@
 # SPEC-002.7 closeout: Retry Engine & Hybrid Watchdog
 
 Offline implementation on branch `spec-002.7` (uncommitted working tree; base `main` at 8ecb90a).
-**Not merged. Merging needs the owner's explicit approval.** The specification files are in the gitignored
+Since merged as PR #15 (`5e473ea`), recorded by SPEC-002.10. The specification files are in the gitignored
 `specs/002-spec-core-graph/`. The RE/RA/RP/WD/EC decision-to-code mapping is in
 [SPEC-002.7-DECISION-MAP.md](SPEC-002.7-DECISION-MAP.md).
 
