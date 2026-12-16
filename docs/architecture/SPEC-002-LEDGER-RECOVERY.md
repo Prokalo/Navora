@@ -53,6 +53,11 @@ Recovery can rebuild a missing projection or a stale projection that matches a
 verified prefix. A divergent projection or unknown unversioned shape requires
 operator review. The migration understands the archived SPEC-002.1 format and
 the later unversioned projection format.
+Unreadable event, evidence, or projection records block the affected run.
+Recovery and migration continue for unrelated runs. A database write failure
+rolls back the migration transaction.
+Recovery logs a warning for an unreadable run identifier and leaves its rows
+untouched because they cannot be assigned a per-run outcome.
 
 ## If step 3 fails
 

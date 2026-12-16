@@ -6,9 +6,11 @@ from contextlib import closing
 from copy import deepcopy
 from itertools import pairwise
 from threading import Event
+from uuid import uuid4
 
 import pytest
 from factory import INTEGRATION, THREE, Factory
+from helpers import archived_event
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.state import CompiledStateGraph
@@ -728,23 +730,137 @@ def test_ps15_concurrent_recovery_cannot_dispatch_beside_resume(tmp_path, monkey
     assert factory.count("merge_pull_request") == factory.count("deploy") == 1
 
 
-def test_ps15_a_corrupt_run_does_not_block_an_independent_run(tmp_path):
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "valid JSON",
+        "malformed event",
+        "deep event",
+        "invalid UTF-8 event",
+        "malformed evidence",
+        "unencodable evidence",
+        "invalid UTF-8 evidence",
+        "deep projection",
+        "invalid UTF-8 projection",
+        "invalid projection cursor",
+    ],
+)
+def test_ps15_a_corrupt_run_does_not_block_an_independent_run(tmp_path, corruption):
     factory = Factory(tmp_path)
     broken, healthy = factory.start(), factory.start()
     ledger = factory.runtime.ledger
     with closing(sqlite3.connect(ledger.path)) as db, db:
-        db.execute("DROP TRIGGER event_log_no_update")
-        db.execute(
-            "UPDATE event_log SET event=json_set(event, '$.payload.intake.objective', 'Altered objective') "
-            "WHERE run_id=? AND sequence=1",
-            (str(broken.run_id),),
-        )
+        if corruption.endswith("evidence"):
+            refs = {
+                ref
+                for event in ledger.events(broken.run_id)
+                for ref in event.evidence_refs
+            }
+            shared = {
+                ref
+                for event in ledger.events(healthy.run_id)
+                for ref in event.evidence_refs
+            }
+            db.execute("DROP TRIGGER evidence_no_update")
+            content = {
+                "malformed evidence": "{",
+                "unencodable evidence": '"\\ud800"',
+                "invalid UTF-8 evidence": b"\xff",
+            }[corruption]
+            db.execute(
+                "UPDATE evidence SET content=CAST(? AS TEXT) WHERE ref=?",
+                (content, min(refs - shared)),
+            )
+        elif "projection" in corruption:
+            db.execute(
+                "DELETE FROM projection_metadata WHERE run_id=?",
+                (str(broken.run_id),),
+            )
+            if corruption == "invalid projection cursor":
+                db.execute(
+                    "UPDATE projections SET cursor=CAST(? AS TEXT) WHERE run_id=?",
+                    (b"\xff", str(broken.run_id)),
+                )
+            else:
+                raw = (
+                    '{"nested":' + "[" * 1500 + "0" + "]" * 1500 + "}"
+                    if corruption == "deep projection"
+                    else b"\xff"
+                )
+                db.execute(
+                    "UPDATE projections SET state=CAST(? AS TEXT) WHERE run_id=?",
+                    (raw, str(broken.run_id)),
+                )
+        else:
+            db.execute("DROP TRIGGER event_log_no_update")
+            if corruption == "valid JSON":
+                db.execute(
+                    "UPDATE event_log SET event=json_set(event, '$.payload.intake.objective', 'Altered objective') "
+                    "WHERE run_id=? AND sequence=1",
+                    (str(broken.run_id),),
+                )
+            else:
+                content = {
+                    "malformed event": "{",
+                    "deep event": "[" * 1500 + "0" + "]" * 1500,
+                    "invalid UTF-8 event": b"\xff",
+                }[corruption]
+                db.execute(
+                    "UPDATE event_log SET event=CAST(? AS TEXT) WHERE run_id=? AND sequence=1",
+                    (content, str(broken.run_id)),
+                )
+    with pytest.raises(ReconciliationBlocked, match="Rebuilt 1 runs"):
+        rebuild_projections(ledger)
     outcomes = {item.run_id: item for item in factory.restart().recover()}
     assert outcomes[broken.run_id].status == Status.BLOCKED
     assert outcomes[broken.run_id].error.code == "recovery_failed"
     assert outcomes[healthy.run_id].pending == healthy.pending
     assert factory.finish(outcomes[healthy.run_id]).status == Status.COMPLETED
     assert factory.count("merge_pull_request") == factory.count("deploy") == 1
+
+
+@pytest.mark.parametrize("corruption", ["missing intake", "non-mapping tool binding"])
+def test_ps15_migration_isolates_an_invalid_legacy_record(tmp_path, corruption):
+    factory = Factory(tmp_path)
+    healthy = factory.start()
+    ledger = factory.runtime.ledger
+    broken = uuid4()
+    if corruption == "missing intake":
+        with pytest.raises(IntegrityFailure, match="cannot be applied"):
+            archived_event(ledger, broken, None, "run.created", "run", {})
+    else:
+        spec_id = uuid4()
+        archived_event(
+            ledger,
+            broken,
+            None,
+            "run.created",
+            "run",
+            {
+                "project_id": uuid4(),
+                "intake": {
+                    "spec_id": spec_id,
+                    "spec_name": "Legacy work",
+                    "objective": "Read the archive",
+                    "acceptance_criteria": ["Read the archive"],
+                },
+            },
+        )
+        with pytest.raises(IntegrityFailure, match="cannot be applied"):
+            archived_event(
+                ledger,
+                broken,
+                spec_id,
+                "tool.requested",
+                "read",
+                {"name": "read", "replay_policy": "safe_read", "binding": []},
+                operation_id=uuid4(),
+            )
+    with pytest.raises(ReconciliationBlocked, match="Rebuilt 1 runs"):
+        rebuild_projections(ledger)
+    outcomes = {item.run_id: item for item in factory.restart().recover()}
+    assert outcomes[broken].status == Status.BLOCKED
+    assert outcomes[healthy.run_id].pending == healthy.pending
 
 
 def test_ps13_projection_migration_rolls_back_every_run_on_storage_failure(tmp_path):
@@ -775,6 +891,55 @@ def test_ps13_projection_migration_rolls_back_every_run_on_storage_failure(tmp_p
     for run_id in runs:
         assert ledger.replay(run_id) == ledger.state(run_id)
     assert rebuild_projections(ledger) == runs
+
+
+def test_ps15_invalid_run_identities_are_left_unassigned(tmp_path, caplog):
+    factory = Factory(tmp_path)
+    first, second = factory.start(), factory.start()
+    ledger = factory.runtime.ledger
+    invalid_ids = (b"\xff", b"damaged-identity", first.run_id.hex.encode())
+    orphan_rows = [(raw, str(uuid4())) for raw in invalid_ids]
+    non_text = (str(first.run_id).encode(), str(uuid4()))
+    with closing(sqlite3.connect(ledger.path)) as db, db:
+        db.executemany(
+            "INSERT INTO event_log VALUES (CAST(? AS TEXT), 1, ?, '{}')",
+            orphan_rows,
+        )
+        db.execute(
+            "INSERT INTO event_log VALUES (?, 1, ?, '{}')",
+            non_text,
+        )
+        db.execute(
+            "INSERT INTO event_log VALUES (?, 1, ?, ?)",
+            (
+                str(uuid4()),
+                str(uuid4()),
+                '{"event_type":"foundation.checkpoint_accepted"}',
+            ),
+        )
+
+    expected = tuple(sorted((first.run_id, second.run_id)))
+    assert ledger.run_ids() == rebuild_projections(ledger) == expected
+    outcomes = {outcome.run_id: outcome for outcome in factory.restart().recover()}
+    assert set(outcomes) == set(expected)
+    assert outcomes[first.run_id].pending == first.pending
+    assert outcomes[second.run_id].pending == second.pending
+    assert "invalid stored identity" in caplog.text
+    assert "damaged-identity" not in caplog.text
+    with closing(sqlite3.connect(ledger.path)) as db:
+        for raw, event_id in [*orphan_rows, non_text]:
+            assert db.execute(
+                "SELECT CAST(run_id AS BLOB) FROM event_log WHERE event_id=?",
+                (event_id,),
+            ).fetchone() == (raw,)
+
+
+def test_ps15_run_enumeration_propagates_storage_errors(tmp_path):
+    ledger = Ledger(tmp_path / "unreadable.db")
+    with closing(sqlite3.connect(ledger.path)) as db, db:
+        db.execute("DROP TABLE event_log")
+    with pytest.raises(PersistenceFailure, match="Ledger storage failed"):
+        ledger.run_ids()
 
 
 def test_ps13_future_schema_refuses_reopen_and_migration(tmp_path):

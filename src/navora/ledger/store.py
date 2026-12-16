@@ -1,6 +1,7 @@
 """SQLite event ledger: events, evidence and projection commit in one transaction."""
 
 import json
+import logging
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -150,6 +151,8 @@ from navora.ledger.wire import decode_ledger_event, projection_event
 from navora.policy import Policy, Timeout
 from navora.tools.contracts import SideEffect, ToolDefinition
 from navora.watchdog import TIMEOUTS, model_dispatch_timeout, soft_threshold
+
+logger = logging.getLogger(__name__)
 
 Clock = Callable[[], datetime]
 DELIVERY_EFFECTS = frozenset({"merge_pull_request", "deploy"})
@@ -4453,12 +4456,27 @@ class Ledger:
         return sha256(canonical(payload).encode()).hexdigest()
 
     @staticmethod
+    def _projection_row(db: sqlite3.Connection, run_id: UUID) -> tuple[int, str] | None:
+        row = db.execute(
+            "SELECT CASE WHEN typeof(cursor)='integer' THEN cursor END, "
+            "CAST(state AS BLOB) FROM projections WHERE run_id=?",
+            (str(run_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        cursor, raw = row
+        if not isinstance(cursor, int) or cursor < 0:
+            raise IntegrityFailure("Stored projection has an invalid cursor")
+        try:
+            return cursor, raw.decode("utf-8")
+        except UnicodeError:
+            raise IntegrityFailure("Stored projection is not valid UTF-8") from None
+
+    @staticmethod
     def _projection(
         db: sqlite3.Connection, run_id: UUID, *, for_write: bool = False
     ) -> RunProjection:
-        row = db.execute(
-            "SELECT cursor, state FROM projections WHERE run_id=?", (str(run_id),)
-        ).fetchone()
+        row = Ledger._projection_row(db, run_id)
         try:
             state = (
                 RunProjection.model_validate_json(row[1]) if row else RunProjection()
@@ -4477,7 +4495,9 @@ class Ledger:
         db: sqlite3.Connection, run_id: UUID, cursor: int, raw: str
     ) -> None:
         metadata = db.execute(
-            "SELECT schema_version, cursor, head_hash, state_hash, outcome "
+            "SELECT CASE WHEN typeof(schema_version)='integer' THEN schema_version END, "
+            "CASE WHEN typeof(cursor)='integer' THEN cursor END, CAST(head_hash AS BLOB), "
+            "CAST(state_hash AS BLOB), CAST(outcome AS BLOB) "
             "FROM projection_metadata WHERE run_id=?",
             (str(run_id),),
         ).fetchone()
@@ -4486,9 +4506,9 @@ class Ledger:
         if metadata != (
             PROJECTION_SCHEMA_VERSION,
             cursor,
-            Ledger._prefix_hash(db, run_id, cursor),
-            sha256(raw.encode()).hexdigest(),
-            "verified",
+            Ledger._prefix_hash(db, run_id, cursor).encode(),
+            sha256(raw.encode()).hexdigest().encode(),
+            b"verified",
         ):
             raise IntegrityFailure("Projection provenance disagrees with the ledger")
 
@@ -4595,12 +4615,27 @@ class Ledger:
     def run_ids(self) -> tuple[UUID, ...]:
         with self._connect() as db:
             rows = db.execute(
-                "SELECT DISTINCT log.run_id FROM event_log AS log WHERE NOT EXISTS ("
+                "SELECT DISTINCT CASE WHEN typeof(log.run_id)='text' "
+                "THEN CAST(log.run_id AS BLOB) END FROM event_log AS log WHERE NOT EXISTS ("
                 "SELECT 1 FROM event_log AS first WHERE first.run_id=log.run_id "
-                "AND first.sequence=1 AND json_extract(first.event, '$.event_type')="
+                "AND first.sequence=1 AND CASE WHEN json_valid(first.event) "
+                "THEN json_extract(first.event, '$.event_type') END="
                 "'foundation.checkpoint_accepted') ORDER BY log.run_id"
             ).fetchall()
-        return tuple(UUID(row[0]) for row in rows)
+        run_ids = []
+        for (raw,) in rows:
+            try:
+                text = raw.decode("ascii") if raw is not None else ""
+                run_id = UUID(text)
+                if str(run_id) != text:
+                    raise ValueError("Run identity is not in canonical form")
+            except ValueError:
+                logger.warning(
+                    "Skipping an event log run with an invalid stored identity"
+                )
+            else:
+                run_ids.append(run_id)
+        return tuple(run_ids)
 
     def evidence(self, ref: str) -> JsonValue:
         with self._connect() as db:
@@ -4608,11 +4643,17 @@ class Ledger:
 
     @staticmethod
     def _read_evidence(db: sqlite3.Connection, ref: str) -> JsonValue:
-        row = db.execute("SELECT content FROM evidence WHERE ref=?", (ref,)).fetchone()
+        row = db.execute(
+            "SELECT CAST(content AS BLOB) FROM evidence WHERE ref=?", (ref,)
+        ).fetchone()
         if row is None:
             raise IntegrityFailure("Referenced evidence is missing")
-        content = json.loads(row[0])
-        if evidence_ref(content) != ref:
+        try:
+            content = json.loads(row[0].decode("utf-8"))
+            computed = evidence_ref(content)
+        except ValueError, TypeError, RecursionError:
+            raise IntegrityFailure("Evidence content is not valid JSON") from None
+        if computed != ref:
             raise IntegrityFailure("Evidence content does not match its reference")
         return content
 
@@ -4626,7 +4667,8 @@ class Ledger:
         self, db: sqlite3.Connection, run_id: UUID, *, through: int | None = None
     ) -> RunProjection:
         rows = db.execute(
-            "SELECT sequence, event_id, event FROM event_log WHERE run_id=? "
+            "SELECT CASE WHEN typeof(sequence)='integer' THEN sequence END, "
+            "CAST(event_id AS BLOB), CAST(event AS BLOB) FROM event_log WHERE run_id=? "
             "AND sequence <= COALESCE(?, sequence) ORDER BY sequence",
             (str(run_id), through),
         )
@@ -4634,24 +4676,23 @@ class Ledger:
         seen: dict[UUID, LedgerEvent] = {}
         for sequence, event_id, raw in rows:
             try:
-                committed = decode_ledger_event(raw)
+                committed = decode_ledger_event(raw.decode("utf-8"))
                 event = projection_event(committed)
-            except ValueError:
+                invalid_hash = isinstance(committed, LedgerEvent) and (
+                    self._hash(event.model_dump(mode="json")) != event.hash
+                )
+            except ValueError, TypeError, RecursionError:
                 raise IntegrityFailure("Event log contains an invalid record") from None
-            if (event.run_id, event.sequence, str(event.event_id)) != (
+            if (event.run_id, event.sequence, str(event.event_id).encode()) != (
                 run_id,
                 sequence,
                 event_id,
             ):
                 raise IntegrityFailure("Event log row disagrees with its contents")
-            body = event.model_dump(mode="json")
             if (
                 event.sequence != state.cursor + 1
                 or event.previous_hash != previous_hash
-                or (
-                    isinstance(committed, LedgerEvent)
-                    and self._hash(body) != event.hash
-                )
+                or invalid_hash
             ):
                 raise IntegrityFailure("Event log integrity check failed")
             if (
@@ -4694,7 +4735,13 @@ class Ledger:
             seen[event.event_id] = event
             for ref in event.evidence_refs:
                 self._read_evidence(db, ref)
-            state = apply(state, event)
+            # Only pure reduction belongs here, so storage errors remain fatal.
+            try:
+                state = apply(state, event)
+            except Exception:  # noqa: BLE001
+                raise IntegrityFailure(
+                    "Event cannot be applied to the verified history"
+                ) from None
         return state
 
     def rebuild(self, run_id: UUID) -> RunProjection:
@@ -4726,9 +4773,7 @@ class Ledger:
 
     def _rebuild(self, db: sqlite3.Connection, run_id: UUID) -> RunProjection:
         state = self._replay(db, run_id)
-        stored = db.execute(
-            "SELECT cursor, state FROM projections WHERE run_id=?", (str(run_id),)
-        ).fetchone()
+        stored = self._projection_row(db, run_id)
         if stored is not None:
             cursor, raw = stored
             if cursor > state.cursor:
@@ -4739,10 +4784,10 @@ class Ledger:
                 else self._replay(db, run_id, through=cursor)
             )
             version = db.execute(
-                "SELECT schema_version, outcome FROM projection_metadata WHERE run_id=?",
+                "SELECT CAST(outcome AS BLOB) FROM projection_metadata WHERE run_id=?",
                 (str(run_id),),
             ).fetchone()
-            if version is None or version[1] == "blocked":
+            if version is None or version[0] == b"blocked":
                 self._verify_unversioned_projection(raw, prefix)
             else:
                 try:
@@ -4765,7 +4810,7 @@ class Ledger:
     def _verify_unversioned_projection(raw: str, prefix: RunProjection) -> None:
         try:
             original = json.loads(raw)
-        except ValueError:
+        except ValueError, RecursionError:
             raise IntegrityFailure("Unversioned projection is unreadable") from None
         if not isinstance(original, dict):
             raise IntegrityFailure("Unversioned projection has an unsupported shape")
@@ -4791,8 +4836,6 @@ class Ledger:
     def require_projection_provenance(self, run_id: UUID) -> None:
         with self._connect() as db:
             db.execute("BEGIN")
-            stored = db.execute(
-                "SELECT cursor, state FROM projections WHERE run_id=?", (str(run_id),)
-            ).fetchone()
+            stored = self._projection_row(db, run_id)
             if stored is not None:
                 self._verify_projection_metadata(db, run_id, *stored)

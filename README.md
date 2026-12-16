@@ -126,7 +126,8 @@ An authorized release requires verified settlement and stopped workers. Recovery
 durable dispatch intents to reconcile interrupted effects with their adapters. It reuses
 verified results and pauses when the outcome remains unknown. Retries retain their
 committed reservation and next eligible time. A negative settlement expires based on
-when the adapter observed the outcome.
+when the adapter observed the outcome. Recovery isolates corrupt runs so unrelated
+runs can continue.
 
 ## Configure a target
 
