@@ -51,7 +51,10 @@ def test_cancelling_the_run_leaves_no_usable_grant_or_approval(tmp_path):
     run.services.retries.grant(run.id, spent.decision_id)
     answered = ask(run, "answered", DecisionType.INPUT)
     decide(run, answered, "CLARIFY", instructions="EUR")
-    run.services.cancel_run(run.id, "cancel:test")
+    cancelling = ask(run, "cancel", DecisionType.INPUT)
+    decide(run, cancelling, "CANCEL")
+    run.services.gate.consume(run.id, cancelling.decision_id)
+    run.services.cancel_run(run.id, cancelling.decision_id)
     assert run.status() == Status.CANCELLED
     assert run.ledger.state(run.id).grants[str(spent.decision_id)].revoked_at
     for item in (waiting, answered):

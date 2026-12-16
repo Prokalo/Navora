@@ -17,8 +17,7 @@ from pydantic import (
 
 from navora.config import ConfigModel, ConfigurationError, NonEmptyString, read_yaml
 from navora.contracts.state import Role
-from navora.ledger.redaction import redact
-from navora.ledger.store import canonical
+from navora.ledger.redaction import canonical, redact
 from navora.tools.contracts import ToolIdentity, ToolName
 
 Positive = Annotated[int, Field(strict=True, gt=0)]

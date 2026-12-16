@@ -16,6 +16,7 @@ from navora.contracts.execution import (
     SpecReadinessState,
     authorize_transition,
     classify,
+    integration_attempt_id,
     validate_lineage,
 )
 from navora.contracts.identity import (
@@ -518,6 +519,14 @@ def test_completed_status_alone_never_grants_readiness(ledger, run_id, intake):
         spec_id=child.spec_id,
     )
     assert child.ready_for_integration and not ledger.state(run_id).ready(child.spec_id)
+    integration_id = integration_attempt_id(run_id, root, "main", 1)
+    ledger.record(
+        run_id,
+        "integration.attempt_started",
+        str(integration_id),
+        {"attempt_id": integration_id, "base_commit": "main", "sequence": 1},
+        spec_id=root,
+    )
     with pytest.raises(ValueError, match="current ready attempt"):
         ledger.record(
             run_id,
@@ -527,6 +536,7 @@ def test_completed_status_alone_never_grants_readiness(ledger, run_id, intake):
                 "checkpoint": {
                     "parent_spec_id": root,
                     "base_commit": "main",
+                    "attempt_id": integration_id,
                     "integrated_commit": "x",
                     "evidence_refs": ["e"],
                     "children": [

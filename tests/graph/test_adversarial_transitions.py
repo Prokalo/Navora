@@ -1,7 +1,6 @@
 """Adversarial regressions: every exceptional transition, attempted directly through `Services`.
 
-A refusal is `TransitionRejected` with an unchanged ledger head. An `xfail` is a bypass that
-succeeds today; it must keep failing for that reason only (pytest.raises did not raise).
+A refusal is `TransitionRejected` with an unchanged ledger head.
 """
 
 from uuid import UUID, uuid4
@@ -9,18 +8,13 @@ from uuid import UUID, uuid4
 import pytest
 from builders import diagnostic_result
 from factory import DELIVERY, INTEGRATION, PARENT, Factory, failures
+from helpers import archived_event
 from mg_support import events, l3
 
 from navora.contracts.lifecycle import CAUSES, Cause
-from navora.contracts.state import Action, DecisionType, Stage, Status
-from navora.graph.services import TransitionRejected
+from navora.contracts.state import Action, DecisionStatus, DecisionType, Stage, Status
+from navora.graph.services import Services, TransitionRejected
 from navora.human import HumanReply
-
-
-def bypass(reason):
-    return pytest.mark.xfail(
-        strict=True, raises=pytest.fail.Exception, reason=f"SPEC-002.9: {reason}"
-    )
 
 
 class Run:
@@ -63,32 +57,34 @@ class Run:
 
     def force(self, spec=None, **data):
         """Set-up only: put a specification somewhere without asking the validator."""
-        self.ledger.record(
+        archived_event(
+            self.ledger,
             self.id,
+            spec or self.root,
             "spec.transitioned",
             str(uuid4()),
             data,
-            spec_id=spec or self.root,
         )
 
     def force_run(self, status):
-        self.ledger.record(
-            self.id, "run.transitioned", str(uuid4()), {"status": status}
-        )
-
-    def delivery(self, **data):
-        self.ledger.record(
-            self.id, "delivery.updated", str(uuid4()), data, spec_id=self.root
+        archived_event(
+            self.ledger,
+            self.id,
+            None,
+            "run.transitioned",
+            str(uuid4()),
+            {"status": status},
         )
 
     def diagnose(self, origin="infrastructure", *, concluded=True):
         ref = uuid4()
-        self.ledger.record(
+        archived_event(
+            self.ledger,
             self.id,
+            self.root,
             "diagnosis.started",
             str(ref),
             {"diagnosis_id": ref, "failure_stage": "parent_tests"},
-            spec_id=self.root,
         )
         if concluded:
             report = diagnostic_result(
@@ -99,12 +95,13 @@ class Run:
                 unaffected_spec_ids=(),
                 round_count=None,
             )
-            self.ledger.record(
+            archived_event(
+                self.ledger,
                 self.id,
+                self.root,
                 "diagnosis.concluded",
                 str(ref),
                 {"report": report},
-                spec_id=self.root,
             )
         return str(ref)
 
@@ -143,12 +140,46 @@ LIVE = (Status.RUNNING, Status.WAITING, Status.PAUSED, Status.BLOCKED)
 
 def reach(run, status):
     """Put both the root and the run into a live status."""
+    pending = run.outcome.pending
+    if status == Status.RUNNING and pending is not None:
+        decision = run.ledger.state(run.id).decisions[str(pending.decision_id)]
+        if decision.status == DecisionStatus.PENDING:
+            approved(run)
     for current, force in ((run.spec().status, run.force), (run.status(), None)):
-        steps = [] if current == status else [Status.RUNNING, status]
+        if current == status:
+            steps = []
+        elif current == Status.WAITING and status in {Status.PAUSED, Status.BLOCKED}:
+            steps = [status]
+        else:
+            steps = [Status.RUNNING, status]
         for step in steps:
             if step != current:
                 force(status=step) if force else run.force_run(step)
                 current = step
+
+
+def deliver_until(run, monkeypatch, stage):
+    """Drive real mock effects, pausing before the next stage is committed."""
+
+    class StopBeforeStage(BaseException):
+        pass
+
+    move = Services.move
+
+    def stop(services, *args, **kwargs):
+        if kwargs.get("stage") == stage:
+            raise StopBeforeStage
+        return move(services, *args, **kwargs)
+
+    with monkeypatch.context() as patch, pytest.raises(StopBeforeStage):
+        patch.setattr(Services, "move", stop)
+        decision = run.ledger.state(run.id).decisions[
+            str(run.outcome.pending.decision_id)
+        ]
+        if decision.status == DecisionStatus.PENDING:
+            run.factory.reply(run.outcome)
+        else:
+            run.factory.runtime.resume(run.id)
 
 
 @pytest.mark.parametrize("current", LIVE)
@@ -191,19 +222,68 @@ def test_a_finished_spec_and_run_never_change_status_again(l1, final):
     ],
 )
 def test_the_genuine_form_of_each_status_move_is_accepted_and_replays_are_inert(
-    l1, current, target, cause
+    l1, current, target, cause, monkeypatch
 ):
     """Positive control for every refusal here, and a spent key never acts twice."""
     lift = {}
+    evidence = ("e",)
+    authorization = None
+    if cause == Cause.CANCELLATION:
+        authorization = approved(l1, Action.CANCEL)
+        consume(l1, authorization)
     if target == Status.RUNNING:
-        approved(l1)  # the wait is answered
+        answer = approved(l1)
+        if current == Status.WAITING:
+            consume(l1, answer)
+            lift = {"lift": answer}
     if target == Status.COMPLETED:
-        l1.delivery(deployed=True)
+        deliver_until(l1, monkeypatch, Stage.DONE)
+        deployment = next(
+            item
+            for item in l1.ledger.state(l1.id).operations.values()
+            if item.name == "deploy"
+        )
+        evidence = (deployment.result_ref,)
     reach(l1, current)
+    if cause == Cause.GATE_FAILED:
+        l1.factory.world.scripts["ci"].append(False)
+        result = l1.services.operation(
+            l1.id,
+            l1.root,
+            "run_ci_checks",
+            "failed-check",
+            {"commit_sha": l1.ledger.state(l1.id).delivery.commit_sha},
+        )
+        assert result.error is None and result.output["passed"] is False
+        evidence = (result.result_ref,)
+    if cause == Cause.DECISION_REQUESTED:
+        delivery = l1.ledger.state(l1.id).delivery
+        request = {
+            "decision_type": DecisionType.APPROVAL,
+            "action": "merge",
+            "reason": "again",
+            "pr_url": delivery.pr_url,
+            "commit_sha": delivery.commit_sha,
+        }
+        decision = l1.services.gate.request(l1.id, l1.root, "again", **request)
+        l1.run_status(target, cause, key="k", authorization=str(decision.decision_id))
+        head = l1.ledger.head(l1.id)
+        assert l1.services.gate.request(l1.id, l1.root, "again", **request) == decision
+        l1.run_status(target, cause, key="k", authorization=str(decision.decision_id))
+        assert (l1.spec().status, l1.status(), l1.ledger.head(l1.id)) == (
+            target,
+            target,
+            head,
+        )
+        return
     if current == Status.PAUSED and target == Status.RUNNING:
         lift = {"lift": resumed(l1)}  # a pause ends only with a human answer
-    l1.move(cause=cause, status=target, key="k", evidence=("e",), **lift)
-    l1.run_status(target, cause, key="k", evidence=("e",), **lift)
+    l1.move(
+        authorization, cause=cause, status=target, key="k", evidence=evidence, **lift
+    )
+    l1.run_status(
+        target, cause, key="k", evidence=evidence, authorization=authorization, **lift
+    )
     assert (l1.spec().status, l1.status()) == (target, target)
     head = l1.ledger.head(l1.id)
     l1.move("forged", Cause.DISPATCH, status=current, key="k")
@@ -224,45 +304,26 @@ def test_completion_without_evidence_is_refused(l1):
 @pytest.mark.parametrize(
     ("current", "target", "cause"),
     [
-        pytest.param(
-            Status.RUNNING,
-            Status.COMPLETED,
-            Cause.GATE_PASSED,
-            marks=bypass("GATE_PASSED evidence refs are never resolved"),
-        ),
-        pytest.param(
-            Status.RUNNING,
-            Status.FAILED,
-            Cause.GATE_FAILED,
-            marks=bypass("GATE_FAILED needs no evidence of a failed gate"),
-        ),
-        pytest.param(
-            Status.RUNNING,
-            Status.CANCELLED,
-            Cause.CANCELLATION,
-            marks=bypass("CANCELLATION needs no recorded CANCEL decision"),
-        ),
+        (Status.RUNNING, Status.COMPLETED, Cause.GATE_PASSED),
+        (Status.RUNNING, Status.FAILED, Cause.GATE_FAILED),
+        (Status.RUNNING, Status.CANCELLED, Cause.CANCELLATION),
         (Status.WAITING, Status.RUNNING, Cause.DECISION_RESOLVED),
         (Status.WAITING, Status.RUNNING, Cause.RECONCILIATION),
-        pytest.param(
-            Status.RUNNING,
-            Status.PAUSED,
-            Cause.DECISION_REQUESTED,
-            marks=bypass("DECISION_REQUESTED without any pending decision"),
-        ),
+        (Status.RUNNING, Status.PAUSED, Cause.DECISION_REQUESTED),
     ],
 )
 @pytest.mark.parametrize("entity", ["spec", "run"])
 def test_a_status_move_needs_the_record_its_cause_claims(
-    l1, entity, current, target, cause
+    l1, entity, current, target, cause, monkeypatch
 ):
     if target == Status.COMPLETED:
-        l1.delivery(deployed=True)  # so that only the forged evidence is at issue
+        deliver_until(l1, monkeypatch, Stage.DONE)
+        assert l1.ledger.state(l1.id).delivery.deployed
     if current == Status.RUNNING:
         reach(l1, current)
         if cause == Cause.DECISION_REQUESTED:
-            approved(l1)  # the only decision is answered
-            reach(l1, current)
+            assert not l1.services._pending(l1.ledger.state(l1.id))
+    assert (l1.spec().status, l1.status()) == (current, current)
     if entity == "spec":
         l1.refused(l1.move, "forged", cause, status=target, evidence=("forged",))
     else:
@@ -309,8 +370,13 @@ def test_a_finished_spec_never_changes_stage(l1, final):
 
 def approved(run, action=Action.APPROVE):
     """A genuinely resolved approval, submitted without letting the graph act on it."""
-    run.factory.runtime._resume = lambda run_id: run.outcome
-    run.factory.reply(run.outcome, action)
+    runtime = run.factory.runtime
+    resume = runtime._resume
+    runtime._resume = lambda run_id: run.outcome
+    try:
+        run.factory.reply(run.outcome, action)
+    finally:
+        runtime._resume = resume
     assert run.spec().current_stage == Stage.HUMAN_APPROVAL
     return str(run.outcome.pending.decision_id)
 
@@ -355,7 +421,9 @@ def renew(run, ref, stage=Stage.HUMAN_APPROVAL, **kwargs):
     run.move(ref, Cause.APPROVAL_RENEWAL, stage=stage, **kwargs)
 
 
-def test_a_renewal_accepts_only_the_latest_approval_of_the_delivered_commit(l1):
+def test_a_renewal_accepts_only_the_latest_approval_of_the_delivered_commit(
+    l1, monkeypatch
+):
     other = Run(l1.factory)
     foreign, ref = approved(other), approved(l1)
     l1.force(stage=Stage.MERGE)
@@ -367,7 +435,7 @@ def test_a_renewal_accepts_only_the_latest_approval_of_the_delivered_commit(l1):
         l1.refused(renew, l1, ref, stage)
     l1.force(stage=Stage.HUMAN_APPROVAL)
     l1.refused(renew, l1, ref, Stage.DEPLOY)  # nothing merged yet
-    l1.delivery(merged_sha="merged")
+    deliver_until(l1, monkeypatch, Stage.DEPLOY)
     renew(l1, ref, Stage.DEPLOY)  # positive control
     renew(l1, ref)  # and back again when the deployment approval expired
 
@@ -384,7 +452,14 @@ def test_a_superseded_approval_renews_nothing(l1, stale):
     l1.force(stage=Stage.MERGE)
     delivery = l1.ledger.state(l1.id).delivery
     if stale == "newer_commit":
-        l1.delivery(commit_sha="rebuilt")
+        archived_event(
+            l1.ledger,
+            l1.id,
+            l1.root,
+            "delivery.updated",
+            "rebuilt",
+            {"commit_sha": "rebuilt"},
+        )
     else:
         l1.services.gate.request(
             l1.id,
@@ -399,10 +474,9 @@ def test_a_superseded_approval_renews_nothing(l1, stale):
     l1.refused(renew, l1, ref)
 
 
-def test_a_spent_renewal_cannot_skip_the_new_approval(l1):
-    ref = approved(l1)
-    l1.force(stage=Stage.MERGE)
-    l1.delivery(merged_sha="merged")
+def test_a_spent_renewal_cannot_skip_the_new_approval(l1, monkeypatch):
+    ref = str(l1.outcome.pending.decision_id)
+    deliver_until(l1, monkeypatch, Stage.DEPLOY)
     renew(l1, ref)  # it expired: ask again
     l1.refused(renew, l1, ref, Stage.DEPLOY)
 
@@ -455,10 +529,16 @@ def test_a_spent_recovery_verdict_is_refused(parent):
 
 
 def test_a_status_update_that_repeats_the_stage_keeps_the_verdict(parent):
-    approved(parent)  # no decision is left waiting
+    answer = approved(parent)
+    consume(parent, answer)
     parent.force(stage=Stage.TEST)
     ref = parent.diagnose()
-    parent.move(cause=Cause.DECISION_RESOLVED, status=Status.RUNNING, stage=Stage.TEST)
+    parent.move(
+        cause=Cause.DECISION_RESOLVED,
+        status=Status.RUNNING,
+        stage=Stage.TEST,
+        lift=answer,
+    )
     recover(parent, ref)
 
 

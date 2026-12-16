@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 import tool_harness as harness
 from factory import Factory
+from helpers import archived_event
 from tool_harness import Crash, Spy, read_tool, refused, run, write_tool
 
 from navora.config import ConfigurationError
@@ -274,12 +275,13 @@ def test_ac04_execution_must_belong_to_the_caller(rig, case):
 def test_ac04_diagnosis_of_another_specification_is_denied(rig):
     spy = Spy()
     diagnosis_id = str(uuid4())
-    rig.ledger.record(
+    archived_event(
+        rig.ledger,
         rig.run_id,
+        rig.child(),
         "diagnosis.started",
         diagnosis_id,
         {"diagnosis_id": diagnosis_id, "failure_stage": "integration"},
-        spec_id=rig.child(),
     )
     engine = rig.engine(read_tool(spy, requires_diagnosis=True))
     denied(run(engine, rig.context(diagnosis_id=diagnosis_id), "read_thing"), spy)
@@ -597,12 +599,13 @@ def test_ac06_nested_path_fields_are_checked(rig, model, name, value):
 @pytest.fixture
 def approval(rig):
     gate = HumanGate(rig.ledger, harness.policy(), Notifier(rig.ledger, MockTelegram()))
-    rig.ledger.record(
+    archived_event(
+        rig.ledger,
         rig.run_id,
+        rig.spec_id,
         "delivery.updated",
         "pr",
         {"pr_url": "pr/1", "commit_sha": "abc", "checks_passed": True},
-        spec_id=rig.spec_id,
     )
     decision = gate.request(
         rig.run_id,
@@ -706,12 +709,13 @@ def test_ac11_stale_or_mismatched_approval_denies(rig, clock, approval, case):
     elif case == "wrong_action":
         changes = {"approval_action": "deploy"}
     elif case in {"pr_changed", "checks_failed"}:
-        rig.ledger.record(
+        archived_event(
+            rig.ledger,
             rig.run_id,
+            rig.spec_id,
             "delivery.updated",
             case,
             {"pr_url": "pr/2"} if case == "pr_changed" else {"checks_passed": False},
-            spec_id=rig.spec_id,
         )
     elif case == "expired":
         clock.advance(86401)

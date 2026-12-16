@@ -19,7 +19,7 @@ from navora.policy import Policy
 OP = derive("side-effect")
 RESULT = "evidence:result-1"
 STEPS = (
-    ("tool.requested", {"name": "merge_pull_request", "replay_policy": "reconcile"}),
+    ("tool.requested", {"name": "push_branch", "replay_policy": "reconcile"}),
     ("tool.authorized", {}),
     ("tool.started", {"operation_attempt_id": None}),
     ("tool.validating", {}),

@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import Field
 
 from navora.config import NonEmptyString
+from navora.contracts.event_payloads import ContextManifest
 from navora.contracts.state import Record
 from navora.ledger.store import evidence_ref
 from navora.policy import ContextPolicy
@@ -41,20 +42,6 @@ class ContextItem(Record):
     relevant: bool = True
     group: str | None = None  # a tool call and its response travel together
     execution_id: UUID | None = None
-
-
-class ContextManifest(Record):
-    retained: tuple[str, ...]
-    removed: tuple[str, ...] = ()
-    offloaded: tuple[str, ...] = ()
-    tokens_before: int
-    tokens_after: int
-    capacity: int
-    output_reserve: int
-    utilization: float
-    warning: bool
-    quality_alert: bool
-    compaction_deferred: bool = False
 
 
 class BuiltContext(Record):

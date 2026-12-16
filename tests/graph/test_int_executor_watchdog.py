@@ -1,13 +1,25 @@
 """SPEC-002.7 RV12, RV13, RV14, RV19 on the tool executor: one watchdog per operation, soft decision."""
 
+from datetime import timedelta
+from uuid import uuid4
+
 import pytest
 import tool_harness as harness
+from helpers import archived_event
 from int_executor_support import Clock, spent, tuned, world
 from tool_harness import Crash, Done, Spy, read_tool, run, write_tool
 
+from navora.contracts.committed_events import (
+    CommittedEvent,
+    TimerRecorded,
+    WatchdogDecision,
+)
 from navora.contracts.execution import ToolStatus
+from navora.identifiers import derive
+from navora.ledger.store import Ledger
 from navora.tools.contracts import TransientFailure
-from navora.watchdog import OperationTimeout
+from navora.tools.engine import clear_controls
+from navora.watchdog import OperationTimeout, Watchdog
 
 
 @pytest.fixture
@@ -17,6 +29,133 @@ def rig(ledger, intake, tmp_path):
 
 def soft_decisions(rig):
     return [e.data for e in rig.events("watchdog.soft_decision")]
+
+
+@pytest.mark.parametrize(
+    ("downtime", "signal"),
+    [(120, "absolute_timeout"), (30, "inactivity_timeout"), (-1, "clock_uncertain")],
+)
+def test_restart_charges_downtime_before_tool_redispatch(rig, clock, downtime, signal):
+    spy = Spy()
+
+    def cut_power(point):
+        if point == "before_execution":
+            raise Crash
+
+    policy = tuned(soft=120)
+    engine, _ = world(rig, read_tool(spy), policy_=policy, crash=cut_power)
+    with pytest.raises(Crash):
+        run(engine, rig.context(), "read_thing")
+    (start,) = rig.events("execution.timer_started")
+    (dispatch,) = rig.events("tool.started")
+    assert start.sequence < dispatch.sequence
+    saved = TimerRecorded.model_validate(start.data)
+    assert (
+        saved.hard_deadline == saved.soft_deadline == clock.now + timedelta(seconds=120)
+    )
+
+    clock.advance(downtime)
+    clear_controls()
+    rig.ledger = Ledger(rig.ledger.path, clock=clock)
+    engine, _ = world(rig, read_tool(spy), clock=Clock(80_000), policy_=policy)
+    result = run(engine, rig.context(), "read_thing")
+
+    assert result.error.code == "deadline_exhausted"
+    assert not spy.calls
+    assert [item.data["signal"] for item in rig.events("execution.timeout")] == [signal]
+    assert rig.events("execution.timer_started") == [start]
+    assert spent(rig.ledger, rig.run_id, result.operation_id) == 0
+    assert rig.ledger.replay(rig.run_id) == rig.ledger.state(rig.run_id)
+
+
+def test_timer_write_requires_its_current_owner_and_anchor(rig, clock):
+    spy = Spy()
+    seen = []
+
+    def verified_progress(context, arguments):
+        context.progress("validated_tool_result")
+        seen.extend(rig.events("execution.timer_observed"))
+        return Done()
+
+    engine, _ = world(rig, read_tool(spy, handler=verified_progress))
+    result = run(engine, rig.context(), "read_thing")
+    assert result.status == ToolStatus.COMPLETED
+    first, progress = seen
+    payload = TimerRecorded.model_validate(progress.data)
+    assert progress.causation_id == first.event_id
+    assert payload.state.progress_events == 1 and payload.state.idle_seconds == 0
+    head = rig.ledger.head(rig.run_id)
+    with pytest.raises(ValueError, match="timer owner"):
+        rig.ledger.record(rig.run_id, progress.type, progress.key, progress.data)
+    with pytest.raises(ValueError, match="recorded operation"):
+        rig.ledger._record_timer(
+            rig.run_id,
+            payload.model_copy(update={"owner_id": uuid4()}),
+            spec_id=rig.spec_id,
+            operation_id=result.operation_id,
+        )
+    with pytest.raises(ValueError, match="accounting backwards"):
+        rig.ledger._record_timer(
+            rig.run_id,
+            payload.model_copy(
+                update={"observed_at": clock.now - timedelta(seconds=1)}
+            ),
+            spec_id=rig.spec_id,
+            operation_id=result.operation_id,
+            previous=progress.event_id,
+        )
+    assert rig.ledger.head(rig.run_id) == head
+
+
+@pytest.mark.parametrize(
+    ("native", "signals"),
+    [(True, ["inactivity_timeout", "absolute_timeout"]), (False, ["clock_uncertain"])],
+)
+def test_in_flight_operation_without_a_timer_requires_a_verified_clock_anchor(
+    rig, clock, monkeypatch, native, signals
+):
+    spy, policy = Spy(), tuned(soft=120)
+
+    def cut_power(point):
+        if point == "before_execution":
+            raise Crash
+
+    engine, tick = world(rig, read_tool(spy), policy_=policy, crash=cut_power)
+    with monkeypatch.context() as old:
+        old.setattr(
+            engine,
+            "_watch",
+            lambda *_: (Watchdog(policy.tools.timeouts.read_only, clock=tick), None),
+        )
+
+        def historical_start(run_id, operation, *_args, **_kwargs):
+            op = operation.operation_id
+            key = f"{op}:{operation.revision}"
+            data = {"operation_attempt_id": derive(op, "attempt", 1)}
+            if not native:
+                return archived_event(
+                    rig.ledger,
+                    run_id,
+                    operation.spec_id,
+                    "tool.started",
+                    key,
+                    data,
+                    operation_id=op,
+                )
+            return harness.historical_tool_start(rig.ledger, run_id, operation)
+
+        old.setattr(rig.ledger, "_record_tool_dispatch", historical_start)
+        with pytest.raises(Crash):
+            run(engine, rig.context(), "read_thing")
+    assert not rig.events("execution.timer_started")
+    clock.advance(120)
+    clear_controls()
+    rig.ledger = Ledger(rig.ledger.path, clock=clock)
+    engine, _ = world(rig, read_tool(spy), clock=Clock(80_000), policy_=policy)
+    assert run(engine, rig.context(), "read_thing").error.code == "deadline_exhausted"
+    assert not spy.calls
+    assert [item.data["signal"] for item in rig.events("execution.timeout")] == signals
+    assert rig.ledger.replay(rig.run_id) == rig.ledger.state(rig.run_id)
 
 
 def test_rv13_retries_never_reset_the_hard_deadline(rig):
@@ -242,6 +381,22 @@ def test_rv19_the_soft_decision_and_timeout_are_recorded_with_stable_keys(rig):
         and event.operation_id == result.operation_id
     )
     assert event.data["evidence"]["budgets_ok"] and event.data["evidence"]["safe"]
+    *_, dispatch = rig.events("tool.started")
+    with rig.ledger._connect() as db:
+        (raw,) = rig.ledger._find_row(db, rig.run_id, event.type, event.key)
+    wire = CommittedEvent.model_validate_json(raw)
+    assert isinstance(wire.payload, WatchdogDecision)
+    assert str(wire.operation_attempt_id) == dispatch.data["operation_attempt_id"]
+    assert wire.causation_id == dispatch.event_id
+    with pytest.raises(ValueError, match="recorded timer owner"):
+        rig.ledger.record(
+            rig.run_id,
+            event.type,
+            event.key,
+            event.data,
+            spec_id=event.spec_id,
+            operation_id=event.operation_id,
+        )
     classified = rig.events("retry.decided")
     assert [e.data["decision"]["route"] for e in classified] == ["runtime_retry"]
     assert rig.ledger.replay(rig.run_id) == rig.ledger.state(rig.run_id)

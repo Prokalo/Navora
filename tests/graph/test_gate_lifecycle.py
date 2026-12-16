@@ -1,18 +1,37 @@
 """VA-01/02/03/04/07/14: typed requests, the authorization lifecycle, one grant and one retry."""
 
+import sqlite3
+from contextlib import closing
 from threading import Barrier, BrokenBarrierError, Thread
+from uuid import uuid4
 
 import pytest
 from factory import Factory
 from mg_support import effects, l3, roles
-from test_adversarial_transitions import Run, approved
+from test_adversarial_transitions import Run, approved, deliver_until
 from test_gate_replies import reply_to
 from test_gate_transitions import ask, expire
 
 from navora import human
-from navora.contracts.state import Action, DecisionStatus, DecisionType, Role, Status
+from navora.contracts.execution import (
+    BudgetKind,
+    Charge,
+    HumanRetryGrant,
+    RetryReservation,
+)
+from navora.contracts.lifecycle import Cause, TransitionRejected
+from navora.contracts.state import (
+    Action,
+    DecisionStatus,
+    DecisionType,
+    Role,
+    Stage,
+    Status,
+)
 from navora.graph.models import ModelResponse
+from navora.graph.services import Services
 from navora.human import DecisionRejected, HumanGate, HumanReply, MockTelegram, Notifier
+from navora.identifiers import derive
 from navora.ledger.store import Ledger, PersistenceFailure
 
 # type -> (offered actions, a valid reply)
@@ -95,8 +114,12 @@ def test_an_action_the_request_does_not_offer_grants_nothing(run, name):
     assert status(run, decision) == human.GateStatus.PENDING
 
 
-def test_cancel_is_not_offered_to_an_approval_once_the_change_is_merged(run):
-    run.delivery(merged_sha="merged")
+def test_cancel_is_not_offered_to_an_approval_once_the_change_is_merged(
+    tmp_path, monkeypatch
+):
+    run = Run(Factory(tmp_path))
+    deliver_until(run, monkeypatch, Stage.DEPLOY)
+    assert run.ledger.state(run.id).delivery.merged_sha is not None
     decision = ask(run, "deploy approval")
     assert Action.CANCEL not in decision.available_actions
 
@@ -106,6 +129,27 @@ def test_cancelling_an_approval_cancels_without_delivering(tmp_path):
     done = factory.reply(factory.start(), Action.CANCEL)
     assert done.status == Status.CANCELLED
     assert not {"merge_pull_request", "deploy"} & set(effects(factory))
+
+
+def test_ps02_a_consumed_child_cancellation_cannot_cancel_the_root(tmp_path):
+    run = Run(l3(tmp_path))
+    child = run.factory.spec(run.outcome, "api").spec_id
+    request = ask(run, "child-cancel", DecisionType.INPUT, spec=child)
+    decide(run, request, Action.CANCEL)
+    run.services.gate.consume(run.id, request.decision_id)
+    writer = Ledger(run.ledger.path, clock=run.ledger.clock)
+    with closing(sqlite3.connect(writer.path)) as db:
+        before = tuple(db.iterdump())
+    data = {
+        "status": Status.CANCELLED,
+        "cause": Cause.CANCELLATION,
+        "authorization_ref": str(request.decision_id),
+    }
+    for tag, scope in (("run.transitioned", None), ("spec.transitioned", run.root)):
+        with pytest.raises(TransitionRejected, match="its consumed human decision"):
+            writer.record(run.id, tag, "wrong-cancellation-root", data, spec_id=scope)
+    with closing(sqlite3.connect(writer.path)) as db:
+        assert tuple(db.iterdump()) == before
 
 
 def test_cancelling_a_clarification_cancels_without_another_model_call(tmp_path):
@@ -131,6 +175,54 @@ def test_the_responding_chat_is_recorded_and_the_credential_is_not(run):
     )
 
 
+def test_ps27_raw_core_storage_redacts_reply_secrets_and_keeps_pins(tmp_path):
+    secret = "sk-navora-offline-fixture-secret"
+    factory = Factory(
+        tmp_path,
+        scripts={"builder:root": [ModelResponse(needs_input="Which currency?")]},
+    )
+    waiting = factory.start()
+    assert waiting.pending.type == "INPUT"
+    run_id = waiting.run_id
+    ledger = factory.runtime.ledger
+    pin = ledger.find(run_id, "config.pinned", "config")
+    runtime = factory.restart()
+    runtime.policy = runtime.policy.restrict(max_steps=5)
+    assert runtime.policy.version != pin.data["version"]
+    resumed = factory.reply(waiting, Action.CLARIFY, instructions=f"Use EUR. {secret}")
+    assert factory.finish(resumed).status == Status.COMPLETED
+
+    reopened = runtime.ledger
+    assert reopened.find(run_id, "config.pinned", "config") == pin
+    services = runtime.run_services(run_id)
+    assert services.policy.version == pin.data["version"]
+    assert services.engine.registry.pins == pin.data["tools"]
+    assert services.engine.registry.digest == pin.data["registry"]
+    with closing(sqlite3.connect(reopened.path)) as db:
+        for table in (
+            "event_log",
+            "evidence",
+            "projections",
+            "checkpoints",
+            "ledger_outbox",
+        ):
+            rows = db.execute(f"SELECT * FROM {table}").fetchall()
+            assert rows
+            raw = b"\n".join(
+                value if isinstance(value, bytes) else str(value).encode()
+                for row in rows
+                for value in row
+            )
+            assert b"mock-token" not in raw and secret.encode() not in raw
+        assert (
+            "[REDACTED]"
+            in db.execute(
+                "SELECT event FROM event_log WHERE json_extract(event, '$.event_type')='human.decided' "
+                "ORDER BY sequence LIMIT 1"
+            ).fetchone()[0]
+        )
+
+
 # VA-03: expiry, revocation, single use -------------------------------------------
 
 
@@ -144,6 +236,37 @@ def test_an_expired_answer_is_not_consumed_and_the_gate_asks_again(run):
     again = ask(run, "rework", DecisionType.INTERVENTION)
     assert again.decision_id != decision.decision_id
     assert again.status == DecisionStatus.PENDING
+
+
+def test_merge_expiry_between_eligibility_and_stage_write_halts_safely(
+    run, monkeypatch
+):
+    move = Services.move
+    checked = []
+
+    def expire_at_stage(services, run_id, spec_id, key, **change):
+        if change.get("stage") != Stage.MERGE:
+            return move(services, run_id, spec_id, key, **change)
+        decision = str(run.outcome.pending.decision_id)
+        binding = run.ledger.state(run.id).bindings[decision]
+        assert binding.consumed and run.ledger.clock() < binding.expires_at
+        with closing(sqlite3.connect(run.ledger.path)) as db:
+            before = tuple(db.iterdump())
+        run.ledger.clock = lambda: binding.expires_at
+        with pytest.raises(TransitionRejected, match="consumed approval") as refused:
+            move(services, run_id, spec_id, key, **change)
+        with closing(sqlite3.connect(run.ledger.path)) as db:
+            assert tuple(db.iterdump()) == before
+        checked.append(key)
+        raise refused.value
+
+    monkeypatch.setattr(Services, "move", expire_at_stage)
+    result = run.factory.reply(run.outcome)
+    assert checked and result.status == Status.BLOCKED
+    assert run.spec().current_stage == Stage.HUMAN_APPROVAL
+    reopened = run.factory.restart(clock=run.ledger.clock).resume(run.id)
+    assert reopened.status == Status.BLOCKED
+    assert run.factory.count("merge_pull_request") == run.factory.count("deploy") == 0
 
 
 def test_a_revoked_answer_is_not_consumed(run):
@@ -162,6 +285,37 @@ def test_a_consumed_answer_stays_consumed_and_replays_harmlessly(run):
     expire(run)
     run.services.gate.consume(run.id, decision.decision_id)
     assert status(run, decision) == human.GateStatus.CONSUMED
+
+
+def test_ps03_a_forged_consumption_key_cannot_burn_an_approval(run):
+    key = approved(run)
+    decision = run.ledger.state(run.id).decisions[key]
+    writer = Ledger(run.ledger.path, clock=run.ledger.clock)
+    forged_key = str(uuid4())
+    with closing(sqlite3.connect(writer.path)) as db:
+        original = tuple(db.iterdump())
+
+    with pytest.raises(ValueError, match="Consumption key must match the decision"):
+        writer.record(
+            run.id,
+            "human.consumed",
+            forged_key,
+            {"decision_id": decision.decision_id},
+            spec_id=decision.spec_id,
+        )
+
+    with closing(sqlite3.connect(writer.path)) as db:
+        assert tuple(db.iterdump()) == original
+    assert not writer.state(run.id).bindings[key].consumed
+    assert run.services.gate.consume(run.id, decision.decision_id) == decision
+    receipt = writer.find(run.id, "human.consumed", key)
+    assert receipt.event_id == derive(run.id, "human.consumed", key)
+    assert receipt.data["decision_id"] == key
+    assert writer.find(run.id, "human.consumed", forged_key) is None
+    head = writer.head(run.id)
+    assert run.services.gate.consume(run.id, decision.decision_id) == decision
+    assert writer.head(run.id) == head
+    assert writer.replay(run.id) == writer.state(run.id)
 
 
 # VA-07: one grant, N single-use retries ------------------------------------------
@@ -194,6 +348,55 @@ def test_a_decision_nobody_consumed_grants_nothing(run):
         run.services.retries.grant(run.id, decision.decision_id)
 
 
+def test_retry_grant_record_must_match_consumption_and_be_issued_once(run):
+    decision = granted(run, consume=False)
+    scope = ((BudgetKind.SPECIFICATION, run.root),)
+    # Re-recording the same exhaustion is idempotent before a grant changes capacity.
+    run.ledger._record_retry_exhaustion(run.id, "c", scope, run.services.policy)
+    before = run.ledger.state(run.id)
+    resolved = before.decisions[str(decision.decision_id)]
+    binding = before.bindings[str(decision.decision_id)]
+    grant_data = {
+        "spec_id": resolved.spec_id,
+        "grant_id": resolved.decision_id,
+        "decision_id": resolved.decision_id,
+        "approver": binding.responder,
+        "reason": resolved.instructions,
+        "granted_at": resolved.resolved_at,
+        "expires_at": binding.expires_at,
+        "granted": resolved.additional_retry_budget,
+    }
+
+    def append(key, data, **scope):
+        return run.ledger.record(
+            run.id,
+            "retry.granted",
+            key,
+            {"grant": HumanRetryGrant.model_validate(data)},
+            spec_id=run.root,
+            **scope,
+        )
+
+    with pytest.raises(ValueError, match="matching human decision, consumed once"):
+        append("uncharged", grant_data)
+    assert run.ledger.state(run.id) == before
+    run.services.gate.consume(run.id, decision.decision_id)
+    consumed = run.ledger.state(run.id)
+    with pytest.raises(ValueError, match="matching human decision"):
+        append(str(decision.decision_id), {**grant_data, "approver": "other-owner"})
+    with pytest.raises(
+        ValueError, match="scope is assigned from the recorded decision"
+    ):
+        append("attached-proof", grant_data, evidence=({"independent": True},))
+    assert run.ledger.state(run.id) == consumed
+    accepted = append(str(decision.decision_id), grant_data)
+    assert append(str(decision.decision_id), grant_data) == accepted
+    with pytest.raises(ValueError, match="consumed once"):
+        append("reissued", grant_data)
+    after = run.ledger.state(run.id)
+    assert len(after.grants) == 1 and after == run.ledger.replay(run.id)
+
+
 def test_one_grant_pays_for_one_retry(run):
     decision = granted(run)
     run.services.retries.grant(run.id, decision.decision_id)
@@ -222,6 +425,42 @@ def test_a_revoked_or_expired_grant_pays_for_nothing(run, how):
     else:
         expire(run)
     assert run.services.retries.reserve(run.id, "d", (run.root,)) is None
+
+
+@pytest.mark.parametrize("closed", ("revoked", "expired"))
+def test_ps06_a_stale_grant_claim_cannot_commit_after_another_writer_closes_it(
+    run, closed
+):
+    decision = granted(run)
+    grant = run.services.retries.grant(run.id, decision.decision_id)
+    now = run.ledger.clock()
+    writer = Ledger(run.ledger.path, clock=lambda: now)
+    projected = writer.state(run.id)
+    assert projected.grants[str(grant.grant_id)].usable(now)
+    key = "stale-reservation"
+    reservation = RetryReservation(
+        reservation_id=derive(run.id, "reservation", key),
+        round_key=key,
+        trigger_ref=key,
+        authorization_ref=f"grant:{grant.grant_id}",
+        created_at=now,
+        charges=(
+            Charge(scope_id=run.root, grant_id=grant.grant_id, expected_consumed=0),
+        ),
+    )
+    if closed == "revoked":
+        Ledger(run.ledger.path, clock=lambda: now)._invalidate_human(
+            run.id, decision.decision_id, run.root
+        )
+    else:
+        writer.clock = lambda: projected.bindings[str(decision.decision_id)].expires_at
+    with closing(sqlite3.connect(writer.path)) as db:
+        before = tuple(db.iterdump())
+    with pytest.raises(ValueError, match="active, unspent grant"):
+        writer.record(run.id, "retry.reserved", key, {"reservation": reservation})
+    with closing(sqlite3.connect(writer.path)) as db:
+        assert tuple(db.iterdump()) == before
+    assert writer.replay(run.id).grants[str(grant.grant_id)].used == 0
 
 
 # VA-04: one authoritative outcome ------------------------------------------------

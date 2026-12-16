@@ -7,11 +7,15 @@ from mg_support import events
 from ra_support import make_family, used
 
 from navora.contracts.budgets import ReworkOrigin
-from navora.contracts.state import Action, Status
+from navora.contracts.evidence import EvidenceError
+from navora.contracts.lifecycle import Cause
+from navora.contracts.state import Action, DecisionType, Status
 from navora.graph.master import MasterGraph
 from navora.graph.retry import RetryEngine
+from navora.human import HumanReply
 from navora.ledger.store import PersistenceFailure
 from navora.policy import Policy
+from navora.tools.engine import clear_controls
 
 CHILDREN = (child("db"), child("api", "db"), child("docs"))  # docs is independent
 # Three failed reviews outrun the two automatic specification retries of db.
@@ -71,6 +75,22 @@ def test_rv17_integration_resumes_only_once_every_child_is_valid_again(tmp_path)
     assert types.index("retry.granted") < min(types.index(t) for t in INTEGRATION_TYPES)
 
 
+def test_unverified_readiness_pauses_dependents_and_preserves_independent_work(
+    tmp_path, monkeypatch
+):
+    def unavailable(*_args):
+        raise EvidenceError("The recorded readiness proof is unavailable")
+
+    monkeypatch.setattr(MasterGraph, "_ready_evidence", unavailable)
+    factory = build(tmp_path)
+    paused = factory.start()
+    assert paused.status == Status.PAUSED
+    api = factory.spec(paused, "api")
+    assert not factory.state(paused).attempts_for(api.spec_id)
+    assert factory.spec(paused, "docs").status == Status.COMPLETED
+    assert not events(factory, paused, *INTEGRATION_TYPES)
+
+
 def test_rv17_delivery_is_refused_while_an_independent_child_is_not_ready(tmp_path):
     factory = build(tmp_path)
     waiting = factory.start()
@@ -85,6 +105,122 @@ def test_rv17_delivery_is_refused_while_an_independent_child_is_not_ready(tmp_pa
     done = factory.reply(waiting)
     assert done.status == Status.BLOCKED
     assert factory.count("merge_pull_request") == 0 and factory.count("deploy") == 0
+
+
+def test_restarted_quarantine_of_ready_child_blocks_only_dependents_and_integration(
+    tmp_path,
+):
+    factory = build(tmp_path)
+    waiting = factory.start()
+    run_id = waiting.run_id
+    run = factory.state(waiting)
+    db, api, docs = (
+        factory.spec(waiting, name).spec_id for name in ("db", "api", "docs")
+    )
+    operation = next(
+        op
+        for op in run.operations.values()
+        if op.kind == "tool" and op.spec_id == db and op.result_ref is not None
+    )
+    ledger = factory.runtime.ledger
+    ledger._record_control(
+        run_id,
+        "control.quarantined",
+        "operator-held-db-effect",
+        {"scope": str(operation.operation_id), "reason": "review verified result"},
+    )
+    clear_controls()
+    services = factory.restart().run_services(run_id)
+    assert services.state(run_id).ready(db)
+    assert services.engine.dispatch_held(run_id, api, None, api)
+    assert not services.engine.dispatch_held(run_id, docs, None, docs)
+    assert MasterGraph(services, None)._integrate(run_id, {}) == {"next": "children"}
+    assert services.ledger.replay(run_id) == services.state(run_id)
+
+
+@pytest.mark.parametrize("answer", [Action.RELEASE_QUARANTINE, Action.CANCEL])
+def test_runtime_reconciliation_uses_the_authorized_child_scope(tmp_path, answer):
+    factory = build(tmp_path)
+    waiting = factory.start()
+    run_id = waiting.run_id
+    run = factory.state(waiting)
+    root = run.run.root_spec_id
+    db = factory.spec(waiting, "db").spec_id
+    operation = next(
+        op
+        for op in run.operations.values()
+        if op.kind == "tool" and op.spec_id == db and op.result_ref is not None
+    )
+    runtime = factory.runtime
+    services = runtime.run_services(run_id)
+
+    def submit(decision, action):
+        services.gate.submit(
+            HumanReply(
+                decision_id=decision.decision_id,
+                project_id=run.run.project_id,
+                run_id=run_id,
+                spec_id=decision.spec_id,
+                actor="owner",
+                chat_id="chat",
+                token="mock-token",
+                action=action,
+                pr_url=decision.pr_url,
+                commit_sha=decision.commit_sha,
+            )
+        )
+
+    approval = run.decisions[str(waiting.pending.decision_id)]
+    submit(approval, Action.APPROVE)
+    services.gate.consume(run_id, approval.decision_id)
+    services.move(
+        run_id,
+        root,
+        "resume-root",
+        status=Status.RUNNING,
+        cause=Cause.DECISION_RESOLVED,
+        lift=str(approval.decision_id),
+    )
+    services.run_status(
+        run_id,
+        Status.RUNNING,
+        "resume-run",
+        cause=Cause.DECISION_RESOLVED,
+        lift=str(approval.decision_id),
+    )
+    services.run_status(
+        run_id,
+        Status.PAUSED,
+        "unresolved:control:test",
+        cause=Cause.RECONCILIATION,
+    )
+    ledger = runtime.ledger
+    ledger._record_control(
+        run_id,
+        "control.quarantined",
+        "child-effect",
+        {"scope": str(operation.operation_id), "reason": "review verified result"},
+    )
+    clear_controls()
+    runtime = factory.restart()
+    assert not runtime._lift_reconciliation_pause(run_id)
+    decision = next(
+        item
+        for item in ledger.state(run_id).decisions.values()
+        if item.decision_type == DecisionType.QUARANTINE_RELEASE
+    )
+    assert decision.spec_id == db
+    submit(decision, answer)
+    assert runtime._lift_reconciliation_pause(run_id) == (
+        answer == Action.RELEASE_QUARANTINE
+    )
+    state = ledger.state(run_id)
+    assert state.spec(db).status == Status.COMPLETED
+    assert state.spec(root).status == Status.RUNNING
+    assert state.run.status == (
+        Status.RUNNING if answer == Action.RELEASE_QUARANTINE else Status.PAUSED
+    )
+    assert ledger.replay(run_id) == state
 
 
 def test_rv17_integration_rework_charges_parent_and_affected_child_atomically(tmp_path):
@@ -145,3 +281,48 @@ def test_rv17_control_pauses_only_the_exhausted_scope(ledger, run_id, intake):
     assert not control.can_dispatch("a") and not control.can_dispatch("b")
     assert not control.can_integrate("parent")  # a paused child is never integrated
     assert ledger.replay(run_id) == ledger.state(run_id)
+
+
+def test_dispatch_transaction_rechecks_quarantine_of_a_competing_dependency(
+    tmp_path, monkeypatch
+):
+    from navora.contracts.lifecycle import TransitionRejected
+    from navora.ledger.store import Ledger
+
+    factory = build(tmp_path)
+    waiting = factory.start()
+    run_id = waiting.run_id
+    state = factory.state(waiting)
+    db, api, docs = (
+        factory.spec(waiting, name).spec_id for name in ("db", "api", "docs")
+    )
+    effect = next(op for op in state.operations.values() if op.spec_id == db)
+    services = factory.runtime.run_services(run_id)
+    original = Ledger._record_tool_dispatch
+
+    def hold_dependency(self, run_id, operation, tool, **fields):
+        if operation.spec_id == api:
+            peer = Ledger(self.path, clock=self.clock)
+            peer._record_control(
+                run_id,
+                "control.quarantined",
+                "hold-dependency-during-dispatch",
+                {"scope": str(effect.operation_id), "reason": "Verify dependency"},
+            )
+            before = peer.events(run_id)
+            with pytest.raises(TransitionRejected, match="dispatch scope is held"):
+                original(self, run_id, operation, tool, **fields)
+            assert peer.events(run_id) == before
+            raise TransitionRejected("dependency held")
+        return original(self, run_id, operation, tool, **fields)
+
+    monkeypatch.setattr(Ledger, "_record_tool_dispatch", hold_dependency)
+    args = {"commit_sha": "known-commit"}
+    baseline = factory.count("run_ci_checks")
+    with pytest.raises(TransitionRejected, match="dependency held"):
+        services.operation(run_id, api, "run_ci_checks", "race-dependent", args)
+    assert factory.count("run_ci_checks") == baseline
+    result = services.operation(run_id, docs, "run_ci_checks", "independent-docs", args)
+    assert result.error is None
+    assert factory.count("run_ci_checks") == baseline + 1
+    assert services.ledger.replay(run_id) == services.state(run_id)

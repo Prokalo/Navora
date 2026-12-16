@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 from dg_rig import COLLECTORS, RIG, origin, rig, rounds
 from factory import THREE, Factory
+from helpers import archived_event
 
 from navora.contracts.execution import ToolStatus
 from navora.contracts.state import ErrorCategory, ExecutionError, Role, Status
@@ -162,12 +163,13 @@ def test_diagnostic_rounds_and_specification_retries_are_distinct_budgets(
 def test_reentry_keeps_the_round_count_and_never_starts_a_fourth(tmp_path):
     r = rig(tmp_path)
     diagnosis = str(derive(r.run_id, "diagnosis", "resumed"))
-    r.services.record(
+    archived_event(
+        r.services.ledger,
         r.run_id,
+        r.root,
         "diagnosis.started",
         diagnosis,
         {"diagnosis_id": diagnosis, "failure_stage": "parent_tests"},
-        spec_id=r.root,
     )
     for number in (1, 2):  # a crash left two rounds recorded and no conclusion
         r.services.record(

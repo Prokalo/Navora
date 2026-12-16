@@ -4,6 +4,7 @@ from uuid import UUID
 
 import pytest
 from dg_rig import COLLECTORS, RIG, origin, rig, rounds
+from helpers import archived_event
 
 from navora.contracts.execution import ChildCommit
 from navora.contracts.state import Role
@@ -85,8 +86,14 @@ def test_a_recorded_merge_conflict_is_never_infrastructure(tmp_path):
         review__root=[True] * 3,
     )
     conflict = ops.MergeChildResult(merged=False).model_dump(mode="json")
-    r.services.ledger.record(
-        r.run_id, "context.warning", "merge", {}, evidence=(conflict,)
+    archived_event(
+        r.services.ledger,
+        r.run_id,
+        None,
+        "context.warning",
+        "merge",
+        {},
+        evidence=(conflict,),
     )
     ref = evidence_ref(conflict)
     report = r.run(failure={"evidence_refs": [ref]}, evidence_refs=(ref,))
@@ -151,19 +158,21 @@ def test_a_verdict_recorded_without_its_request_is_not_reused(tmp_path):
     r = rig(tmp_path, integrated=True)
     template = r.run(key="x", failure=None)  # an unresolved report to copy
     legacy = str(derive(r.run_id, "diagnosis", "legacy"))
-    r.services.record(
+    archived_event(
+        r.services.ledger,
         r.run_id,
+        r.root,
         "diagnosis.started",
         legacy,
         {"diagnosis_id": legacy, "failure_stage": "parent_tests"},  # before round 3
-        spec_id=r.root,
     )
-    r.services.record(
+    archived_event(
+        r.services.ledger,
         r.run_id,
+        r.root,
         "diagnosis.concluded",
         legacy,
         {"report": template.model_copy(update={"diagnosis_id": UUID(legacy)})},
-        spec_id=r.root,
     )
     with pytest.raises(ValueError, match="another failure"):
         r.run(key="legacy")

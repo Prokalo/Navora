@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TypedDict
 from uuid import UUID
 
+from langgraph._internal._constants import CONFIG_KEY_DURABILITY
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
@@ -343,7 +344,10 @@ class DiagnosticGraph:
                 "index": index,
                 "round": 0,
             },
-            {"recursion_limit": 100},
+            {
+                "recursion_limit": 100,
+                "configurable": {CONFIG_KEY_DURABILITY: "async"},
+            },
         )
         return state["report"]
 

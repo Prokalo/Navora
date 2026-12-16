@@ -109,7 +109,19 @@ def test_rv16_cancelling_leaves_recorded_attempts_untouched(ledger, run_id, inta
     control, _ = ledger_control(ledger, run_id)
     control.register("parent", status=Status.RUNNING)
     control.register("a", parent="parent", status=Status.RUNNING)
-    control.request("parent", Control.CANCEL, "operator", attempt_history=[str(a)])
+    control.request(
+        "parent",
+        Control.CANCEL,
+        "operator",
+        attempt_history=[
+            {
+                "attempt_id": attempt.attempt_id,
+                "number": attempt.number,
+                "status": attempt.status,
+            }
+            for attempt in attempts
+        ],
+    )
     after = ledger.events(run_id)
     assert after[: len(before)] == before  # appended to, never rewritten
     assert ledger.state(run_id).attempts_for(a) == attempts

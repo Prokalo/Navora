@@ -118,9 +118,17 @@ These pause or block instead of guessing:
 
 Still mocked or deferred: real models and SDK sandbox (phase 03), complexity scoring
 (04), parallel workers and real branch integration (05), GitHub, Greptile and CI (06),
-real Telegram (07). A handler that never returns is quarantined, not killed: its thread cannot be
-terminated until it runs in an isolated process (phase 03), and a quarantine is not remembered across a
-restart (SPEC-002.9). A quarantine is released only once its workers have stopped and its effect is verified (SPEC-002.8).
+real Telegram (07). A handler that ignores cancellation is quarantined. Terminating its
+thread requires the isolated process planned for phase 03.
+
+SPEC-002.9 restores scoped quarantine and attempt timers from the ledger after restart
+([closeout](docs/architecture/SPEC-002.9-CLOSEOUT.md)).
+An authorized release requires verified settlement and stopped workers. Recovery uses
+durable dispatch intents to reconcile interrupted effects with their adapters. It reuses
+verified results and pauses when the outcome remains unknown. Retries retain their
+committed reservation and next eligible time. A negative settlement expires based on
+when the adapter observed the outcome. Recovery isolates corrupt runs so unrelated
+runs can continue.
 
 ## Configure a target
 

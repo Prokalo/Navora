@@ -22,12 +22,20 @@ from uuid import UUID, uuid4
 from navora.backoff import Randomness
 from navora.config import ConfigurationError
 from navora.contracts.budgets import RetryBudgetState, ScopeKind, counter_key
+from navora.contracts.committed_events import (
+    OperationDispatchIntent,
+    OperationRecoveryRecorded,
+    OperationSettled,
+)
 from navora.contracts.execution import (
     BudgetKind,
     OperationRecord,
     ReplayPolicy,
+    RetryDecision,
+    Route,
     ToolStatus,
 )
+from navora.contracts.lifecycle import TransitionRejected
 from navora.contracts.state import (
     TERMINAL,
     Action,
@@ -38,6 +46,7 @@ from navora.contracts.state import (
     Role,
     Status,
 )
+from navora.control import Action as ControlAction
 from navora.control import ExecutionControl
 from navora.graph.attempts import (
     REASONS,
@@ -46,10 +55,13 @@ from navora.graph.attempts import (
 )
 from navora.graph.retry import RecoveryEvidence, RecoveryOutcome, RetryEngine
 from navora.graph.supervised import Context, Outcome, run_supervised, thread_control
+from navora.graph.timing import durable_watchdog
 from navora.identifiers import derive
+from navora.ledger.locks import maintenance_lock
 from navora.ledger.projection import BudgetExhausted, RunProjection
 from navora.ledger.redaction import REDACTED, redact
 from navora.ledger.store import (
+    DispatchSettlementRejected,
     Ledger,
     PersistenceFailure,
     canonical,
@@ -77,7 +89,7 @@ from navora.tools.contracts import (
     invalid_fields,
     survives_revocation,
 )
-from navora.watchdog import TIMEOUTS, OperationTimeout, Signal, Watchdog
+from navora.watchdog import TIMEOUTS, OperationTimeout, Signal
 
 logger = logging.getLogger(__name__)
 
@@ -104,14 +116,13 @@ _INTERRUPTED = {
 _NOT_DISPATCHED = {ToolStatus.REQUESTED, ToolStatus.AUTHORIZED, ToolStatus.RETRYING}
 
 # Execution controls by (ledger path, run), shared by every ToolEngine and AgentGraph of the process:
-# Runtime builds a fresh engine per call, so a per-engine control would forget a quarantine.
-# Process-local only: a quarantine is NOT durable and a restart forgets it (SPEC-002.9).
-_CONTROLS: dict[tuple[str, UUID], tuple[ExecutionControl, list]] = {}
+# Keep the worker handles shared while the authoritative quarantine comes from the ledger.
+_CONTROLS: dict[tuple[str, UUID], tuple[ExecutionControl, list, int]] = {}
 _CONTROLS_LOCK = threading.Lock()
 
 
 def clear_controls() -> None:
-    """Forget every shared control (tests only; it also forgets quarantines)."""
+    """Forget every process-local control for restart tests."""
     with _CONTROLS_LOCK:
         _CONTROLS.clear()
 
@@ -147,6 +158,15 @@ class ToolHold(RuntimeError):
         self.error, self.operation_id = result.error, result.operation_id
 
 
+class _DispatchDeadline(OperationTimeout):
+    """A timeout observed before the adapter entered."""
+
+
+class _DispatchDenied(Exception):
+    def __init__(self, error: ExecutionError):
+        self.error = error
+
+
 def hold(result: ToolResult) -> ToolResult:
     if result.error is not None and result.error.code in HOLDS:
         raise ToolHold(result)
@@ -177,6 +197,16 @@ _UNVERIFIABLE = _error(
     ErrorCategory.UNCERTAIN_SIDE_EFFECT,
     "reconciliation_denied",
     "No current authority to verify the effect",
+)
+_INCOMPLETE_STOP = _error(
+    ErrorCategory.UNCERTAIN_SIDE_EFFECT,
+    "quarantined",
+    "The stopped operation is contained until its effect is verified and release is authorized",
+)
+_STALE_PROOF = _error(
+    ErrorCategory.UNCERTAIN_SIDE_EFFECT,
+    "recovery_unproven",
+    "The dispatch no longer has a verified no-effect settlement",
 )
 
 
@@ -311,23 +341,44 @@ class ToolEngine:
         """The one execution control of a run on this ledger, shared by every engine of the process."""
         key = (str(self.ledger.path.resolve()), run_id)
         with _CONTROLS_LOCK:
+            head = self.ledger.head(run_id)
             if (entry := _CONTROLS.get(key)) is None:
-                # Control keys are process-local counters; the epoch keeps a restart from reusing one.
-                epoch = uuid4().hex[:8]
-                owner: list[ToolEngine] = [self]
+                owner = [self]
 
                 def record(kind: str, name: str, data: dict) -> None:
                     # The latest engine writes: an earlier one's ledger handle may be gone.
-                    owner[0].ledger.record(run_id, kind, f"{epoch}:{name}", data)
+                    owner[0].ledger._record_control(
+                        run_id, kind, f"control:{name}", data
+                    )
 
                 control = thread_control(
                     record,
                     grace_seconds=self.policy.factory.execution_control.cancellation_grace_seconds,
                     clock=lambda: owner[0].monotonic(),
+                    last_sequence=head,
                 )
-                entry = _CONTROLS[key] = (control, owner)
-            entry[1][0] = self
-            return entry[0]
+                entry = (control, owner, 0)
+            control, owner, cursor = entry
+            owner[0] = self
+            for fact in (
+                self.ledger._control_updates(run_id, cursor) if head > cursor else ()
+            ):
+                scope = str(fact.data["scope"])
+                if fact.type == "control.requested":
+                    control.restore_request(
+                        fact.key, scope, ControlAction(fact.data["action"])
+                    )
+                elif fact.type == "control.terminated":
+                    control.restore_termination(
+                        fact.key, fact.data["outcome"] != "unconfirmed"
+                    )
+                elif fact.type == "control.released":
+                    control.restore_release(scope)
+                else:
+                    control.restore_quarantine(scope, True)
+                head = max(head, fact.sequence)
+            _CONTROLS[key] = (control, owner, head)
+            return control
 
     def _matches_pin(self, run_id: UUID, version: str) -> bool:
         """A bound engine runs a run only under its pinned policy and pinned tool versions."""
@@ -345,15 +396,23 @@ class ToolEngine:
         if state.run is None:
             raise PersistenceFailure("Unknown run")
         operation_id = derive(context.run_id, "tool", operation_key)
-        if state.config_version is None or (
+        denial = None
+        if state.preclassification is not None:
+            denial = _deny(
+                "classification_required",
+                "Tool dispatch requires a classified specification",
+            )
+        elif state.config_version is None or (
             self.bound and not self._matches_pin(context.run_id, state.config_version)
         ):  # decision 4: nothing recorded, nothing run
+            denial = _UNPINNED if state.config_version is None else _MISMATCHED
+        if denial is not None:
             return ToolResult(
                 operation_id=operation_id,
                 call_id=call.call_id,
                 name=call.name,
                 status=ToolStatus.DENIED,
-                error=_UNPINNED if state.config_version is None else _MISMATCHED,
+                error=denial,
             )
         with self._claim(operation_id) as held:
             if not held:
@@ -374,7 +433,7 @@ class ToolEngine:
     def _claim(self, operation_id: UUID) -> Iterator[bool]:
         """One executor per operation. The OS releases the lock if its process dies."""
         path = f"{self.ledger.path}.{operation_id}.lock"
-        with open(path, "a") as handle:
+        with maintenance_lock(self.ledger.path), open(path, "a") as handle:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 held = (
@@ -395,7 +454,7 @@ class ToolEngine:
         arguments_ref = evidence_ref(call.arguments)
         operation = self._operation(context, operation_id)
         if operation is None:
-            self.ledger.record(
+            self.ledger._record_tool_fact(
                 context.run_id,
                 "tool.requested",
                 str(operation_id),
@@ -413,10 +472,9 @@ class ToolEngine:
                 },
                 spec_id=context.spec_id,
                 operation_id=operation_id,
-                causation_id=context.execution_id,
                 evidence=(call.arguments,),
             )
-            operation = self._operation(context, operation_id)
+            operation = self._known(context, operation_id)
             legacy = False
         else:
             request = self.ledger.find(
@@ -451,6 +509,17 @@ class ToolEngine:
             return self._refuse(
                 context, call, operation_id, denial
             )  # history and uncertainty stay as they are
+        assert tool is not None
+        if self.dispatch_held(
+            context.run_id, context.spec_id, context.execution_id, operation_id
+        ):
+            if operation.status in _INTERRUPTED and self._recover_quarantine(
+                context.run_id, operation
+            ):
+                return self._pause(context, operation_id, _INCOMPLETE_STOP)
+            return self._refuse(
+                context, call, operation_id, _CONTAINED, status=ToolStatus.PAUSED
+            )
         if operation.status in _TERMINAL:
             return self._result(context, operation_id, reused=True)
         if legacy and tool.replay_policy != ReplayPolicy.SAFE_READ:
@@ -459,19 +528,27 @@ class ToolEngine:
             return self._refuse(
                 context, call, operation_id, _LEGACY, status=ToolStatus.PAUSED
             )
-        if self._contained(context.run_id, operation_id):
-            # A worker may still be running: nothing is reconciled or dispatched in this process.
-            return self._refuse(
-                context, call, operation_id, _CONTAINED, status=ToolStatus.PAUSED
-            )
         resumed = self._known(context, operation_id).status == ToolStatus.RUNNING
-        if resumed:  # a dispatch the crash cut short is recovered as the same attempt
+        if resumed and (decision := self._classification(context.run_id, operation)):
+            resumed = False
+            if (
+                resolved := self._resume_classified(
+                    context, tool, call, operation, decision
+                )
+            ) is not None:
+                return resolved
+        elif resumed:  # a dispatch the crash cut short is recovered as the same attempt
             if (
                 recovered := self._recover(context, tool, call, operation_id)
             ) is not None:
                 return recovered
         elif (
             operation.status in _INTERRUPTED
+            and not (
+                operation.status == ToolStatus.RETRYING
+                and tool.replay_policy != ReplayPolicy.SAFE_READ
+                and self._settled(context.run_id, operation_id, operation.attempts)
+            )
             and (resolved := self._reconcile(context, tool, call, operation_id))
             is not None
         ):
@@ -576,6 +653,8 @@ class ToolEngine:
                 commit_sha=scope.get("commit_sha"),
                 approval_id=operation.approval_id,
             )
+            if self._recover_quarantine(run_id, operation):
+                return self._pause(context, operation_id, _INCOMPLETE_STOP).status
             tool = self._same_version(self.registry.get(operation.name), request)
             if recorded is None:
                 self._pause(context, operation_id, _LEGACY)
@@ -590,16 +669,14 @@ class ToolEngine:
                 # A dispatch cut short (no failure was decided) is redispatched as the SAME attempt
                 # (M5): it stays RUNNING so execute() recovers it in place, with no new attempt number
                 # or reservation. Anything else becomes RETRYING and is gated like a retry.
-                cut_short = (
-                    operation.status == ToolStatus.RUNNING
-                    and not self.ledger.find(
-                        run_id, "retry.decided", f"{operation_id}:{operation.attempts}"
-                    )
-                )
-                mutating = tool is None or tool.replay_policy != ReplayPolicy.SAFE_READ
+                cut_short = operation.status == ToolStatus.RUNNING
+                if cut_short and (decision := self._classification(run_id, operation)):
+                    self._resume_classified(context, tool, call, operation, decision)
+                    return self._known(context, operation_id).status
                 if (
                     cut_short
-                    and mutating
+                    and tool is not None
+                    and tool.replay_policy == ReplayPolicy.RECONCILE
                     and self._settled(run_id, operation_id, operation.attempts)
                 ):
                     return (
@@ -609,19 +686,6 @@ class ToolEngine:
                     context, tool, call, operation_id, in_place=cut_short
                 )
                 if cut_short and outcome is None:
-                    if mutating:
-                        # execute() reuses this verdict instead of asking the adapter again.
-                        self.ledger.record(
-                            run_id,
-                            "retry.recovery",
-                            self._next_verdict_key(
-                                run_id, operation_id, operation.attempts
-                            ),
-                            {
-                                "operation_id": str(operation_id),
-                                "outcome": "not_executed",
-                            },
-                        )
                     return (
                         ToolStatus.RETRYING
                     )  # cleared to redispatch; nothing is recorded yet
@@ -636,6 +700,31 @@ class ToolEngine:
             and ":redispatch:" in item.key
             for item in self.ledger.events(run_id)
         )
+
+    def _classification(
+        self, run_id: UUID, operation: OperationRecord
+    ) -> RetryDecision | None:
+        event = self.ledger.find(
+            run_id, "retry.decided", f"{operation.operation_id}:{operation.attempts}"
+        )
+        return RetryDecision.model_validate(event.data["decision"]) if event else None
+
+    def _resume_classified(
+        self, context, tool, call, operation, decision: RetryDecision
+    ):
+        """Recover a committed failure route before entering the ordinary retry gate."""
+        op = operation.operation_id
+        if decision.route not in (Route.RUNTIME_RETRY, Route.RECONCILE):
+            return self._pause(context, op, _INCOMPLETE_STOP)
+        if tool.replay_policy != ReplayPolicy.SAFE_READ and not self._settled(
+            context.run_id, op, operation.attempts
+        ):
+            return self._reconcile(context, tool, call, op)
+        error = _error(decision.category, "transient", decision.reason)
+        if tool.replay_policy == ReplayPolicy.NEVER:
+            return self._finish(context, op, "tool.failed", error)
+        self._advance(context, op, "tool.retrying", {"error": error})
+        return None
 
     def _verdict_key(self, run_id, operation_id, attempt) -> str:
         """Names the NOT_EXECUTED verdicts for this attempt and redispatch count: a redispatch makes them stale."""
@@ -655,11 +744,17 @@ class ToolEngine:
         An old verdict says nothing about a request that was still in flight when it was given, so a
         stale one is ignored: the adapter is asked again, and anything short of NOT_EXECUTED pauses.
         """
+        intent, verdict = self.ledger._latest_tool_effects(run_id, operation_id)
+        if intent is not None:
+            return (
+                isinstance(intent.payload, OperationDispatchIntent)
+                and intent.payload.attempt_ordinal == attempt
+                and self.ledger._fresh_no_effect(
+                    self.ledger.state(run_id), intent, verdict, self.ledger.clock()
+                )
+            )
         verdicts = self._verdicts(run_id, operation_id, attempt)
-        if not verdicts:
-            return False
-        age = (self.ledger.clock() - verdicts[-1].timestamp).total_seconds()
-        return age <= self.policy.factory.execution_control.settlement_seconds
+        return bool(verdicts and self.ledger._has_verified_settlement(verdicts[-1]))
 
     def _next_verdict_key(self, run_id, operation_id, attempt) -> str:
         base = self._verdict_key(run_id, operation_id, attempt)
@@ -707,9 +802,13 @@ class ToolEngine:
         handler = self.registry.bindings[tool.name, tool.version].handler
         # One watchdog for the whole operation: a retry never resets the hard deadline (WD18).
         watchdog, report = self._watch(context, tool, operation_id)
-        retry_after = None
+        if resumed and tool.replay_policy != ReplayPolicy.SAFE_READ:
+            # Reconciliation established that the prior physical dispatch did not take effect.
+            watchdog.new_dispatch()
         control = self.control_for(context.run_id)
-        parent = self._operation_scope(control, context.run_id, operation_id)
+        parent = self._dispatch_scope(
+            control, context.run_id, context.spec_id, context.execution_id, operation_id
+        )
 
         def cancelled() -> (
             bool
@@ -720,10 +819,13 @@ class ToolEngine:
             error = _error(ErrorCategory.TRANSIENT_FAILURE, code, REASONS[code])
             return self._finish(context, operation_id, "tool.failed", error)
 
-        def classified(error: ExecutionError) -> None:
+        def classified(error: ExecutionError, retry_after: float | None = None) -> None:
             attempts = self._known(context, operation_id).attempts
             self.retry.audit(
-                context.run_id, f"{operation_id}:{attempts}", self.retry.decide(error)
+                context.run_id,
+                f"{operation_id}:{attempts}",
+                self.retry.decide(error),
+                retry_after=retry_after,
             )
 
         def timed_out() -> bool:
@@ -731,9 +833,10 @@ class ToolEngine:
 
         def stamp() -> None:
             """Elapsed time when an attempt fails, so a restart before the retry is scheduled keeps it."""
+            watchdog.checkpoint()
             key = f"{operation_id}:{self._known(context, operation_id).attempts}:end"
             if self.ledger.find(context.run_id, "execution.progress", key) is None:
-                self.ledger.record(
+                self.ledger._record_tool_fact(
                     context.run_id,
                     "execution.progress",
                     key,
@@ -773,7 +876,6 @@ class ToolEngine:
                     sleep=self.sleep,
                     clock=self.monotonic,
                     randomness=self.randomness,
-                    retry_after=retry_after,
                 )
                 if gate.reason == "cancelled":
                     return self._reject(
@@ -793,37 +895,111 @@ class ToolEngine:
                 if resumed:  # still RUNNING: only a retrying operation can be denied
                     self._advance(context, operation_id, "tool.retrying")
                 return self._reject(context, tool, call, operation_id, denial)
-            if resumed:
-                attempt_id = operation.operation_attempt_id
-            else:
-                attempt_id = derive(operation_id, "attempt", operation.attempts + 1)
-                self._advance(
+            signals = watchdog.poll()
+            if operation.attempts:
+                signals = report(signals, interrupt=False)
+            if TIMEOUTS & set(signals):
+                watchdog.checkpoint()
+                if operation.attempts:
+                    return stopped("deadline_exhausted")
+                return self._reject(
                     context,
+                    tool,
+                    call,
                     operation_id,
-                    "tool.started",
-                    {"operation_attempt_id": attempt_id},
+                    _deny("deadline_exhausted", REASONS["deadline_exhausted"]),
                 )
+            if (
+                operation.attempts
+                and tool.replay_policy != ReplayPolicy.SAFE_READ
+                and not self._settled(context.run_id, operation_id, operation.attempts)
+            ):
+                if (
+                    result := self._reconcile(
+                        context, tool, call, operation_id, in_place=resumed
+                    )
+                ) is not None:
+                    return result
+                operation = self._known(context, operation_id)
+                if denial := self._authorize(context, tool, arguments, operation_id):
+                    if resumed:
+                        self._advance(context, operation_id, "tool.retrying")
+                    return self._reject(context, tool, call, operation_id, denial)
+            watchdog.checkpoint()
+            predecessor = operation
+            try:
+                intent = self.ledger._record_tool_dispatch(
+                    context.run_id,
+                    operation,
+                    tool,
+                    redispatch=(
+                        self._redispatches(context.run_id, operation_id) + 1
+                        if resumed
+                        else None
+                    ),
+                )
+            except DispatchSettlementRejected:
+                return self._pause(context, operation_id, _STALE_PROOF)
             resumed = False
             self.crash("before_execution")
-            attempt = self._known(context, operation_id).attempts
+            operation = self._known(context, operation_id)
+            attempt, attempt_id = operation.attempts, operation.operation_attempt_id
+            dispatch_id = (
+                intent.event_id if intent.type == "operation.dispatch_intent" else None
+            )
+            observed_at = None
 
-            def work(ctx: Context, attempt_id=attempt_id):
+            def work(
+                ctx: Context,
+                attempt_id=attempt_id,
+                intent=intent,
+                predecessor=predecessor,
+            ):
+                nonlocal observed_at
+
                 def guarded(milestone: str = "progress") -> None:
                     with (
                         ctx.guard()
                     ):  # serialized with the supervisor; refused once abandoned
-                        report(watchdog.progress(milestone), interrupt=True)
+                        before = watchdog.state.progress_events
+                        signals = watchdog.progress(milestone)
+                        if watchdog.state.progress_events != before:
+                            watchdog.checkpoint()
+                        report(signals, interrupt=True)
 
-                return handler(
-                    replace(
-                        context,
-                        operation_id=operation_id,
-                        operation_attempt_id=attempt_id,
-                        progress=guarded,
-                        cancel=ctx.token,
-                    ),
-                    arguments,
+                invocation = replace(
+                    context,
+                    operation_id=operation_id,
+                    operation_attempt_id=attempt_id,
+                    dispatch_id=intent.event_id,
+                    progress=guarded,
+                    cancel=ctx.token,
                 )
+                with ctx.guard():
+                    signals = watchdog.poll(admission=True)
+                    while True:
+                        if signals:
+                            signals = report(signals, interrupt=False)
+                            if expired := TIMEOUTS & set(signals):
+                                raise _DispatchDeadline(min(expired))
+                        if denial := self._authorize(
+                            context, tool, arguments, operation_id
+                        ):
+                            raise _DispatchDenied(denial)
+                        if not self.ledger._admit_tool_dispatch(
+                            intent, predecessor, tool
+                        ):
+                            raise _DispatchDenied(_CONTAINED)
+                        signals = watchdog.poll(admission=True)
+                        if expired := TIMEOUTS & set(signals):
+                            raise _DispatchDeadline(min(expired))
+                        if not signals:
+                            break
+                    ctx.enter()
+                try:
+                    return handler(invocation, arguments)
+                finally:
+                    observed_at = self.ledger.clock()
 
             try:
                 supervised = run_supervised(
@@ -854,6 +1030,9 @@ class ToolEngine:
                     stamp()
                     return self._cancelled(context, tool, arguments, call, operation_id)
                 if supervised.outcome == Outcome.TIMEOUT:
+                    if not supervised.entered:
+                        stamp()
+                        return stopped("deadline_exhausted")
                     raise OperationTimeout(Signal(supervised.reason))
                 output = supervised.value
                 # A read that overran is discarded; a mutation that returned has a known outcome.
@@ -862,14 +1041,35 @@ class ToolEngine:
                     interrupt=tool.replay_policy == ReplayPolicy.SAFE_READ,
                 )
                 self.crash("after_effect")
+            except _DispatchDeadline as timeout:
+                report((timeout.signal,), interrupt=False)
+                stamp()
+                return stopped("deadline_exhausted")
+            except _DispatchDenied as denied:
+                if denied.error == _CONTAINED:
+                    return self._pause(context, operation_id, _CONTAINED)
+                self._advance(context, operation_id, "tool.retrying")
+                return self._reject(context, tool, call, operation_id, denied.error)
+            except DispatchSettlementRejected:
+                return self._pause(context, operation_id, _STALE_PROOF)
             except (TransientFailure, OperationTimeout) as failure:
+                if isinstance(failure, TransientFailure):
+                    self._record_settlement(
+                        context,
+                        tool,
+                        operation_id,
+                        "no_effect",
+                        "handler",
+                        dispatch_id=dispatch_id,
+                        observed_at=observed_at,
+                    )
                 stamp()
                 error = _error(
                     ErrorCategory.TRANSIENT_FAILURE,
                     "transient",
                     "The operation failed transiently",
                 )
-                classified(error)
+                classified(error, getattr(failure, "retry_after", None))
                 if (
                     isinstance(failure, OperationTimeout)
                     and tool.replay_policy != ReplayPolicy.SAFE_READ
@@ -880,7 +1080,6 @@ class ToolEngine:
                         return resolved
                     continue
                 attempts = self._known(context, operation_id).attempts
-                retry_after = getattr(failure, "retry_after", None)
                 if (
                     attempts >= attempts_allowed
                     or tool.replay_policy == ReplayPolicy.NEVER
@@ -918,26 +1117,55 @@ class ToolEngine:
                 ) is not None:
                     return resolved
                 continue
-            return self._complete(context, tool, operation_id, output)
+            return self._complete(
+                context, tool, operation_id, output, dispatch_id, observed_at
+            )
 
-    def _operation_scope(
-        self, control: ExecutionControl, run_id: UUID, operation_id: UUID
+    def _dispatch_scope(
+        self,
+        control: ExecutionControl,
+        run_id: UUID,
+        spec_id: UUID,
+        execution_id: UUID | None = None,
+        operation_id: UUID | None = None,
     ) -> str:
-        """The run and the operation own the scopes of their attempts, so cancelling either reaches a handler."""
+        """Connect handlers to their run, ancestor specifications and invocation."""
+        specs = self.ledger.state(run_id).specs
+        lineage = [str(spec_id)]
+        spec = specs.get(str(spec_id))
+        while spec is not None and spec.parent_spec_id is not None:
+            lineage.append(str(spec.parent_spec_id))
+            spec = specs.get(str(spec.parent_spec_id))
+        scopes = [
+            f"run:{run_id}",
+            *reversed(lineage),
+            *(
+                str(scope)
+                for scope in (execution_id, operation_id)
+                if scope is not None
+            ),
+        ]
         with _CONTROLS_LOCK:
-            for name, parent in (
-                (f"run:{run_id}", None),
-                (str(operation_id), f"run:{run_id}"),
-            ):
+            parent = None
+            for name in scopes:
                 try:
                     control.token(name)
                 except KeyError:
                     control.register(name, parent=parent, status=Status.RUNNING)
-        return str(operation_id)
+                parent = name
+        return scopes[-1]
 
     def _idle(self, run_id: UUID, operation_id: UUID) -> bool:
+        control = self.control_for(run_id)
         try:
-            return self.control_for(run_id).idle(str(operation_id))
+            if control.quarantined(str(operation_id)):
+                operation = self.ledger.state(run_id).operations.get(str(operation_id))
+                if operation is None or operation.spec_id is None:
+                    return False
+                self._dispatch_scope(
+                    control, run_id, operation.spec_id, operation_id=operation_id
+                )
+            return control.idle(str(operation_id))
         except KeyError:
             return False
 
@@ -965,7 +1193,14 @@ class ToolEngine:
 
         A worker that may still act, or an effect the adapter cannot verify, keeps it closed.
         """
-        if not self.release_authorized(run_id, authorization) or not self._idle(
+        if not self.release_authorized(run_id, authorization):
+            return False
+        state = self.ledger.state(run_id)
+        if state.bindings[
+            authorization
+        ].action != self.ledger.quarantine_release_action(
+            run_id, str(operation_id)
+        ) or not self._idle(
             run_id, operation_id
         ):
             return False
@@ -988,13 +1223,86 @@ class ToolEngine:
         }:
             return False
         control.settle_below(str(operation_id), "verified by reconciliation")
-        return control.release(str(operation_id), authorization)
+        try:
+            return control.release(str(operation_id), authorization)
+        except TransitionRejected:
+            return False
 
     def _contained(self, run_id: UUID, operation_id: UUID) -> bool:
-        try:
-            return self.control_for(run_id).quarantined(str(operation_id))
-        except KeyError:
-            return False
+        return self.control_for(run_id).quarantined(str(operation_id))
+
+    @staticmethod
+    def _operation_held(control: ExecutionControl, operation: OperationRecord) -> bool:
+        scope = str(operation.operation_id)
+        return control.blocked(scope) or (
+            operation.status in _INTERRUPTED
+            and control.blocked(f"{scope}:{operation.attempts}")
+        )
+
+    def _recover_quarantine(self, run_id: UUID, operation: OperationRecord) -> bool:
+        control = self.control_for(run_id)
+        return self._operation_held(control, operation) and (
+            self.ledger._recover_tool_quarantine(run_id, operation)
+            or (
+                operation.status == ToolStatus.RUNNING
+                and control.quarantined(str(operation.operation_id))
+            )
+        )
+
+    def held_specs(self, run_id: UUID) -> set[UUID]:
+        state = self.ledger.state(run_id)
+        control = self.control_for(run_id)
+        return {
+            spec.spec_id
+            for spec in state.specs.values()
+            if control.blocked(str(spec.spec_id))
+        } | {
+            operation.spec_id
+            for operation in state.operations.values()
+            if operation.spec_id is not None
+            and self._operation_held(control, operation)
+        }
+
+    def dispatch_held(
+        self, run_id: UUID, spec_id: UUID, execution_id: UUID | None, operation_id: UUID
+    ) -> bool:
+        control = self.control_for(run_id)
+        if any(
+            control.blocked(str(scope))
+            for scope in (f"run:{run_id}", execution_id, operation_id)
+        ):
+            return True
+        state = self.ledger.state(run_id)
+        operation = state.operations.get(str(operation_id))
+        if operation is not None and self._operation_held(control, operation):
+            return True
+        scopes = [spec_id]
+        for scope in scopes:
+            spec = state.specs.get(str(scope))
+            if control.blocked(str(scope)) or (
+                scope != spec_id
+                and spec is not None
+                and spec.status == Status.CANCELLED
+            ):
+                return True
+            child = state.child_specs.get(str(scope))
+            if child:
+                for dependency in child.dependency_ids:
+                    if dependency not in scopes:
+                        scopes.append(dependency)
+                    if any(
+                        operation.spec_id == dependency
+                        and self._operation_held(control, operation)
+                        for operation in state.operations.values()
+                    ):
+                        return True
+            if (
+                spec is not None
+                and spec.parent_spec_id is not None
+                and spec.parent_spec_id not in scopes
+            ):
+                scopes.append(spec.parent_spec_id)
+        return False
 
     def _quarantine(
         self, context, tool, operation_id, scope, reason, classified
@@ -1076,7 +1384,9 @@ class ToolEngine:
         if outcome == RecoveryOutcome.REUSE_RESULT:
             return self._result(context, operation_id)
         if outcome == RecoveryOutcome.RECONCILE_FIRST and mutating:
-            if self._settled(context.run_id, operation_id, attempt):
+            if tool.replay_policy == ReplayPolicy.RECONCILE and self._settled(
+                context.run_id, operation_id, attempt
+            ):
                 pass  # settle() recently proved nothing took effect since the last dispatch
             elif (
                 resolved := self._reconcile(
@@ -1105,23 +1415,24 @@ class ToolEngine:
                     kind, "recovery_exhausted", "Too many recoveries of one attempt"
                 ),
             )
-        self.ledger.record(
-            context.run_id,
-            "retry.recovery",
-            f"{operation_id}:{attempt}:redispatch:{count + 1}",
-            {"operation_id": operation_id, "outcome": "redispatch_same_attempt"},
-        )
         return None
 
     def _watch(self, context, tool: ToolDefinition, operation_id):
         attempts = self._known(context, operation_id).attempts
-        watchdog = Watchdog(
+        watchdog = durable_watchdog(
+            self.ledger,
+            context.run_id,
+            context.spec_id,
+            operation_id,
             getattr(self.policy.tools.timeouts, tool.timeout_class),
             clock=self.monotonic,
             notifications=self.policy.notifications,
-            restored=restore_watchdog(
+            legacy=lambda: restore_watchdog(
                 self.ledger, context.run_id, operation_id, attempts
             ),
+            operation_id=operation_id,
+            tool=tool,
+            execution_id=context.execution_id,
         )
         seen: set[tuple[Signal, int]] = (
             set()
@@ -1139,7 +1450,7 @@ class ToolEngine:
 
         def soft_decision() -> tuple[Signal, ...]:
             decision = watchdog.evaluate_soft(budgets_ok(), safe())
-            self.ledger.record(
+            self.ledger._record_watchdog(
                 context.run_id,
                 "watchdog.soft_decision",
                 f"{operation_id}:soft",
@@ -1151,6 +1462,7 @@ class ToolEngine:
                 spec_id=context.spec_id,
                 operation_id=operation_id,
             )
+            watchdog.checkpoint()
             return watchdog.poll()  # a denial latches a timeout
 
         def report(signals, *, interrupt: bool) -> tuple[Signal, ...]:
@@ -1166,7 +1478,7 @@ class ToolEngine:
                 if (signal, cycle) in seen:
                     continue
                 seen.add((signal, cycle))
-                self.ledger.record(
+                self.ledger._record_watchdog(
                     context.run_id,
                     "execution.timeout" if timed_out else "execution.warning",
                     f"{operation_id}:{attempt}:{signal}:{watchdog.state.active_seconds:.3f}",
@@ -1227,7 +1539,9 @@ class ToolEngine:
             return False
         return watchdog.snapshot().active_seconds < watchdog.timeout.absolute_seconds
 
-    def _complete(self, context, tool, operation_id, output) -> ToolResult:
+    def _complete(
+        self, context, tool, operation_id, output, dispatch_id, observed_at
+    ) -> ToolResult:
         self._advance(context, operation_id, "tool.validating")
         try:
             content = _sanitized(tool, output)
@@ -1239,6 +1553,15 @@ class ToolEngine:
             )
             if tool.replay_policy == ReplayPolicy.SAFE_READ:
                 return self._finish(context, operation_id, "tool.failed", error)
+            self._record_settlement(
+                context,
+                tool,
+                operation_id,
+                "unknown",
+                "handler",
+                dispatch_id=dispatch_id,
+                observed_at=observed_at,
+            )
             return self._pause(
                 context,
                 operation_id,
@@ -1248,6 +1571,20 @@ class ToolEngine:
                     "Effect unverified: invalid output",
                 ),
             )
+        self._record_settlement(
+            context,
+            tool,
+            operation_id,
+            "completed",
+            "handler",
+            content,
+            dispatch_id=dispatch_id,
+            observed_at=observed_at,
+        )
+        return self._commit_result(context, operation_id, content)
+
+    def _commit_result(self, context, operation_id, content) -> ToolResult:
+        self.crash("after_settlement")
         self._advance(
             context,
             operation_id,
@@ -1257,6 +1594,47 @@ class ToolEngine:
         )
         self.crash("after_result")
         return self._result(context, operation_id)
+
+    def _record_settlement(
+        self,
+        context,
+        tool,
+        operation_id,
+        outcome,
+        source,
+        content=None,
+        *,
+        dispatch_id,
+        observed_at,
+    ):
+        if dispatch_id is not None:
+            result_ref = evidence_ref(content) if outcome == "completed" else None
+            self.ledger._record_tool_settlement(
+                context.run_id,
+                operation_id,
+                OperationSettled(
+                    dispatch_event_id=dispatch_id,
+                    adapter_version=tool.version,
+                    outcome=outcome,
+                    source=source,
+                    result_ref=result_ref,
+                    observed_at=observed_at,
+                ),
+                evidence=(content,) if result_ref is not None else (),
+            )
+            return
+        if outcome == "no_effect":
+            attempt = self._known(context, operation_id).attempts
+            self.ledger._record_operation_recovery(
+                context.run_id,
+                self._next_verdict_key(context.run_id, operation_id, attempt),
+                OperationRecoveryRecorded(
+                    operation_id=operation_id,
+                    ordinal=attempt,
+                    outcome="not_executed",
+                    observed_at=observed_at,
+                ),
+            )
 
     def _reconcile(
         self, context, tool, call, operation_id, *, in_place: bool = False
@@ -1272,6 +1650,23 @@ class ToolEngine:
             and self._known(context, operation_id).status != ToolStatus.RECONCILING
         ):
             self._advance(context, operation_id, "tool.reconciling")
+        intent, settlement = self.ledger._latest_tool_effects(
+            context.run_id, operation_id
+        )
+        if (
+            intent is not None
+            and settlement is not None
+            and isinstance(settlement.payload, OperationSettled)
+            and settlement.payload.dispatch_event_id == intent.event_id
+            and settlement.payload.result_ref is not None
+        ):
+            if in_place:
+                self._advance(context, operation_id, "tool.validating")
+            return self._commit_result(
+                context,
+                operation_id,
+                self.ledger.evidence(settlement.payload.result_ref),
+            )
         if tool is not None and tool.replay_policy == ReplayPolicy.SAFE_READ:
             if not in_place:
                 self._advance(context, operation_id, "tool.retrying")
@@ -1284,22 +1679,40 @@ class ToolEngine:
             if tool is not None
             else None
         )
+        observed_at = None
         if reconcile is not None and tool.replay_policy != ReplayPolicy.NEVER:
+            operation = self._known(context, operation_id)
             try:
                 outcome = reconcile(
                     replace(
                         context,
                         operation_id=operation_id,
-                        operation_attempt_id=self._operation(
-                            context, operation_id
-                        ).operation_attempt_id,
+                        operation_attempt_id=operation.operation_attempt_id,
+                        dispatch_id=(
+                            intent.event_id
+                            if intent is not None
+                            else self.ledger._legacy_dispatch_id(
+                                context.run_id, operation
+                            )
+                        ),
                     ),
                     tool.parse_input(call.arguments),
                 )
             # An adapter failure leaves the effect unverified.
             except Exception:  # noqa: BLE001
                 outcome = None
+            finally:
+                observed_at = self.ledger.clock()
         if outcome is NOT_EXECUTED:
+            self._record_settlement(
+                context,
+                tool,
+                operation_id,
+                "no_effect",
+                "reconciler",
+                dispatch_id=intent.event_id if intent is not None else None,
+                observed_at=observed_at,
+            )
             if not in_place:
                 self._advance(context, operation_id, "tool.retrying")
             return None
@@ -1311,14 +1724,27 @@ class ToolEngine:
             else:
                 if in_place:  # RUNNING reaches COMPLETED only through validation
                     self._advance(context, operation_id, "tool.validating")
-                self._advance(
+                self._record_settlement(
                     context,
+                    tool,
                     operation_id,
-                    "tool.completed",
-                    {"result_ref": evidence_ref(content)},
-                    (content,),
+                    "completed",
+                    "reconciler",
+                    content,
+                    dispatch_id=intent.event_id if intent is not None else None,
+                    observed_at=observed_at,
                 )
-                return self._result(context, operation_id)
+                return self._commit_result(context, operation_id, content)
+        if intent is not None and tool is not None:
+            self._record_settlement(
+                context,
+                tool,
+                operation_id,
+                "unknown",
+                "reconciler",
+                dispatch_id=intent.event_id if intent is not None else None,
+                observed_at=observed_at,
+            )
         return self._finish(
             context,
             operation_id,
@@ -1540,13 +1966,23 @@ class ToolEngine:
     def _advance(
         self, context, operation_id, event_type, data=None, evidence=()
     ) -> None:
-        operation = self._operation(context, operation_id)
+        operation = self._known(context, operation_id)
         if operation.operation_attempt_id is not None:
             data = {
                 "operation_attempt_id": operation.operation_attempt_id,
                 **(data or {}),
             }
-        self.ledger.record(
+        if event_type == "tool.completed":
+            self.ledger._record_tool_result(
+                context.run_id,
+                f"{operation_id}:{operation.revision}",
+                data or {},
+                spec_id=context.spec_id,
+                operation_id=operation_id,
+                evidence=evidence,
+            )
+            return
+        self.ledger._record_tool_fact(
             context.run_id,
             event_type,
             f"{operation_id}:{operation.revision}",
@@ -1566,7 +2002,7 @@ class ToolEngine:
         status = self._operation(context, operation_id).status
         if status == ToolStatus.PAUSED:
             return self._result(context, operation_id)
-        if status == ToolStatus.VALIDATING:
+        if status in {ToolStatus.VALIDATING, ToolStatus.RETRYING}:
             self._advance(context, operation_id, "tool.reconciling")
         return self._finish(context, operation_id, "tool.paused", error)
 
@@ -1583,12 +2019,8 @@ class ToolEngine:
             and tool.requires_approval
             and approval in self.ledger.state(context.run_id).bindings
         ):
-            self.ledger.record(
-                context.run_id,
-                "human.invalidated",
-                approval,
-                {"decision_id": approval},
-                spec_id=context.spec_id,
+            self.ledger._invalidate_human(
+                context.run_id, UUID(approval), context.spec_id
             )
         return self._refuse(context, call, operation_id, error)
 
@@ -1601,12 +2033,10 @@ class ToolEngine:
         status: ToolStatus = ToolStatus.DENIED,
     ) -> ToolResult:
         """Turn a caller away from a recorded operation without rewriting what happened to it."""
-        self.ledger.record(
+        self.ledger._record_tool_access_denial(
             context.run_id,
-            "tool.access_denied",
             f"{operation_id}:{uuid4()}",
-            {"actor": context.actor, "error": error},
-            spec_id=context.spec_id,
+            {"actor": context.actor, "error": error, "caller_spec_id": context.spec_id},
             operation_id=operation_id,
         )
         return ToolResult(

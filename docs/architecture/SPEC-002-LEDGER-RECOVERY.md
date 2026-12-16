@@ -33,9 +33,31 @@ apart: it verifies each log and does not write the state of one that fails.
 
 4. Start the host process and call `Runtime.recover()` as usual.
 
-Step 3 checks the hash chain and every committed evidence item of a run before it
-writes that run's state. Only the `projections` table changes. Events, evidence and
-LangGraph checkpoints are not modified. Running it again changes nothing.
+Step 3 checks the hash chain, committed evidence and the old projection against
+the verified prefix it claims. It records database schema version 1 and
+projection schema version 1, including the verified cursor and hashes, in one
+SQLite transaction. Events, evidence and LangGraph checkpoints retain their
+existing bytes. Running migration again preserves verified state. If a storage
+write fails, the version and all projection changes roll back.
+
+## Projection rebuild checks
+
+Replay reads event rows and attached evidence from one SQLite snapshot. It
+checks the row's run, sequence and event ID against the event envelope before
+applying the event. Rebuild verifies the same history under the transaction that
+writes the replacement projection. If the stored projection cursor is ahead of
+the verified log, rebuild leaves it in place and reports a failure. Restore a
+trusted backup when events are missing.
+
+Recovery can rebuild a missing projection or a stale projection that matches a
+verified prefix. A divergent projection or unknown unversioned shape requires
+operator review. The migration understands the archived SPEC-002.1 format and
+the later unversioned projection format.
+Unreadable event, evidence, or projection records block the affected run.
+Recovery and migration continue for unrelated runs. A database write failure
+rolls back the migration transaction.
+Recovery logs a warning for an unreadable run identifier and leaves its rows
+untouched because they cannot be assigned a per-run outcome.
 
 ## If step 3 fails
 
@@ -293,8 +315,9 @@ question is asked again rather than answered with the previous reply.
 - A hold is keyed by the number of authorizations spent so far, so a replay is one incident
   and a hold after an authorized resume is another. A question asked again after an answer
   is a new request. Both leave the first occurrence's key unchanged.
-- A clarified agent invocation keeps the active time its earlier questions used
-  (`execution.progress` now carries `task_id`); the wait for the answer costs none.
+- A clarified agent invocation keeps the cumulative active time from the last saved task
+  timers. Each earlier sample already includes prior invocations. Waiting for the answer
+  costs none.
   Limit: step and token budgets are still per invocation.
 
 ## Authorized lift of a pause (SPEC-002.8 VA-21, O-29)
@@ -325,11 +348,15 @@ a budget or interruption closed the attempt.
 
 A release is denied while any worker under the operation is alive or the adapter cannot verify
 its effect (`ToolEngine.release`), and the request is asked again. An idle quarantined operation may
-now be settled. `control.released` records the decision.
+now be settled. The release request binds the exact operation and quarantine receipt.
+`control.released` consumes that authority once in the ledger transaction. Restart restores
+quarantine from the ledger, while the current process tracks its worker handles. If a
+process exits before an interrupt finishes, recovery records a quarantine for the exact
+operation linked to its stop request. The same scoped release requires verified settlement
+and clears the related attempt hold.
 
-`ToolEngine.release` requires a consumed RELEASE_QUARANTINE decision that has released nothing.
 Limits: a diagnosis that exhausts its model retries, and a stuck model call, offer nothing and
-stay paused. Quarantine is process-local until SPEC-002.9.
+stay paused.
 
 ## Cancellation propagation (SPEC-002.8 VA-09)
 
@@ -348,10 +375,127 @@ and dependents are withdrawn there), and an L2 specification is researched and p
 Unused delivery approvals are revoked. The work is held PAUSED when there is no budget, the
 change is already merged, or an L3 root is revised (impact cannot be established).
 
-## Open authorization risks
+## SPEC-002.9 delivery and Foundation compatibility
 
-None of these was shown reachable from agent output, tool results or a resumed checkpoint.
-Cases marked (test) are strict xfails in `tests/graph/test_adversarial_transitions.py`.
+New events use the canonical wire format, including writes that follow a
+verified legacy history. Legacy event and evidence rows remain readable and
+retain their original bytes and hashes. Runtime intake creates the run and pins
+its policy and tools together.
+
+New Core pull request, check, merge, and deployment updates require the
+corresponding scoped adapter receipts in the ledger transaction. Each update
+links its evidence producers and uses the latest required receipt as the cause.
+Replay keeps historical delivery records and verifies a historical adapter
+receipt before using it to continue a recorded operation.
+
+Run and specification transitions resolve lifecycle and authorization rules in
+that same writer transaction. An approval wait opens with a current consumed
+approval for the matching pull request and commit. The wait lift and the move
+to MERGE cite the recorded consumption. If the approval expires between
+eligibility and the MERGE write, the write is refused and the run halts.
+
+Foundation checks its adopted archive digest when reading publications. A direct
+read reports invalid history for that run. A destination-wide pending delivery
+scan logs the affected run and continues serving verified publications from
+other runs in the database.
+An adopted run's verified canonical checkpoint still reserves its identities
+when its archive is damaged. Independent checkpoints can continue to save.
+
+## SPEC-002.9 graph checkpoint recovery
+
+Runtime accepts and pins the intake before classification. An unclassified run
+has a typed preclassification projection and can record a human clarification
+or cancellation. Tool dispatch requires a classified specification.
+
+The master graph waits for each synchronous Saver write. The ledger commits
+the prepare first, the Saver commits the checkpoint, and the runtime reads
+that checkpoint back before committing the link. Prepare and link records bind
+the thread, namespace, safe state, ledger prefix and required evidence. The
+Saver persists only the validated scheduler and boundary metadata. On
+restart, an exact unlinked save is linked under the run lock. A missing linked
+save is restored from its verified snapshot evidence. Node results stored as
+pending writes are replayed through the ledger's settled receipts. Pending
+interrupts retain their scheduler identifiers and the exact recorded human
+request. The Saver discards task paths for these hints.
+
+Stop execution and back up the full SQLite database before migration. Run
+`rebuild_projections(ledger)` under its exclusive maintenance lock. For each
+still-active legacy run with a supported pending gate, call
+`runtime.adopt_legacy_checkpoint(run_id)` with the configured Runtime. Adoption
+reconstructs the pending approval or integration retry gate from verified
+ledger facts and saves a new linked checkpoint. The legacy Saver rows retain
+their original bytes. A legacy boundary without enough evidence stays blocked
+for operator review. Resume only after reconciliation verifies the checkpoint.
+
+Runtime recovery and dispatch hold a shared maintenance lock on the resolved
+database path. Recover and resume share the exclusive run lock. To roll back,
+stop the processes and restore the pre-upgrade SQLite backup, including the
+matching ledger and Saver state. Run reconciliation before effects resume.
+
+### Execution timers
+
+Agent invocations, individual model dispatches and tool operations commit
+`execution.timer_started` before dispatch and append linked observations of active time,
+inactivity, verified progress and the soft deadline decision. Model retries bind their timer to
+the retry reservation and keep the invocation's hard limit. Resume charges elapsed UTC time
+since the last observation, excluding overlapping committed quarantine and authorized human
+wait intervals once. Live execution also accounts for monotonic elapsed time. An older
+in-flight operation needs a native start fact to anchor its first timer. Missing or backwards
+clock evidence and expired deadlines block redispatch. A heartbeat establishes neither
+verified progress nor an effect's outcome.
+
+On restart, a committed containment request blocks its scope while its termination is
+unconfirmed. The run, ancestor specification and invocation scopes govern each handler.
+A held prerequisite blocks dependent dispatch and parent integration. A quarantine stays
+in force until the exact release is committed, including when a process exits during the
+stop or release.
+
+### Dispatch and retry recovery
+
+An allowed retry plan records its UTC eligibility time and the original delay.
+Recovery waits out the remaining delay and uses the reservation already recorded for
+that attempt. Backoff counts toward the hard deadline. The portion of downtime
+covered by the scheduled delay is excluded from inactivity.
+
+Tool dispatch commits `operation.dispatch_intent` with its logical attempt, timer,
+adapter version and any retry reservation or human authorization. If the intent
+transaction rolls back, a reserved retry can still claim its original attempt. Once
+the intent commits, recovery treats it as potentially executed. Each physical
+dispatch has a different identity which the tool adapter receives.
+
+At worker entry, model calls recheck the invocation and call timers and the
+invocation's current controls. Tool calls recheck their timer and current
+authority and read the claimed intent, durable controls and preceding settlement
+in one SQLite snapshot. This snapshot closes before the adapter runs. An expired
+negative proof at worker entry pauses the operation without invoking the handler.
+
+If the process exits after committing `retry.decided` while the operation is
+still running, recovery applies the recorded decision and verifies the previous
+effect where required. A classified failure that permits a retry must pass the
+reservation and backoff gate before a new attempt starts. The classification
+keeps the provider's valid Retry-After floor available even if the process exits
+after the retry reservation and before the plan commits. A classified terminal
+model error is restored without another provider call.
+
+`operation.settled` records the adapter's outcome and observation time against
+the exact dispatch.
+Recovery can finish a completed operation from its validated evidence even if the
+process exited before `tool.completed`. A new dispatch makes earlier negative
+settlement stale. The freshness bound runs from the observation time. A historical
+negative verdict without this time, an expired observation, or uncertain clock
+ordering requires a fresh adapter observation or a hold. Unknown outcomes stay
+paused for reconciliation.
+
+The specification graph verifies review and runner evidence before recording an
+attempt's completion or readiness. These receipts link to the scoped result
+events and commit only at the cursor that authorized the outcome. Dependent
+children recheck prerequisite evidence before dispatch.
+
+## Authorization gaps recorded at the SPEC-002.8 closeout
+
+The SPEC-002.8 closeout found no route to these gaps from agent output,
+tool results or a resumed checkpoint. It recorded some as strict xfails in
+`tests/graph/test_adversarial_transitions.py`.
 
 Through `Services.move` / `run_status`, so trusted in-process code only:
 

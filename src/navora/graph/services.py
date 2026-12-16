@@ -11,7 +11,6 @@ from navora.contracts.agent import (
     AgentInput,
     AgentResult,
     BuilderInput,
-    FailureOrigin,
     OrchestratorInput,
     PlannerInput,
     ResearcherInput,
@@ -26,17 +25,10 @@ from navora.contracts.execution import (
 )
 from navora.contracts.handoffs import InvocationBinding
 from navora.contracts.identity import ExecutionIdentity
-from navora.contracts.lifecycle import (
-    Cause,
-    Entity,
-    TransitionIntent,
-    TransitionRejected,
-    validate_transition,
-)
+from navora.contracts.lifecycle import Cause, TransitionRejected  # noqa: F401
 from navora.contracts.state import (
     TERMINAL,
     Action,
-    DecisionStatus,
     DecisionType,
     ErrorCategory,
     Role,
@@ -47,22 +39,12 @@ from navora.graph.agent import AgentGraph
 from navora.graph.retry import RetryEngine
 from navora.human import HumanGate, Notifier
 from navora.identifiers import derive
+from navora.ledger.authority import pending_decision, recovery_verdict
 from navora.ledger.projection import RunProjection, dropped_children
 from navora.ledger.store import Ledger
 from navora.policy import Policy
 from navora.tools.contracts import Actor, ToolCall, ToolContext, ToolResult
 from navora.tools.engine import ToolEngine, hold
-
-# The answers that release a paused scope: each asks the human to let work go on.
-LIFTING = frozenset(
-    {
-        Action.RESUME,
-        Action.RELEASE_QUARANTINE,
-        Action.RETURN_TO_BUILDER,
-        Action.REVISE_AND_REPLAN,
-        Action.CLARIFY,
-    }
-)
 
 
 @dataclass
@@ -330,7 +312,7 @@ class Services:
         evidence: tuple[str, ...] = (),
         lift: str | None = None,
     ):
-        """Record a change after `validate_transition`; the event keeps its cause and authority."""
+        """Record a change with its cause and transactional authority."""
         state = self.state(run_id).spec(spec_id)
         if self.ledger.find(
             run_id, "spec.transitioned", f"{spec_id}:{key}"
@@ -338,9 +320,6 @@ class Services:
             (stage and stage != state.current_stage)
             or (status and status != state.status)
         ):
-            self._authorize(
-                run_id, state, stage, status, cause, authorization, evidence, lift
-            )
             self.record(
                 run_id,
                 "spec.transitioned",
@@ -357,211 +336,7 @@ class Services:
                 spec_id=spec_id,
             )
 
-    def _authorize(
-        self, run_id, state, stage, status, cause, authorization, evidence, lift=None
-    ):
-        run = self.state(run_id)
-        reservation = next(
-            (
-                item
-                for item in run.reservations.values()
-                if authorization and str(item.reservation_id) == authorization
-            ),
-            None,
-        )
-        if reservation is not None and not self._spendable(
-            run_id, run, reservation, state.spec_id, stage, status, cause
-        ):
-            reservation = None
-        # Only the latest approval of the delivered commit counts.
-        approval = next(
-            (
-                item
-                for item in reversed(run.decisions.values())
-                if item.spec_id == state.spec_id
-                and item.decision_type == DecisionType.APPROVAL
-            ),
-            None,
-        )
-        binding = run.bindings.get(str(approval.decision_id)) if approval else None
-        if approval and (
-            binding is None
-            or binding.action != "merge"
-            or (approval.commit_sha, approval.pr_url)
-            != (run.delivery.commit_sha, run.delivery.pr_url)
-        ):
-            approval = None
-        revoked = False
-        if approval:
-            ref, events = str(approval.decision_id), self.ledger.events(run_id)
-            # A revoked approval opens no MERGE, but may still be renewed.
-            revoked = any(
-                event.type == "human.invalidated" and event.data["decision_id"] == ref
-                for event in events
-            )
-            # Once it has asked again, only the new approval counts.
-            if any(
-                event.type == "spec.transitioned"
-                and event.data.get("authorization_ref") == ref
-                and event.data.get("stage") == Stage.HUMAN_APPROVAL
-                for event in events
-            ):
-                approval = None
-        try:
-            validate_transition(
-                TransitionIntent(
-                    entity=Entity.SPEC,
-                    entity_id=state.spec_id,
-                    previous_status=state.status,
-                    next_status=status or state.status,
-                    previous_stage=state.current_stage if stage else None,
-                    next_stage=stage,
-                    cause=cause,
-                    authorization_ref=authorization,
-                    evidence_refs=evidence,
-                ),
-                spec=state,
-                readiness=run.readiness.get(str(state.spec_id)),
-                reservation=reservation,
-                approval=approval,
-                consumed=binding is not None and binding.consumed and not revoked,
-                lift_authorized=self._lifts(run_id, run, state.spec_id, lift),
-                resumed=self._resumed_since_moved(run_id, run, state.spec_id),
-                merged=run.delivery.merged_sha is not None,
-                deployed=run.delivery.deployed,
-                pending=self._pending(run, state.spec_id),
-                revised=any(
-                    item.spec_id == state.spec_id
-                    and item.selected_action == Action.REVISE_AND_REPLAN
-                    and run.bindings[str(item.decision_id)].consumed
-                    for item in run.decisions.values()
-                ),
-                recovery=(
-                    self.recovery(run_id, state.spec_id)
-                    if cause == Cause.RUNTIME_RECOVERY
-                    else None
-                ),
-            )
-        except ValueError as error:
-            raise TransitionRejected(str(error)) from None
-
-    def _spendable(
-        self, run_id, run, reservation, spec_id, stage, status, cause
-    ) -> bool:
-        """One reservation pays for one retry: a stage move back and a start of RETRYING, once each."""
-        if cause not in {
-            Cause.DISPATCH,
-            Cause.AUTHORIZED_RETRY,
-            Cause.INTEGRATION_REWORK,
-        }:
-            return False
-        covering = [item for item in run.reservations.values() if item.covers(spec_id)]
-        if not covering or covering[-1].reservation_id != reservation.reservation_id:
-            return False
-        return not any(
-            event.type == "spec.transitioned"
-            and event.spec_id == spec_id
-            and event.data.get("authorization_ref") == str(reservation.reservation_id)
-            and (
-                (stage is not None and event.data.get("stage") == stage)
-                or (status == Status.RETRYING and event.data.get("status") == status)
-            )
-            for event in self.ledger.events(run_id)
-        )
-
-    def _lifts(
-        self, run_id: UUID, run: RunProjection, scope: UUID | None, authorization
-    ) -> bool:
-        """A consumed, unspent human answer that releases a pause, for this scope (the run: any)."""
-        decision = run.decisions.get(authorization or "")
-        binding = run.bindings.get(authorization or "")
-        if decision is None or binding is None or not binding.consumed:
-            return False
-        # Cancelling one child ends its question, so the run (never that child) may go on.
-        dropped_child = (
-            scope is None
-            and decision.selected_action == Action.CANCEL
-            and run.spec(decision.spec_id).parent_spec_id is not None
-        )
-        if not dropped_child and (
-            decision.selected_action not in LIFTING
-            or (scope is not None and decision.spec_id != scope)
-        ):
-            return False
-        # An answer given before the latest pause was not about it.
-        spent = self.ledger.find(run_id, "human.consumed", authorization)
-        events = self.ledger.events(run_id)
-        pauses = [
-            event
-            for event in events
-            if event.data.get("status") == Status.PAUSED
-            and (
-                event.type == "run.transitioned"
-                or (event.type == "spec.transitioned" and event.spec_id == scope)
-            )
-        ]
-        if spent is None or (pauses and spent.sequence < pauses[-1].sequence):
-            return False
-        # A clarification releases only a wait a question of its scope opened. A question
-        # asked again after expiry records no new pause, so any of them may have opened it.
-        questions = tuple(
-            str(item.decision_id)
-            for item in run.decisions.values()
-            if item.decision_type == DecisionType.INPUT
-            and item.spec_id == decision.spec_id
-        )
-        if decision.selected_action == Action.CLARIFY and not (
-            pauses and pauses[-1].key.endswith(questions)
-        ):
-            return False
-        kind = "run.transitioned" if scope is None else "spec.transitioned"
-        return not any(
-            event.type == kind
-            and event.data.get("lift_ref") == authorization
-            and (scope is None or event.spec_id == scope)
-            and event.data.get("status") in {Status.RUNNING, Status.RETRYING}
-            for event in events
-        )
-
-    def _resumed_since_moved(
-        self, run_id: UUID, run: RunProjection, spec_id: UUID
-    ) -> bool:
-        """A RESUME or release spent after this specification last changed stage."""
-        answered = [
-            str(item.decision_id)
-            for item in run.decisions.values()
-            if item.selected_action in {Action.RESUME, Action.RELEASE_QUARANTINE}
-        ]
-        if not answered:
-            return False
-        events = self.ledger.events(run_id)
-        moved = max(
-            (
-                event.sequence
-                for event in events
-                if event.type == "spec.transitioned"
-                and event.spec_id == spec_id
-                and event.data.get("stage")
-            ),
-            default=0,
-        )
-        return any(
-            event.type == "human.consumed"
-            and event.data.get("decision_id") in answered
-            and event.sequence > moved
-            for event in events
-        )
-
-    @staticmethod
-    def _pending(run: RunProjection, spec_id: UUID | None = None) -> bool:
-        """Whether a request still awaits its answer; a newer one of its kind replaces it."""
-        latest = {
-            (item.spec_id, item.decision_type): item for item in run.decisions.values()
-        }
-        return any(
-            item.status == DecisionStatus.PENDING and spec_id in (None, item.spec_id)
-            for item in latest.values()
-        )
+    _pending = staticmethod(pending_decision)
 
     def revoke_unused(
         self,
@@ -591,9 +366,10 @@ class Services:
             ):
                 self.gate.revoke(run_id, grant.decision_id or grant.grant_id, reason)
 
-    def cancel_run(self, run_id: UUID, key: str) -> None:
+    def cancel_run(self, run_id: UUID, decision_id: UUID) -> None:
         """A human cancelled what was paused: the root and the run end, finished history stays."""
         self.revoke_unused(run_id, None, "the run was cancelled")
+        key = f"cancel:{decision_id}"
         run = self.state(run_id)
         assert run.run is not None
         root = run.specs.get(str(run.run.root_spec_id))
@@ -604,6 +380,7 @@ class Services:
                 key,
                 status=Status.CANCELLED,
                 cause=Cause.CANCELLATION,
+                authorization=str(decision_id),
             )
         self.run_status(
             run_id,
@@ -611,39 +388,16 @@ class Services:
             key,
             "Cancelled by a human decision",
             cause=Cause.CANCELLATION,
+            authorization=str(decision_id),
         )
 
     def recovery(self, run_id: UUID, spec_id: UUID) -> DiagnosticResult | None:
-        """The verdict that may restart a parent's integration: latest, unused and in bounds."""
-        found = [
-            item
-            for item in self.state(run_id).diagnoses.values()
-            if item.parent_spec_id == spec_id
-        ]
-        if not found or (latest := found[-1].report) is None:
-            return None
-        spent = sum(
-            item.report is not None
-            and item.report.origin == FailureOrigin.INFRASTRUCTURE
-            for item in found
+        return recovery_verdict(
+            self.state(run_id),
+            self.ledger.events(run_id),
+            spec_id,
+            self.policy.factory.retries.runtime,
         )
-        concluded = self.ledger.find(
-            run_id, "diagnosis.concluded", str(latest.diagnosis_id)
-        )
-        if (
-            latest.origin != FailureOrigin.INFRASTRUCTURE
-            or spent > self.policy.factory.retries.runtime
-            or concluded is None
-        ):
-            return None
-        # A stage move after the verdict means the parent has already gone on from it.
-        moved = any(
-            event.type == "spec.transitioned"
-            and event.spec_id == spec_id
-            and event.data.get("stage")
-            for event in self.ledger.events(run_id, after=concluded.sequence)
-        )
-        return None if moved else latest
 
     def run_status(
         self,
@@ -655,6 +409,7 @@ class Services:
         cause: Cause,
         evidence: tuple[str, ...] = (),
         lift: str | None = None,
+        authorization: str | None = None,
     ) -> None:
         projection = self.state(run_id)
         run = projection.run
@@ -663,26 +418,16 @@ class Services:
             run.status != status
             and self.ledger.find(run_id, "run.transitioned", key) is None
         ):
-            try:
-                validate_transition(
-                    TransitionIntent(
-                        entity=Entity.RUN,
-                        entity_id=run_id,
-                        previous_status=run.status,
-                        next_status=status,
-                        cause=cause,
-                        evidence_refs=evidence,
-                    ),
-                    deployed=projection.delivery.deployed,
-                    pending=self._pending(projection),
-                    lift_authorized=self._lifts(run_id, projection, None, lift),
-                )
-            except ValueError as error:
-                raise TransitionRejected(str(error)) from None
             self.record(
                 run_id,
                 "run.transitioned",
                 key,
-                {"status": status, "reason": reason}
+                {
+                    "status": status,
+                    "reason": reason,
+                    "cause": cause,
+                    "authorization_ref": authorization,
+                    "evidence_refs": evidence,
+                }
                 | ({"lift_ref": lift} if lift else {}),
             )

@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 import tool_harness as harness
 from factory import Factory
+from helpers import archived_event
 from tool_harness import Crash, Done, Spy, git, read_tool, repository, run, write_tool
 
 from navora.config import ConfigurationError
@@ -53,6 +54,10 @@ def test_an_expired_approval_is_renewed_before_the_next_effect(
 ):
     factory = Factory(tmp_path, clock=clock)
     waiting = factory.start()
+    expires = (
+        factory.state(waiting).bindings[str(waiting.pending.decision_id)].expires_at
+    )
+    clock.advance((expires - clock()).total_seconds() - 1)
     perform, expired = factory.world.perform, []
 
     def slow(name, context, arguments):
@@ -66,7 +71,7 @@ def test_an_expired_approval_is_renewed_before_the_next_effect(
             .consumed
         ):
             expired.append(name)
-            clock.advance(86401)
+            clock.advance(2)
         return result
 
     factory.world.perform = slow
@@ -121,8 +126,13 @@ def test_startup_recovery_verifies_effects_of_a_cancelled_run(tmp_path):
     with pytest.raises(Crash):
         factory.reply(waiting)
     factory.world.perform = perform
-    factory.runtime.ledger.record(
-        waiting.run_id, "run.transitioned", "stop", {"status": Status.CANCELLED}
+    archived_event(
+        factory.runtime.ledger,
+        waiting.run_id,
+        None,
+        "run.transitioned",
+        "stop",
+        {"status": Status.CANCELLED},
     )
     (outcome,) = factory.restart().recover()
     assert outcome.status == Status.CANCELLED
@@ -277,4 +287,6 @@ def test_repository_configuration_cannot_reshape_the_tag_list(rig, tmp_path):
 def test_no_operation_lock_outlives_its_operation(rig):
     spy = Spy()
     run(rig.engine(write_tool(spy)), rig.context())
-    assert list(rig.ledger.path.parent.glob("*.lock")) == []
+    assert {path.name for path in rig.ledger.path.parent.glob("*.lock")} == {
+        f"{rig.ledger.path.name}.maintenance.lock"
+    }

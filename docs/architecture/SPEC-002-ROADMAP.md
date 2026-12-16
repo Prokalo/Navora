@@ -17,7 +17,7 @@ live in `specs/`, which is not version controlled.
 | 02.6 | Master, spec and diagnostic routing; integration mocks | `graph/master.py`, `spec.py`, `diagnostic.py`, `graph/evidence_index.py` | **Complete offline** against SPEC-002.6, owner-approved 2026-12-11; frozen matrix in [SPEC-002.6-ACCEPTANCE-MATRIX.md](SPEC-002.6-ACCEPTANCE-MATRIX.md), open items below ([closeout](SPEC-002.6-CLOSEOUT.md)) |
 | 02.7 | Retries, reservations, watchdogs | `graph/retry.py`, `graph/attempts.py`, `graph/supervised.py`, `backoff.py`, `watchdog.py`, `control.py`, `tools/engine.py` | **Complete offline** against SPEC-002.7, owner-approved 2026-12-12; evidence, decision map and deferrals in the [closeout](SPEC-002.7-CLOSEOUT.md) and [decision map](SPEC-002.7-DECISION-MAP.md) |
 | 02.8 | Human gate, mock Telegram, resume | `human.py` | Implemented offline with mocks; limits in [ledger recovery](SPEC-002-LEDGER-RECOVERY.md) |
-| 02.9 | Event sourcing, projections, checkpoints, reconciliation | `ledger/`, `graph/recovery.py`, `graph/runtime.py` | Implemented early; two event streams remain |
+| 02.9 | Event sourcing, projections, checkpoints, reconciliation | `ledger/`, `graph/recovery.py`, `graph/runtime.py`, `contracts/committed_events.py` | **Complete offline** against SPEC-002.9 (PS01 to PS28); owner approval pending; evidence and limits in the [closeout](SPEC-002.9-CLOSEOUT.md) |
 | 02.10 | Offline validation and regressions | `tests/`, demos | Passing, but must be repeated once 02.3–02.9 are closed |
 
 "Implemented early" is not a claim of compliance. Passing tests with mocks do not
@@ -141,12 +141,12 @@ for direct lifecycle writes under PS02, PS05, and PS06.
 
 | ID | Obligation |
 |---|---|
-| O-21 | **Consolidate the event streams.** The runtime writes `ledger.LedgerEvent` with free-form data. The typed version 2 `contracts.Event` has no producer, and `SQLiteStore` refuses it. GC14 requires one. |
-| O-22 | Persist state before classification; the Foundation `Checkpoint` requires a classified root. |
-| O-23 | Replace the manual projection rebuild with a migration policy. |
-| O-30 | **From 02.7:** durable timer restoration. A crash in the middle of a first attempt loses its elapsed time, so the hard deadline restarts; only failed attempts leave a stamp. |
-| O-31 | **From 02.7:** durable quarantine and control state. The control registry (`tools/engine.py`) is process-local, keyed by ledger path and run, and never pruned; control event keys carry a per-process epoch. |
-| O-32 | **From 02.7:** durable retry and reservation reconstruction, and a bound on how long a recorded "nothing took effect" settlement may be trusted (today `execution_control.settlement_seconds`, 60 s, then the adapter is asked again). |
+| O-21 | **Closed (02.9, PS01).** One typed canonical ledger; new histories refuse the legacy audit fallback. |
+| O-22 | **Closed (02.9, PS08, PS09).** Accepted intake and pre-classification gates survive a restart. |
+| O-23 | **Closed (02.9, PS12, PS13).** Versioned projection migration, one transaction, rollback on failure. |
+| O-30 | **Closed (02.9, PS16 to PS18).** Attempt timers are restored from the ledger; a crash does not restart a hard deadline. |
+| O-31 | **Closed (02.9, PS19, PS20).** Scoped quarantine and control state are durable; release needs a verified settlement and stopped workers. |
+| O-32 | **Closed (02.9, PS21, PS24 to PS26).** Retries and reservations are reconstructed; a negative settlement is fresh for `execution_control.settlement_seconds` from the adapter observation. |
 
 ### Phase 03, real models and sandbox
 

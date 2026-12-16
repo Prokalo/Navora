@@ -3,12 +3,13 @@
 from types import SimpleNamespace
 
 import pytest
+from helpers import archived_event
 from int_support import ledger_control
 from ra_support import make_family, used
 
 from navora.backoff import schedule, wait
 from navora.contracts.execution import Route
-from navora.contracts.state import ErrorCategory, ExecutionError, Status
+from navora.contracts.state import ErrorCategory, ExecutionError, Role, Status
 from navora.graph.retry import RecoveryEvidence, RecoveryOutcome, RetryEngine
 from navora.identifiers import derive
 from navora.ledger.store import PersistenceFailure
@@ -40,7 +41,7 @@ def stored_bytes(tmp_path):
 
 
 def run_scenario(ledger, run_id, intake):
-    _, (a, b) = make_family(ledger, run_id, intake)
+    parent, (a, b) = make_family(ledger, run_id, intake)
     policy, clock = Policy(), Clock()
     engine = RetryEngine(ledger, policy)
     control, _ = ledger_control(ledger, run_id)
@@ -48,6 +49,15 @@ def run_scenario(ledger, run_id, intake):
     control.register("a", status=Status.RUNNING)
     control.begin_operation("op", str(OP))
 
+    archived_event(
+        ledger,
+        run_id,
+        parent,
+        "model.requested",
+        str(OP),
+        {"role": Role.BUILDER, "step": 1},
+        operation_id=OP,
+    )
     # 1. a typed failure, decided and audited without its message
     error = ExecutionError(code="http_503", message=MESSAGE, kind="transient_failure")
     decision = engine.decide(error)
@@ -57,8 +67,10 @@ def run_scenario(ledger, run_id, intake):
     assert reservation is not None
     # 3. the scheduled delay, and the wait that actually happened
     backoff = schedule(policy.factory.retry_backoff, 1, randomness=lambda: 0.5)
-    ledger.record(
+    archived_event(
+        ledger,
         run_id,
+        None,
         "retry.scheduled",
         f"{OP}:1",
         {"round_key": reservation.round_key, "decision": backoff},
@@ -71,8 +83,10 @@ def run_scenario(ledger, run_id, intake):
         sleep=lambda step: now.__setitem__(0, now[0] + step),
         clock=lambda: now[0],
     )
-    ledger.record(
+    archived_event(
+        ledger,
         run_id,
+        None,
         "retry.scheduled",
         f"{OP}:1:waited",
         {"round_key": reservation.round_key, "waited": waited},
@@ -80,7 +94,9 @@ def run_scenario(ledger, run_id, intake):
     )
     # 4. steady progress to the soft deadline (audited) and on to the hard one (terminated)
     supervisor = Supervisor(
-        record=lambda event, key, data: ledger.record(run_id, event, key, data)
+        record=lambda event, key, data: archived_event(
+            ledger, run_id, None, event, key, data
+        )
     )
     dog = Watchdog(
         Timeout(inactivity_seconds=300, soft_seconds=900, absolute_seconds=1800),
@@ -229,9 +245,9 @@ def test_rv19_a_secret_handed_to_the_audit_as_evidence_is_still_redacted(
     control.register("a", status=Status.RUNNING)
     # A keyed secret is masked by name; free text only when it has a recognizable shape.
     long_secret = "sk-" + "A1b2C3d4" * 3
-    control.escalate(
-        "a", "retry_exhausted", api_key=SECRET, detail=f"failed with {long_secret}"
-    )
+    with pytest.raises(ValueError, match="api_key"):
+        control.escalate("a", "retry_exhausted", api_key=SECRET)
+    control.escalate("a", "retry_exhausted", detail=f"failed with {long_secret}")
     stored = stored_bytes(tmp_path)
     assert SECRET.encode() not in stored and long_secret.encode() not in stored
     assert b"[REDACTED]" in stored
@@ -239,7 +255,14 @@ def test_rv19_a_secret_handed_to_the_audit_as_evidence_is_still_redacted(
 
 def test_rv19_every_control_event_can_be_recorded(ledger, run_id, intake):
     make_family(ledger, run_id, intake)
-    ledger.record(run_id, "control.reconciled", "k", {"scope": "a"})
+    data = {
+        "scope": "a",
+        "operation_id": str(OP),
+        "evidence": "provider shows no merge",
+    }
+    with pytest.raises(ValueError, match="execution controller"):
+        ledger.record(run_id, "control.reconciled", "k", data)
+    ledger._record_control(run_id, "control.reconciled", "k", data)
 
 
 def broken(*args, **kwargs):
@@ -255,7 +278,7 @@ def test_rv19_a_failed_control_audit_blocks_the_scope_and_its_dependents(
     control.register("b", requires=["a"])
     control.register("c")  # independent
     head = ledger.head(run_id)
-    monkeypatch.setattr(ledger, "record", broken)
+    monkeypatch.setattr(ledger, "_record_control", broken)
     with pytest.raises(PersistenceFailure):
         control.pause_scope("a", "retry_exhausted")
     monkeypatch.undo()

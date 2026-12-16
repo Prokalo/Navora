@@ -5,6 +5,7 @@ from uuid import UUID
 
 import factory as factory_module
 from factory import THREE, Factory
+from helpers import archived_event
 
 from navora.contracts.agent import FailureOrigin
 from navora.contracts.diagnosis import DiagnosticRequest
@@ -66,8 +67,10 @@ class Rig:
         assert tests.error is None, tests.error
         del self.timeline[mark:]
         if failure is not None:  # None: the ledger records no failure
-            self.services.record(
+            archived_event(
+                self.services.ledger,
                 self.run_id,
+                self.root,
                 "integration.failed",
                 f"{stage}:{key}",
                 {
@@ -81,7 +84,6 @@ class Rig:
                     "message": "failed",
                     **dict(failure),
                 },
-                spec_id=self.root,
             )
         fields = {
             "diagnosis_id": derive(self.run_id, "diagnosis", key),

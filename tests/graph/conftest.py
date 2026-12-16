@@ -1,11 +1,11 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from legacy_ledger import LegacyLedger
 
 from navora.contracts.identity import ProjectIdentity, RunIdentity, SpecIdentity
 from navora.contracts.intake import SpecIntake
 from navora.contracts.state import AcceptanceCriterion, Requirement
-from navora.ledger.store import Ledger
 
 
 class FakeClock:
@@ -26,7 +26,7 @@ def clock():
 
 @pytest.fixture
 def ledger(tmp_path, clock):
-    return Ledger(tmp_path / "navora.db", clock=clock)
+    return LegacyLedger(tmp_path / "navora.db", clock=clock)
 
 
 @pytest.fixture

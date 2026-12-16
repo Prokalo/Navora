@@ -20,7 +20,7 @@ from pydantic_core import to_jsonable_python
 from navora.config import ConfigurationError, NonEmptyString, read_yaml
 from navora.contracts.execution import ReplayPolicy, ToolStatus
 from navora.contracts.state import ErrorCategory, ExecutionError, Record, Role
-from navora.ledger.store import canonical
+from navora.ledger.redaction import canonical
 
 ToolName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")]
 # Stable releases only.
@@ -137,6 +137,7 @@ _TRUSTED_FIELDS = frozenset(
         "config_ref",
         "config_version",
         "operation_attempt_id",
+        "dispatch_id",
         "diagnosis_id",
         "workflow_authorized",
     }
@@ -184,6 +185,9 @@ class ToolContext:
     # Set by the engine, so that reconciliation can tell two identical requests apart.
     operation_id: UUID | None = None
     operation_attempt_id: UUID | None = None  # one per actual dispatch (GC03)
+    dispatch_id: UUID | None = (
+        None  # one per physical dispatch, including same-attempt recovery
+    )
     progress: Callable[[str], None] = field(
         default=lambda milestone: None, compare=False
     )

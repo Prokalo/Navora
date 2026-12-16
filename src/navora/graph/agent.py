@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID
 
+from langgraph._internal._constants import CONFIG_KEY_DURABILITY
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
@@ -25,7 +26,8 @@ from navora.context.builder import (
 )
 from navora.contracts.agent import ROLE_SCHEMAS, AgentInput, AgentResult
 from navora.contracts.budgets import counter_key
-from navora.contracts.execution import BudgetKind, ToolStatus, route
+from navora.contracts.committed_events import RetryClassified, TimerRecorded
+from navora.contracts.execution import BudgetKind, Route, ToolStatus, route
 from navora.contracts.handoffs import InvocationBinding
 from navora.contracts.state import (
     TERMINAL,
@@ -53,7 +55,8 @@ from navora.graph.models import (
     Usage,
     problems,
 )
-from navora.graph.supervised import Outcome, run_supervised
+from navora.graph.supervised import Context, Outcome, run_supervised
+from navora.graph.timing import durable_watchdog
 from navora.identifiers import derive
 from navora.ledger.projection import RunProjection
 from navora.ledger.redaction import redact
@@ -75,6 +78,7 @@ from navora.watchdog import (
     SoftDecision,
     Watchdog,
     WatchdogState,
+    model_dispatch_timeout,
 )
 
 INSTRUCTIONS = {
@@ -236,6 +240,7 @@ class AgentGraph:
                 )
             key = str(identity.execution_id)
             # The start event binds the effective request without retaining its conversation.
+            invocation_input = {"request": request, "diagnosis_id": diagnosis_id}
             start = {
                 "execution_id": identity.execution_id,
                 "agent_id": identity.agent_id,
@@ -244,12 +249,7 @@ class AgentGraph:
                 "task_name": task_name,
                 "stage": stage,
                 "binding": binding,
-                "input_ref": evidence_ref(
-                    {
-                        "request": request,
-                        "diagnosis_id": diagnosis_id,
-                    }
-                ),
+                "input_ref": evidence_ref(invocation_input),
             }
             started = key in run.executions or key in run.results
             if started:
@@ -316,8 +316,9 @@ class AgentGraph:
                     key,
                     start,
                     spec_id=identity.spec_id,
+                    evidence=(invocation_input,),
                 )
-            return self._invoke(channels, task_name, stage, diagnosis_id)
+            return self._invoke(channels, task_name, stage, diagnosis_id, started)
         except LedgerConflict:
             return self._failed(
                 request,
@@ -422,7 +423,12 @@ class AgentGraph:
         )
 
     def _invoke(
-        self, channels: dict, task_name: str, stage: Stage, diagnosis_id: UUID | None
+        self,
+        channels: dict,
+        task_name: str,
+        stage: Stage,
+        diagnosis_id: UUID | None,
+        started: bool,
     ) -> AgentResult:
         request = channels["request"]
         identity = request.identity
@@ -438,9 +444,12 @@ class AgentGraph:
                 "seen": {},
                 "input_tokens": 0,
                 "output_tokens": 0,
-                "watchdog": self._watchdog(request),
+                "watchdog": self._watchdog(request, started),
             },
-            {"recursion_limit": 4 * self.policy.limits(request.role).max_steps + 10},
+            {
+                "recursion_limit": 4 * self.policy.limits(request.role).max_steps + 10,
+                "configurable": {CONFIG_KEY_DURABILITY: "async"},
+            },
         )
         accepted = self._accept(state.get("result"), request, channels["scope"])
         if isinstance(accepted, FailureIntent):
@@ -463,8 +472,24 @@ class AgentGraph:
         """Satisfies the Foundation `Agent` protocol."""
         return self.run(request)
 
-    def _watchdog(self, request: AgentInput) -> Watchdog:
-        """One watchdog for the whole invocation; time spent before a restart is never reset (WD18)."""
+    def _watchdog(self, request: AgentInput, started: bool = True) -> Watchdog:
+        limits = self.policy.limits(request.role)
+        identity = request.identity
+        return durable_watchdog(
+            self.ledger,
+            identity.run_id,
+            identity.spec_id,
+            identity.execution_id,
+            Timeout(
+                inactivity_seconds=limits.inactivity_timeout_seconds,
+                absolute_seconds=limits.absolute_timeout_seconds,
+            ),
+            clock=self.monotonic,
+            notifications=self.policy.notifications,
+            legacy=lambda: self._legacy_watchdog(request, started),
+        )
+
+    def _legacy_watchdog(self, request: AgentInput, started: bool) -> WatchdogState:
         limits = self.policy.limits(request.role)
         identity = request.identity
         execution_id = str(identity.execution_id)
@@ -494,17 +519,36 @@ class AgentGraph:
         )
         # A clarified invocation is a new execution of the same task: it keeps the time the
         # earlier ones used, and the wait for the answer costs none.
-        earlier: dict[str, float] = {}
-        for event in self.ledger.events(identity.run_id):
-            if (
-                event.type == "execution.progress"
-                and event.data.get("task_id") == str(identity.task_id)
-                and event.data["execution_id"] != execution_id
-            ):
-                name = str(event.data["execution_id"])
-                seconds = cast(float, event.data["active_seconds"])
-                earlier[name] = max(earlier.get(name, 0), seconds)
-        state = WatchdogState(active_seconds=spent + sum(earlier.values()))
+        task = self.ledger.state(identity.run_id).tasks[str(identity.task_id)]
+        previous = task.execution_ids[: task.execution_ids.index(identity.execution_id)]
+        carry = 0.0
+        state = WatchdogState()
+        for owner in previous:
+            if timer := self.ledger._timer(identity.run_id, owner):
+                saved = TimerRecorded.model_validate(timer.data).state
+                carry = max(carry, saved.active_seconds)
+                if saved.soft_decision is not None:
+                    state = state.model_copy(
+                        update={
+                            "soft_decision": saved.soft_decision,
+                            "warned_absolute": True,
+                        }
+                    )
+        later = {str(owner) for owner in task.execution_ids[len(previous) :]}
+        carry = max(
+            carry,
+            max(
+                (
+                    cast(float, event.data["active_seconds"])
+                    for event in self.ledger.events(identity.run_id)
+                    if event.type == "execution.progress"
+                    and event.data.get("task_id") == str(identity.task_id)
+                    and event.data.get("execution_id") not in later
+                ),
+                default=0,
+            ),
+        )
+        state = state.model_copy(update={"active_seconds": max(spent, carry)})
         if soft := self.ledger.find(
             identity.run_id, "watchdog.soft_decision", f"{execution_id}:soft"
         ):
@@ -518,35 +562,35 @@ class AgentGraph:
                     "latched": () if decision.continue_ else (Signal.SOFT_TIMEOUT,),
                 }
             )
-        return Watchdog(
-            Timeout(
-                inactivity_seconds=limits.inactivity_timeout_seconds,
-                absolute_seconds=limits.absolute_timeout_seconds,
-            ),
-            clock=self.monotonic,
-            notifications=self.policy.notifications,
-            restored=state,
-        )
+        if started:
+            return self._restore_clock(
+                identity.run_id,
+                "agent.started",
+                identity.execution_id,
+                state,
+                carry=carry,
+            )
+        return state
 
-    def _call_timeout(self, agent: Watchdog) -> Timeout:
-        """The model-inference limits, with a hard deadline that never exceeds what the invocation has left."""
-        model = self.policy.tools.timeouts.model_inference
-        left = agent.timeout.absolute_seconds - agent.snapshot().active_seconds
-        hard = max(min(model.absolute_seconds, left), 0.001)
-        return Timeout(
-            # A limit beyond the clamped hard deadline could never fire first, so it is dropped.
-            inactivity_seconds=(
-                model.inactivity_seconds
-                if model.inactivity_seconds is not None
-                and model.inactivity_seconds <= hard
-                else None
-            ),
-            soft_seconds=(
-                model.soft_seconds
-                if model.soft_seconds is not None and model.soft_seconds <= hard
-                else None
-            ),
-            absolute_seconds=hard,
+    def _restore_clock(
+        self,
+        run_id: UUID,
+        tag: str,
+        owner: UUID,
+        state: WatchdogState,
+        *,
+        carry: float = 0,
+    ) -> WatchdogState:
+        anchor = self.ledger._timer_anchor(run_id, tag, owner)
+        now = self.ledger.clock()
+        if anchor is None or now < anchor.timestamp:
+            return state.model_copy(update={"latched": (Signal.CLOCK_UNCERTAIN,)})
+        elapsed = (now - anchor.timestamp).total_seconds()
+        return state.model_copy(
+            update={
+                "active_seconds": max(state.active_seconds, carry + elapsed),
+                "idle_seconds": elapsed,
+            }
         )
 
     @staticmethod
@@ -582,15 +626,15 @@ class AgentGraph:
         """Record progress, warn, and report an expired agent limit."""
         identity = state["request"].identity
         watchdog = state["watchdog"]
-        # Arriving at a cycle after a response or tool result is progress; the first cycle is not.
-        signals = watchdog.progress(
-            Evidence.MODEL_RESPONSE, relevant=state["steps"] > 0
-        )
         key = f"{identity.execution_id}:{state['steps']}:{phase}"
         if self.ledger.find(identity.run_id, "execution.progress", key) is None:
-            self.ledger.record(
+            # Only a new cycle after a response or tool result counts as progress.
+            signals = watchdog.progress(
+                Evidence.MODEL_RESPONSE, relevant=state["steps"] > 0
+            )
+            watchdog.checkpoint()
+            self.ledger._record_execution_progress(
                 identity.run_id,
-                "execution.progress",
                 key,
                 {
                     "execution_id": identity.execution_id,
@@ -599,6 +643,8 @@ class AgentGraph:
                 },
                 spec_id=identity.spec_id,
             )
+        else:
+            signals = watchdog.poll()
         if TIMEOUTS & set(self._report(state, signals, key)):
             return self._timed_out()
         return None
@@ -627,7 +673,7 @@ class AgentGraph:
                 budgets_ok=self._budget_problem(state) is None,
                 safe=not self._stopped(state),
             )
-            self.ledger.record(
+            self.ledger._record_watchdog(
                 identity.run_id,
                 "watchdog.soft_decision",
                 f"{identity.execution_id}:soft",
@@ -640,6 +686,7 @@ class AgentGraph:
             signals += tuple(
                 s for s in watchdog.poll() if s not in signals
             )  # a denial latches
+            watchdog.checkpoint()
         self._record_signals(state, signals, key)
         return signals
 
@@ -652,7 +699,7 @@ class AgentGraph:
                 "execution.timeout" if signal in TIMEOUTS else "execution.warning"
             )
             if self.ledger.find(identity.run_id, event_type, f"{key}:{signal}") is None:
-                self.ledger.record(
+                self.ledger._record_watchdog(
                     identity.run_id,
                     event_type,
                     f"{key}:{signal}",
@@ -894,6 +941,8 @@ class AgentGraph:
                 self.ledger.evidence(operation.result_ref)
             )
         else:
+            if self._expired(state, "dispatch"):
+                return self._finish(state, self._timed_out())
             self.ledger.record(
                 identity.run_id,
                 "model.requested",
@@ -901,6 +950,7 @@ class AgentGraph:
                 {
                     "role": request.role,
                     "step": step,
+                    "execution_id": identity.execution_id,
                     **getattr(self.model, "identity", lambda role: {})(request.role),
                 },
                 spec_id=identity.spec_id,
@@ -926,7 +976,9 @@ class AgentGraph:
                         str(found.data["feedback"]),
                         Usage.model_validate(found.data["usage"]),
                     )
-                response, error = self._complete(call, state, operation_id)
+                response, error = self._complete(
+                    call, state, operation_id, operation is not None
+                )
             except InvalidDecision as invalid:
                 usage = {
                     "steps": step,
@@ -942,17 +994,17 @@ class AgentGraph:
                     usage=invalid.usage,
                 )
             if error is not None:
-                self.ledger.record(
+                self.ledger._record_model_outcome(
                     identity.run_id,
                     "model.failed",
                     str(operation_id),
-                    {"error": error},
+                    {"error": error, "execution_id": identity.execution_id},
                     spec_id=identity.spec_id,
                     operation_id=operation_id,
                 )
                 return self._finish({**state, "steps": step}, error)
             content = plain(response)
-            self.ledger.record(
+            self.ledger._record_model_outcome(
                 identity.run_id,
                 "model.responded",
                 str(operation_id),
@@ -979,7 +1031,7 @@ class AgentGraph:
         }
 
     def _complete(
-        self, call: ModelRequest, state: AgentState, operation_id: UUID
+        self, call: ModelRequest, state: AgentState, operation_id: UUID, requested: bool
     ) -> tuple[ModelResponse | None, ExecutionError | None]:
         """Run the model call, retrying transient failures through the shared gate (RA04, RP01-RP09)."""
         identity = state["request"].identity
@@ -988,20 +1040,33 @@ class AgentGraph:
         failures = self.ledger.state(identity.run_id).retry_counters.get(
             counter_key(BudgetKind.RUNTIME, operation_id), 0
         )
-        retry_after = None
+        # Classification may have committed before any reservation for the next dispatch.
+        classified = self.ledger.find(
+            identity.run_id, "retry.decided", f"{operation_id}:{failures + 1}"
+        )
+        if classified is not None:
+            receipt = RetryClassified.model_validate(classified.data)
+            if receipt.decision.route != Route.RUNTIME_RETRY:
+                return None, receipt.model_error or _failure(
+                    receipt.decision.category, "model_error", receipt.decision.reason
+                )
+            failures += 1
         control = self.engine.control_for(identity.run_id)
-        parent = str(
-            identity.execution_id
-        )  # cancelling or quarantining it covers every call
-        try:
-            control.token(parent)
-        except KeyError:
-            control.register(parent, status=Status.RUNNING)
+        parent = self.engine._dispatch_scope(
+            control, identity.run_id, identity.spec_id, identity.execution_id
+        )
 
-        def audited(error: ExecutionError, ordinal: int):
+        def audited(
+            error: ExecutionError, ordinal: int, retry_after: float | None = None
+        ):
             """Classified by the retry engine; whatever it does not cover fails closed."""
+            decision = retry.decide(error)
             retry.audit(
-                identity.run_id, f"{operation_id}:{ordinal}", retry.decide(error)
+                identity.run_id,
+                f"{operation_id}:{ordinal}",
+                decision,
+                retry_after=retry_after,
+                model_error=error if decision.route != Route.RUNTIME_RETRY else None,
             )
             return None, error
 
@@ -1019,7 +1084,9 @@ class AgentGraph:
 
         # Bounded by construction: the gate refuses retry number runtime + 1 (RP11).
         for _ in range(self.policy.factory.retries.runtime + 2):
-            if control.quarantined(parent):  # a stuck worker may still hold the scope
+            if self.engine.dispatch_held(
+                identity.run_id, identity.spec_id, identity.execution_id, operation_id
+            ) or control.blocked(f"{parent}:{operation_id}:{failures + 1}"):
                 return stopped_by_quarantine()
             if failures:
                 agent.new_dispatch()
@@ -1039,7 +1106,6 @@ class AgentGraph:
                     sleep=self.sleep,
                     clock=self.monotonic,
                     randomness=self.randomness,
-                    retry_after=retry_after,
                 )
                 if gate.reason == "cancelled":
                     return None, _failure(
@@ -1050,22 +1116,83 @@ class AgentGraph:
                         gate.reason if not gate.proceed else "deadline_exhausted"
                     )
             # The call has its own inactivity and hard limits, but it can never outlive the invocation's.
-            watchdog = Watchdog(
-                self._call_timeout(agent),
+            agent.checkpoint()
+            dispatch = derive(operation_id, "dispatch", failures + 1)
+            watchdog = durable_watchdog(
+                self.ledger,
+                identity.run_id,
+                identity.spec_id,
+                dispatch,
+                model_dispatch_timeout(
+                    self.policy.tools.timeouts.model_inference,
+                    agent.timeout.absolute_seconds - agent.state.active_seconds,
+                ),
                 clock=self.monotonic,
                 notifications=self.policy.notifications,
+                operation_id=operation_id,
+                dispatch_ordinal=failures + 1,
+                execution_id=identity.execution_id,
+                legacy=lambda failures=failures: (
+                    self._restore_clock(
+                        identity.run_id,
+                        "model.requested",
+                        operation_id,
+                        WatchdogState(),
+                    )
+                    if requested and not failures
+                    else None
+                ),
             )
             scope = f"{parent}:{operation_id}:{failures + 1}"
+
+            def report(signals):
+                self._record_signals(
+                    state, signals, f"{parent}:{state['steps'] + 1}:retry"
+                )
+
+            def work(ctx: Context, scope=scope, watchdog=watchdog):
+                with ctx.guard():
+                    signals = agent.poll(admission=True)
+                    while not ctx.entered:
+                        if signals and TIMEOUTS & set(
+                            self._report(state, signals, f"{scope}:admission")
+                        ):
+                            return None, self._timed_out()
+                        if self.engine.dispatch_held(
+                            identity.run_id,
+                            identity.spec_id,
+                            identity.execution_id,
+                            operation_id,
+                        ) or control.blocked(scope):
+                            return stopped_by_quarantine()
+                        if ctx.token.cancelled or self._stopped(state):
+                            return None, _failure(
+                                ErrorCategory.INTERRUPTED,
+                                "cancelled",
+                                "Stopped during a model call",
+                            )
+                        if TIMEOUTS & set(watchdog.poll()):
+                            raise TransientFailure
+                        signals = agent.poll(admission=True)
+                        if not signals:
+                            ctx.enter()
+                return ModelResponse.model_validate(self.model.complete(call)), None
+
             try:
+                signals = watchdog.poll()
+                if Signal.CLOCK_UNCERTAIN in signals:
+                    return None, self._timed_out()
+                if TIMEOUTS & set(signals):
+                    self._record_signals(state, signals, f"{scope}:restored")
+                    raise TransientFailure
                 done = run_supervised(
-                    lambda ctx: ModelResponse.model_validate(self.model.complete(call)),
+                    work,
                     control=control,
                     scope=scope,
                     parent_scope=parent,
                     watchdog=watchdog,
-                    report=lambda signals: self._record_signals(
-                        state, signals, f"{parent}:{state['steps'] + 1}:retry"
-                    ),
+                    operation_id=str(dispatch),
+                    report=report,
                     cancelled=self._throttled(lambda: self._stopped(state)),
                 )
                 if done.outcome == Outcome.TIMEOUT:
@@ -1086,7 +1213,8 @@ class AgentGraph:
                         message="Agent model call could not be stopped",
                     )
                     return audited(stopped_by_quarantine()[1], failures + 1)
-                return done.value, None
+                assert done.value is not None
+                return done.value
             except TransientFailure as failure:
                 failures += 1
                 audited(
@@ -1096,8 +1224,8 @@ class AgentGraph:
                         "Model inference failed transiently",
                     ),
                     failures,
+                    failure.retry_after,
                 )
-                retry_after = failure.retry_after
             except PersistenceFailure, InvalidDecision:
                 raise
             except ValidationError:
@@ -1119,6 +1247,8 @@ class AgentGraph:
                     ),
                     failures + 1,
                 )
+            finally:
+                watchdog.checkpoint()
         return stopped("retries_exhausted")
 
     def _tools(self, state: AgentState) -> dict:
@@ -1161,7 +1291,7 @@ class AgentGraph:
         key = f"{identity.execution_id}:{state['steps']}"
         if len(new) > limit - count:
             # Whole-batch admission: nothing runs unless every new request fits.
-            self.ledger.record(
+            self.ledger._record_invocation_fact(
                 identity.run_id,
                 "tool.batch_rejected",
                 key,
@@ -1176,7 +1306,7 @@ class AgentGraph:
                     "Tool call budget is exhausted",
                 ),
             )
-        self.ledger.record(
+        self.ledger._record_invocation_fact(
             identity.run_id,
             "tool.batch_admitted",
             key,
@@ -1301,9 +1431,10 @@ class AgentGraph:
             self.engine.retry.decide(
                 _failure(ErrorCategory.INVALID_OUTPUT, "invalid_output", feedback)
             ),
+            execution_id=identity.execution_id,
         )
         # Recorded even when exhausted, so the last call's usage and the stop are on the ledger.
-        self.ledger.record(
+        self.ledger._record_invocation_fact(
             identity.run_id,
             "agent.correction",
             correction_key,
@@ -1386,6 +1517,8 @@ class AgentGraph:
             return {"result": self._failed(request, accepted.error)}
         self._validate_state({**state, "result": accepted})
         content = plain(accepted)
+        if error is not None and error.kind == ErrorCategory.MISSING_INFORMATION:
+            state["watchdog"].checkpoint()
         self.ledger.record(
             identity.run_id,
             "agent.failed" if error else "agent.completed",

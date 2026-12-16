@@ -5,9 +5,14 @@ import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
+from math import isfinite
+from typing import Annotated
 
-from navora.contracts.state import Record
+from pydantic import Field
+
+from navora.contracts.state import Count, Record
 from navora.control import CancelToken, Recorder, notify_safely
 from navora.policy import NotificationPolicy, Timeout
 
@@ -21,6 +26,7 @@ class Signal(StrEnum):
     INACTIVITY_TIMEOUT = "inactivity_timeout"
     SOFT_TIMEOUT = "soft_timeout"  # continuation denied at the soft deadline
     ABSOLUTE_TIMEOUT = "absolute_timeout"  # the hard deadline
+    CLOCK_UNCERTAIN = "clock_uncertain"
 
     @classmethod
     def _missing_(cls, value: object) -> Signal | None:
@@ -28,7 +34,12 @@ class Signal(StrEnum):
 
 
 TIMEOUTS = frozenset(
-    {Signal.INACTIVITY_TIMEOUT, Signal.SOFT_TIMEOUT, Signal.ABSOLUTE_TIMEOUT}
+    {
+        Signal.INACTIVITY_TIMEOUT,
+        Signal.SOFT_TIMEOUT,
+        Signal.ABSOLUTE_TIMEOUT,
+        Signal.CLOCK_UNCERTAIN,
+    }
 )
 HEARTBEAT = "heartbeat"
 
@@ -84,14 +95,16 @@ class SoftDecision(Record):
 class WatchdogState(Record):
     """Persisted accounting, so a restart cannot reset a limit. Seconds only, no clock readings."""
 
-    active_seconds: float = 0
-    idle_seconds: float = 0
+    active_seconds: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 0
+    idle_seconds: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 0
     warned_inactivity: bool = False
     warned_absolute: bool = False  # the soft-deadline signal was emitted
-    progress_events: int = 0
+    progress_events: Count = 0
     soft_decision: SoftDecision | None = None
     latched: tuple[Signal, ...] = ()  # a terminal timeout is never undone
-    cycle: int = 0  # bumped when a warning is re-armed, so each cycle is notified once
+    cycle: Count = (
+        0  # bumped when a warning is re-armed, so each cycle is notified once
+    )
 
 
 class OperationTimeout(Exception):
@@ -107,6 +120,24 @@ def soft_threshold(timeout: Timeout, ratio: float) -> float:
     return timeout.absolute_seconds * ratio
 
 
+def model_dispatch_timeout(model: Timeout, remaining: float) -> Timeout:
+    """A call's budget is bounded by its invocation's remaining hard time."""
+    hard = max(min(model.absolute_seconds, remaining), 0.001)
+    return Timeout(
+        absolute_seconds=hard,
+        inactivity_seconds=(
+            model.inactivity_seconds
+            if model.inactivity_seconds is not None and model.inactivity_seconds <= hard
+            else None
+        ),
+        soft_seconds=(
+            model.soft_seconds
+            if model.soft_seconds is not None and model.soft_seconds <= hard
+            else None
+        ),
+    )
+
+
 class Watchdog:
     def __init__(
         self,
@@ -115,20 +146,40 @@ class Watchdog:
         clock: Callable[[], float],
         notifications: NotificationPolicy | None = None,
         restored: WatchdogState | None = None,
+        wall_clock: Callable[[], datetime] | None = None,
+        persist: Callable[[WatchdogState], None] | None = None,
     ):
         self.timeout, self.clock = timeout, clock
         self.ratios = notifications or NotificationPolicy()
         self.soft = soft_threshold(timeout, self.ratios.absolute_warning_ratio)
         self.state = restored or WatchdogState()
         self._last = clock()  # live interval only; never persisted
+        self._wall_clock = wall_clock
+        self._last_wall = wall_clock() if wall_clock else None
+        self._persist = persist
         self._paused = False
         self._waits = 0
         self._lock = threading.RLock()
 
     def _account(self) -> None:
         now = self.clock()
+        elapsed = max(0.0, now - self._last)
+        if self._wall_clock is not None:
+            wall_now = self._wall_clock()
+            assert self._last_wall is not None
+            if (
+                wall_now < self._last_wall
+                or not isfinite(self._last)
+                or not isfinite(now)
+                or now < self._last
+            ):
+                self.state = self.state.model_copy(
+                    update={"latched": (Signal.CLOCK_UNCERTAIN,)}
+                )
+                return
+            elapsed = max(elapsed, (wall_now - self._last_wall).total_seconds())
+            self._last_wall = wall_now
         if not self._paused:
-            elapsed = max(0.0, now - self._last)
             update = {"active_seconds": self.state.active_seconds + elapsed}
             if not self._waits:  # expected waiting is elapsed time, not inactivity
                 update["idle_seconds"] = self.state.idle_seconds + elapsed
@@ -139,6 +190,12 @@ class Watchdog:
         with self._lock:
             self._account()
             return self.state
+
+    def checkpoint(self) -> None:
+        with self._lock:
+            state = self.snapshot()
+            if self._persist is not None:
+                self._persist(state)
 
     def pause(self) -> None:
         """Human waits are not active time."""
@@ -222,7 +279,7 @@ class Watchdog:
                 update={"soft_decision": decision, "latched": latched}
             )
 
-    def poll(self) -> tuple[Signal, ...]:
+    def poll(self, *, admission: bool = False) -> tuple[Signal, ...]:
         with self._lock:
             self._account()
             state = self.state
@@ -243,7 +300,9 @@ class Watchdog:
                     update["warned_inactivity"] = True
             if state.active_seconds >= self.timeout.absolute_seconds:
                 signals.append(Signal.ABSOLUTE_TIMEOUT)
-            elif not state.warned_absolute and state.active_seconds >= self.soft:
+            elif state.active_seconds >= self.soft and (
+                not state.warned_absolute or (admission and state.soft_decision is None)
+            ):
                 signals.append(Signal.SOFT_DEADLINE)
                 update["warned_absolute"] = True
             if timeouts := tuple(s for s in signals if s in TIMEOUTS):

@@ -1,15 +1,18 @@
 """Retry decisions and reservations: all scopes of a request are charged by one event, or none are."""
 
-from enum import StrEnum
 from threading import Lock
 from uuid import UUID
 
+from navora.backoff import parse_retry_after
 from navora.config import NonEmptyString
 from navora.contracts.budgets import ReworkOrigin, counter_key, rework_scopes
+from navora.contracts.committed_events import RoundRecoveryRecorded
 from navora.contracts.execution import (
     BudgetKind,
     Charge,
     HumanRetryGrant,
+    RecoveryOutcome,
+    RetryDecision,
     RetryReservation,
     Route,
     categorize,
@@ -41,23 +44,10 @@ _REASONS = {
 }
 
 
-class RetryDecision(Record):
-    route: Route
-    category: ErrorCategory
-    reason: NonEmptyString
-
-
 class NoCharge(Record):
     """The origin costs no retry (diagnosis, infrastructure): authorized, nothing debited."""
 
     round_key: NonEmptyString
-
-
-class RecoveryOutcome(StrEnum):
-    REUSE_RESERVATION_AND_DISPATCH = "reuse_reservation_and_dispatch"
-    REUSE_RESULT = "reuse_result"
-    RECONCILE_FIRST = "reconcile_first"
-    PAUSE = "pause"
 
 
 class RecoveryEvidence(Record):
@@ -102,8 +92,28 @@ class RetryEngine:
             reason=_REASONS[category],
         )
 
-    def audit(self, run_id: UUID, key: str, decision: RetryDecision) -> None:
-        self.ledger.record(run_id, "retry.decided", key, {"decision": decision})
+    def audit(
+        self,
+        run_id: UUID,
+        key: str,
+        decision: RetryDecision,
+        *,
+        execution_id: UUID | None = None,
+        retry_after: float | None = None,
+        model_error: ExecutionError | None = None,
+    ) -> None:
+        self.ledger._record_retry_classification(
+            run_id,
+            key,
+            decision,
+            execution_id=execution_id,
+            retry_after=(
+                parse_retry_after(retry_after, now=self.ledger.clock())
+                if isinstance(retry_after, int | float)
+                else None
+            ),
+            model_error=model_error,
+        )
 
     def reserve(
         self, run_id: UUID, round_key: str, spec_ids: tuple[UUID, ...]
@@ -181,11 +191,8 @@ class RetryEngine:
                 else RecoveryOutcome.PAUSE
             )
             decision = RecoveryDecision(outcome=outcome, reservation=reservation)
-        self.ledger.record(
-            run_id,
-            "retry.recovery",
-            f"{round_key}:{decision.outcome}",
-            {"round_key": round_key, "outcome": decision.outcome},
+        self.ledger._record_round_recovery(
+            run_id, RoundRecoveryRecorded(round_key=round_key, outcome=decision.outcome)
         )
         return decision
 
@@ -262,12 +269,15 @@ class RetryEngine:
                     )
                 )
         if exhausted:
-            names = sorted(str(item) for item in exhausted)
-            self.ledger.record(
+            self.ledger._record_retry_exhaustion(
                 run_id,
-                "retry.exhausted",
-                f"{round_key}:{','.join(names)}",
-                {"round_key": round_key, "spec_ids": names},
+                round_key,
+                tuple(
+                    (kind, scope_id)
+                    for kind, scope_id in dict.fromkeys(scopes)
+                    if scope_id in exhausted
+                ),
+                self.policy,
             )
             return None
         grants = sorted(str(item.grant_id) for item in charges if item.grant_id)

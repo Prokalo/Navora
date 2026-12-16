@@ -8,7 +8,7 @@ events is not implemented here; `SQLiteStore` refuses them.
 import json
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Annotated, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Protocol, Self
 from uuid import uuid4
 
 from pydantic import UUID4, Field, model_serializer, model_validator
@@ -572,15 +572,29 @@ class Event(Record):
         return cls(event_id=uuid4(), timestamp=timestamp or datetime.now(UTC), **fields)
 
 
-def decode_event(data: str | bytes | dict) -> Event:
+if TYPE_CHECKING:
+    from navora.contracts.committed_events import CommittedEvent
+
+
+def decode_event(data: str | bytes | dict) -> Event | CommittedEvent:
     """Read stored JSON. Only a missing version means legacy version 1; unknown versions are refused."""
     value = json.loads(data) if isinstance(data, str | bytes) else dict(data)
     if not isinstance(value, dict):
         # Treat non-object JSON as malformed event data.
         raise ValueError("An event is a JSON object")  # noqa: TRY004
     version = value.get("schema_version", 1)
-    if type(version) is not int or version not in {1, 2}:
+    if type(version) is not int or version not in {1, 2, 3}:
         raise ValueError("Unsupported event schema version")
+    if version == 3:
+        from navora.contracts.committed_events import CommittedEvent
+
+        committed = CommittedEvent.model_validate(value)
+        raw = data.encode() if isinstance(data, str) else data
+        if isinstance(raw, bytes) and committed.to_bytes() != raw:
+            raise ValueError("Canonical event bytes do not match their encoding")
+        if committed.hash != committed.expected_hash():
+            raise ValueError("Canonical event hash does not match its contents")
+        return committed
     return Event.model_validate({**value, "schema_version": version})
 
 

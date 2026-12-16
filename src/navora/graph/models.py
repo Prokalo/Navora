@@ -1,21 +1,24 @@
 """Provider-independent model boundary."""
 
 import re
-from typing import Annotated, Protocol
+from typing import Protocol
 from uuid import UUID
 
-from pydantic import Field, JsonValue
+from pydantic import JsonValue
 
 from navora.config import AgentConfig
 from navora.context.builder import ContextItem
-from navora.contracts.state import Count, Record, Role
-from navora.tools.contracts import ToolCall
+from navora.contracts.model import ModelResponse, Usage
+from navora.contracts.state import Record, Role
 
-
-class Usage(Record):
-    input_tokens: Count = 0
-    output_tokens: Count = 0
-    cost_usd: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 0.0
+__all__ = [
+    "InvalidDecision",
+    "ModelAdapter",
+    "ModelRequest",
+    "ModelResponse",
+    "Usage",
+    "problems",
+]
 
 
 def problems(error) -> str:
@@ -47,15 +50,6 @@ class ModelRequest(Record):
     config: AgentConfig = (
         AgentConfig()
     )  # pinned, trusted; never taken from model output
-
-
-class ModelResponse(Record):
-    """Either tool calls or a final answer. There is deliberately no reasoning field."""
-
-    tool_calls: tuple[ToolCall, ...] = ()
-    final: dict[str, JsonValue] | None = None
-    needs_input: str | None = None  # a question only a human can answer
-    usage: Usage = Usage()
 
 
 class ModelAdapter(Protocol):

@@ -178,6 +178,20 @@ class ConfigPinned(Record):
     )
 
 
+class ContextManifest(Record):
+    retained: tuple[str, ...]
+    removed: tuple[str, ...] = ()
+    offloaded: tuple[str, ...] = ()
+    tokens_before: Count
+    tokens_after: Count
+    capacity: Budget
+    output_reserve: Count
+    utilization: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+    warning: bool
+    quality_alert: bool
+    compaction_deferred: bool = False
+
+
 class ContextRecorded(Record):
     manifest_ref: NonEmptyString
     metrics: Metrics | None = None

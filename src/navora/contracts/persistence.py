@@ -1,8 +1,10 @@
 """SQLite application state with optimistic revisions and checkpoint linkage."""
 
+import logging
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from typing import Protocol, Self
 
@@ -10,6 +12,7 @@ from pydantic import UUID4
 
 from navora.config import NonEmptyString
 from navora.contracts.agent import AgentResult
+from navora.contracts.committed_events import CommittedEvent
 from navora.contracts.events import (
     AgentCompleted,
     AgentStarted,
@@ -23,42 +26,29 @@ from navora.contracts.events import (
     IntegrationFailed,
     InterventionRequired,
     TaskEvent,
+    decode_event,
+)
+from navora.contracts.foundation_events import (
+    Checkpoint,
+    CheckpointLink,
+    FoundationCheckpointAccepted,
+    FoundationDeliveryRequested,
+    FoundationPublished,
+    StoredCheckpoint,
 )
 from navora.contracts.state import (
     Action,
-    AgentExecutionState,
     Budget,
     DecisionStatus,
     DecisionType,
     HumanDecisionState,
     Record,
     RunState,
-    SpecState,
     Status,
-    TaskState,
     Timestamp,
 )
 
-
-class CheckpointLink(Record):
-    thread_id: NonEmptyString
-    checkpoint_id: NonEmptyString
-    namespace: str = ""
-
-
-class Checkpoint(Record):
-    link: CheckpointLink
-    run: RunState
-    specs: tuple[SpecState, ...]
-    tasks: tuple[TaskState, ...] = ()
-    executions: tuple[AgentExecutionState, ...] = ()
-    results: tuple[AgentResult, ...] = ()
-    decisions: tuple[HumanDecisionState, ...] = ()
-
-
-class StoredCheckpoint(Record):
-    revision: Budget
-    checkpoint: Checkpoint
+logger = logging.getLogger(__name__)
 
 
 class Publication(Record):
@@ -367,8 +357,11 @@ class SQLiteStore:
     """Each operation owns a connection and writes under BEGIN IMMEDIATE."""
 
     def __init__(self, path: Path, verify_checkpoint: CheckpointVerifier):
+        from navora.ledger.store import Ledger
+
         self.path = path
         self.verify_checkpoint = verify_checkpoint
+        self._ledger = Ledger(path)
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
@@ -387,8 +380,18 @@ class SQLiteStore:
         finally:
             db.close()
 
+    def _load(self, db: sqlite3.Connection, run_id: UUID4) -> StoredCheckpoint | None:
+        return self._checkpoint_from_history(db, run_id, self._history(db, run_id))
+
     @staticmethod
-    def _load(db: sqlite3.Connection, run_id: UUID4) -> StoredCheckpoint | None:
+    def _checkpoint_from_history(
+        db: sqlite3.Connection, run_id: UUID4, history: tuple[CommittedEvent, ...]
+    ) -> StoredCheckpoint | None:
+        for event in reversed(history):
+            if isinstance(event.payload, FoundationCheckpointAccepted):
+                return StoredCheckpoint(
+                    revision=event.payload.revision, checkpoint=event.payload.checkpoint
+                )
         row = db.execute(
             "SELECT revision, checkpoint FROM runs WHERE run_id=?", (str(run_id),)
         ).fetchone()
@@ -401,6 +404,7 @@ class SQLiteStore:
 
     def load_checkpoint(self, run_id: UUID4) -> StoredCheckpoint | None:
         with self._connect() as db:
+            db.execute("BEGIN")
             return self._load(db, run_id)
 
     def require_reconciled(
@@ -465,79 +469,157 @@ class SQLiteStore:
             for key in new_decisions
         ):
             raise ValueError("New human decisions must start pending")
-        db.execute(
-            "INSERT INTO runs VALUES (?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET "
-            "revision=excluded.revision, checkpoint=excluded.checkpoint",
-            (str(run_id), revision, checkpoint.model_dump_json()),
-        )
-        for kind, identifiers in (
-            ("spec", scope.specs),
-            ("task", scope.tasks),
-            ("execution", scope.executions),
-            ("decision", scope.decisions),
-        ):
-            for identifier in identifiers:
-                owner = db.execute(
-                    "SELECT run_id FROM identities WHERE kind=? AND id=?",
-                    (kind, str(identifier)),
-                ).fetchone()
-                if owner is None:
-                    db.execute(
-                        "INSERT INTO identities VALUES (?, ?, ?)",
-                        (kind, str(identifier), str(run_id)),
-                    )
-                elif owner["run_id"] != str(run_id):
-                    raise ValueError("Identity belongs to a different run")
-        for publication in publications:
-            self._append(
-                db, checkpoint.link, scope, Publication.model_validate(publication)
+        for other_id in self._run_ids(db):
+            if other_id == run_id:
+                continue
+            # The verified canonical snapshot reserves identities even if its archive is damaged.
+            other = self._checkpoint_from_history(
+                db, other_id, self._ledger._foundation_history(db, other_id)
             )
+            assert other is not None
+            other_scope = _Scope(other.checkpoint)
+            if any(
+                getattr(scope, field).keys() & getattr(other_scope, field).keys()
+                for field in ("specs", "tasks", "executions", "decisions")
+            ):
+                raise ValueError("Identity belongs to a different run")
+        history = self._ledger._foundation_history(db, run_id)
+        if current is not None and not history:
+            history = (self._adopt(db, current),)
+        self._ledger._append_foundation(
+            db,
+            run_id=run_id,
+            project_id=checkpoint.run.project_id,
+            payload=FoundationCheckpointAccepted(
+                expected_revision=expected_revision,
+                revision=revision,
+                checkpoint=checkpoint,
+            ),
+            previous=history[-1] if history else None,
+        )
+        for publication in publications:
+            self._append(db, scope, Publication.model_validate(publication))
         return StoredCheckpoint(revision=revision, checkpoint=checkpoint)
 
+    def _adopt(self, db: sqlite3.Connection, stored: StoredCheckpoint):
+        checkpoint, revision = stored.checkpoint, stored.revision
+        if not self.verify_checkpoint(checkpoint.link):
+            raise UnreconciledCheckpoint("Archived graph checkpoint is unavailable")
+        self._publications(db, checkpoint.run.run_id)
+        return self._ledger._append_foundation(
+            db,
+            run_id=checkpoint.run.run_id,
+            project_id=checkpoint.run.project_id,
+            payload=FoundationCheckpointAccepted(
+                revision=revision,
+                expected_revision=revision,
+                checkpoint=checkpoint,
+                archive_digest=self._archive_digest(db, checkpoint.run.run_id),
+            ),
+            previous=None,
+        )
+
     @staticmethod
+    def _archive_digest(db: sqlite3.Connection, run_id: UUID4) -> str:
+        row = db.execute(
+            "SELECT checkpoint FROM runs WHERE run_id=?", (str(run_id),)
+        ).fetchone()
+        if row is None:
+            raise UnreconciledCheckpoint("Anchored Foundation archive is missing")
+        rows = db.execute(
+            "SELECT event, checkpoint_link FROM events WHERE run_id=? ORDER BY sequence",
+            (str(run_id),),
+        )
+        digest = sha256()
+        for item in (row[0], *(value for row in rows for value in row)):
+            data = item.encode()
+            digest.update(len(data).to_bytes(8, "big"))
+            digest.update(data)
+        return digest.hexdigest()
+
+    def _history(self, db: sqlite3.Connection, run_id: UUID4):
+        history = self._ledger._foundation_history(db, run_id)
+        if history:
+            first = history[0].payload
+            if (
+                isinstance(first, FoundationCheckpointAccepted)
+                and first.archive_digest is not None
+                and self._archive_digest(db, run_id) != first.archive_digest
+            ):
+                raise UnreconciledCheckpoint(
+                    "Anchored Foundation archive digest differs"
+                )
+        return history
+
     def _append(
+        self,
         db: sqlite3.Connection,
-        link: CheckpointLink,
         scope: _Scope,
         publication: Publication,
     ) -> Event:
         event = publication.event
-        existing = db.execute(
-            "SELECT event FROM events WHERE event_id=?", (str(event.event_id),)
-        ).fetchone()
-        if existing:
-            stored = Event.model_validate_json(existing["event"])
+        run_id = scope.run.run_id
+        publications = self._publications(db, run_id)
+        history = self._ledger._foundation_history(db, run_id)
+        snapshot = self._load(db, run_id)
+        assert snapshot is not None and history
+        existing = publications.get(event.event_id)
+        if existing is not None:
+            stored, original_link = existing
             if event.model_dump(exclude={"sequence_number"}) != stored.model_dump(
                 exclude={"sequence_number"}
             ) or event.sequence_number not in {None, stored.sequence_number}:
                 raise ValueError("Event identity already contains a different fact")
+            destinations = tuple(
+                destination
+                for destination in dict.fromkeys(publication.destinations)
+                if self._delivery_row(db, stored.event_id, destination) is None
+            )
+            if destinations:
+                if not self.verify_checkpoint(original_link):
+                    raise UnreconciledCheckpoint(
+                        "Publication checkpoint is unavailable"
+                    )
+                self._ledger._append_foundation(
+                    db,
+                    run_id=run_id,
+                    project_id=scope.run.project_id,
+                    payload=FoundationDeliveryRequested(
+                        publication_id=stored.event_id,
+                        snapshot_revision=snapshot.revision,
+                        destinations=destinations,
+                    ),
+                    previous=history[-1],
+                )
         else:
+            scope.validate_event(event)
             if event.sequence_number is not None:
                 raise ValueError(
                     "SQLite assigns the sequence when an event is first appended"
                 )
-            scope.validate_event(event)
-            sequence = db.execute(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id=?",
-                (str(event.run_id),),
-            ).fetchone()[0]
+            if any(
+                event.event_id in self._publications(db, other_id)
+                for other_id in self._run_ids(db)
+                if other_id != run_id
+            ):
+                raise ValueError("Event identity already contains a different fact")
+            sequence = len(publications) + 1
             stored = event.model_copy(update={"sequence_number": sequence})
-            db.execute(
-                "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
-                (
-                    str(event.event_id),
-                    str(event.run_id),
-                    sequence,
-                    stored.model_dump_json(),
-                    link.model_dump_json(),
+            destinations = tuple(dict.fromkeys(publication.destinations))
+            self._ledger._append_foundation(
+                db,
+                run_id=run_id,
+                project_id=scope.run.project_id,
+                payload=FoundationPublished(
+                    publication=stored,
+                    snapshot_revision=snapshot.revision,
+                    destinations=destinations,
                 ),
+                previous=history[-1],
             )
         db.executemany(
-            "INSERT INTO outbox(event_id, destination) VALUES (?, ?) ON CONFLICT DO NOTHING",
-            [
-                (str(stored.event_id), destination.value)
-                for destination in publication.destinations
-            ],
+            "INSERT INTO ledger_outbox(publication_id, destination) VALUES (?, ?)",
+            [(str(stored.event_id), destination.value) for destination in destinations],
         )
         return stored
 
@@ -549,9 +631,9 @@ class SQLiteStore:
                 raise UnreconciledCheckpoint(
                     "Event requires a linked application checkpoint"
                 )
-            return self._append(
-                db, stored.checkpoint.link, _Scope(stored.checkpoint), publication
-            )
+            if not self._ledger._foundation_history(db, publication.event.run_id):
+                self._adopt(db, stored)
+            return self._append(db, _Scope(stored.checkpoint), publication)
 
     def get_run(self, run_id: UUID4) -> RunState | None:
         stored = self.load_checkpoint(run_id)
@@ -559,28 +641,26 @@ class SQLiteStore:
 
     def list_runs(self) -> tuple[RunState, ...]:
         with self._connect() as db:
-            rows = db.execute("SELECT checkpoint FROM runs ORDER BY run_id").fetchall()
-        return tuple(
-            Checkpoint.model_validate_json(row["checkpoint"]).run for row in rows
-        )
+            db.execute("BEGIN")
+            return tuple(
+                stored.checkpoint.run
+                for run_id in self._run_ids(db)
+                if (stored := self._load(db, run_id)) is not None
+            )
 
     def get_agent_result(self, execution_id: UUID4) -> AgentResult | None:
         with self._connect() as db:
-            row = db.execute(
-                "SELECT runs.checkpoint FROM identities JOIN runs USING(run_id) WHERE kind='execution' AND id=?",
-                (str(execution_id),),
-            ).fetchone()
-        if row:
-            checkpoint = Checkpoint.model_validate_json(row["checkpoint"])
+            db.execute("BEGIN")
             return next(
                 (
                     result
-                    for result in checkpoint.results
+                    for run_id in self._run_ids(db)
+                    if (stored := self._load(db, run_id)) is not None
+                    for result in stored.checkpoint.results
                     if result.identity.execution_id == execution_id
                 ),
                 None,
             )
-        return None
 
     def get_pending_decisions(self, run_id: UUID4) -> tuple[HumanDecisionState, ...]:
         stored = self.load_checkpoint(run_id)
@@ -594,39 +674,128 @@ class SQLiteStore:
 
     def events(self, run_id: UUID4, *, after: int = 0) -> tuple[Event, ...]:
         with self._connect() as db:
-            rows = db.execute(
-                "SELECT event FROM events WHERE run_id=? AND sequence>? ORDER BY sequence",
-                (str(run_id), after),
-            ).fetchall()
-        return tuple(Event.model_validate_json(row["event"]) for row in rows)
-
-    def pending_deliveries(self, destination: Destination) -> tuple[Delivery, ...]:
-        with self._connect() as db:
-            rows = db.execute(
-                "SELECT event, checkpoint_link, attempts, acknowledged, last_error "
-                "FROM outbox JOIN events USING(event_id) WHERE destination=? AND NOT acknowledged "
-                "ORDER BY run_id, sequence",
-                (destination.value,),
-            ).fetchall()
-        return tuple(
-            Delivery(
-                event=Event.model_validate_json(row["event"]),
-                destination=destination,
-                attempts=row["attempts"],
-                acknowledged=bool(row["acknowledged"]),
-                last_error=row["last_error"],
+            db.execute("BEGIN")
+            return tuple(
+                event
+                for event, _ in self._publications(db, run_id).values()
+                if event.sequence_number is not None and event.sequence_number > after
             )
-            for row in rows
-            if self.verify_checkpoint(
-                CheckpointLink.model_validate_json(row["checkpoint_link"])
+
+    @staticmethod
+    def _run_ids(db: sqlite3.Connection) -> tuple[UUID4, ...]:
+        from uuid import UUID
+
+        return tuple(
+            UUID(row[0])
+            for row in db.execute(
+                "SELECT run_id FROM runs UNION SELECT run_id FROM event_log WHERE sequence=1 "
+                "AND json_extract(event, '$.event_type')='foundation.checkpoint_accepted' ORDER BY run_id"
             )
         )
+
+    def _publications(self, db, run_id) -> dict[UUID4, tuple[Event, CheckpointLink]]:
+        history = self._history(db, run_id)
+        result = {}
+        for row in db.execute(
+            "SELECT event_id, sequence, event, checkpoint_link FROM events WHERE run_id=? ORDER BY sequence",
+            (str(run_id),),
+        ):
+            event = decode_event(row["event"])
+            if not isinstance(event, Event):
+                raise UnreconciledCheckpoint(
+                    "Foundation archive contains a committed event"
+                )
+            if (str(event.event_id), event.run_id, event.sequence_number) != (
+                row["event_id"],
+                run_id,
+                row["sequence"],
+            ) or event.sequence_number != len(result) + 1:
+                raise ValueError("Archived publication disagrees with its original row")
+            result[event.event_id] = (
+                event,
+                CheckpointLink.model_validate_json(row["checkpoint_link"]),
+            )
+        link = None
+        for committed in history:
+            payload = committed.payload
+            if isinstance(payload, FoundationCheckpointAccepted):
+                link = payload.checkpoint.link
+            elif isinstance(payload, FoundationPublished):
+                event = payload.publication
+                if (
+                    link is None
+                    or event.event_id in result
+                    or event.sequence_number != len(result) + 1
+                ):
+                    raise ValueError(
+                        "Foundation publications do not agree with history"
+                    )
+                result[event.event_id] = (event, link)
+            elif (
+                isinstance(payload, FoundationDeliveryRequested)
+                and payload.publication_id not in result
+            ):
+                raise ValueError(
+                    "Foundation delivery references an unknown publication"
+                )
+        return result
+
+    @staticmethod
+    def _delivery_row(db, publication_id, destination):
+        return db.execute(
+            "SELECT attempts, acknowledged, last_error FROM ledger_outbox "
+            "WHERE publication_id=? AND destination=? UNION ALL "
+            "SELECT attempts, acknowledged, last_error FROM outbox "
+            "WHERE event_id=? AND destination=? LIMIT 1",
+            (str(publication_id), destination.value) * 2,
+        ).fetchone()
+
+    def pending_deliveries(self, destination: Destination) -> tuple[Delivery, ...]:
+        from navora.ledger.store import IntegrityFailure
+
+        pending = []
+        with self._connect(write=True) as db:
+            for run_id in self._run_ids(db):
+                try:
+                    publications = self._publications(db, run_id)
+                except IntegrityFailure, ValueError:
+                    logger.warning(
+                        "Skipping invalid Foundation publications for run %s", run_id
+                    )
+                    continue
+                for event, link in publications.values():
+                    row = self._delivery_row(db, event.event_id, destination)
+                    if (
+                        row is None
+                        or row["acknowledged"]
+                        or not self.verify_checkpoint(link)
+                    ):
+                        continue
+                    db.execute(
+                        "INSERT INTO ledger_outbox VALUES (?, ?, ?, 0, ?) ON CONFLICT DO NOTHING",
+                        (
+                            str(event.event_id),
+                            destination.value,
+                            row["attempts"],
+                            row["last_error"],
+                        ),
+                    )
+                    pending.append(
+                        Delivery(
+                            event=event,
+                            destination=destination,
+                            attempts=row["attempts"],
+                            acknowledged=False,
+                            last_error=row["last_error"],
+                        )
+                    )
+        return tuple(pending)
 
     def record_delivery(self, delivery: Delivery, *, accepted: bool) -> None:
         with self._connect(write=True) as db:
             db.execute(
-                "UPDATE outbox SET attempts=attempts+1, acknowledged=?, last_error=? "
-                "WHERE event_id=? AND destination=? AND NOT acknowledged",
+                "UPDATE ledger_outbox SET attempts=attempts+1, acknowledged=?, last_error=? "
+                "WHERE publication_id=? AND destination=? AND NOT acknowledged",
                 (
                     accepted,
                     None if accepted else "Destination did not acknowledge delivery",

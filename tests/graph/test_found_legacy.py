@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 from factory import Factory
+from helpers import archived_event
 
 from navora.contracts.state import (
     AcceptanceCriterion,
@@ -33,8 +34,10 @@ def legacy(tmp_path):
             AcceptanceCriterion(key="A1", text="It works", requirement_keys=("R1",)),
         ),
     )
-    runtime.ledger.record(
+    archived_event(
+        runtime.ledger,
         intake.identity.run_id,
+        None,
         "run.created",
         "run",
         {"project_id": intake.identity.project_id, "intake": intake},

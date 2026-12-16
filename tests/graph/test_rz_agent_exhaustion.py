@@ -125,20 +125,20 @@ def test_rz_high2_an_ordinary_tool_error_still_goes_back_to_the_model_for_correc
 
 
 def test_rz_low2_per_call_model_windows_plus_backoff_never_exceed_the_invocation_hard_limit(
-    rig, monkeypatch
+    rig,
 ):
     # Each retry builds a fresh model watchdog, but it is clamped to the time the invocation has left.
     hard, windows = 40, []
-    real = AgentGraph._call_timeout
-
-    def spy_window(self, agent):
-        timeout = real(self, agent)
-        windows.append(timeout.absolute_seconds)
-        return timeout
-
-    monkeypatch.setattr(AgentGraph, "_call_timeout", spy_window)
 
     def half_a_window(_):
+        dispatches = [
+            item
+            for item in rig.events("execution.timer_started")
+            if "dispatch_ordinal" in item.data
+        ]
+        timer = dispatches[-1]
+        assert timer.data["dispatch_ordinal"] == len(windows) + 1
+        windows.append(timer.data["timeout"]["absolute_seconds"])
         rig.clock.now += windows[-1] / 2
         raise TransientFailure
 

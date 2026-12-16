@@ -18,7 +18,7 @@ def ledger_control(ledger, run_id, terminator=None, **options):
     refused: list[str] = []
 
     def record(event, key, data):
-        ledger.record(run_id, event, key, data)
+        ledger._record_control(run_id, event, f"test:{key}", data)
 
     control = ExecutionControl(
         clock=lambda: 0.0,

@@ -66,7 +66,17 @@ def test_a_deterministic_cause_is_only_a_recommendation(tmp_path):
     report = r.run(request=request)
     new = r.types()[len(before) :]
     # DG11: no reservation, attempt, readiness change or transition comes from diagnosis.
-    assert all(kind.startswith(("diagnosis.", "tool.")) for kind in new), new
+    assert all(
+        kind.startswith(("diagnosis.", "tool."))
+        or kind
+        in {
+            "execution.timer_started",
+            "execution.timer_observed",
+            "operation.dispatch_intent",
+            "operation.settled",
+        }
+        for kind in new
+    ), new
     assert [r.factory.spec(r, name).retries_used for name in ("root", "api")] == [0, 0]
     assert report.recommended_action == "targeted_rework"
 

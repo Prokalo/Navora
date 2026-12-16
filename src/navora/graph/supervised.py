@@ -10,6 +10,7 @@ Contract for callers (tool executor, agent graph):
 - `ctx.token` (CancelToken) goes to the worker so cooperative work can stop. `ctx.guard()` wraps
   every callback the worker makes into caller code (progress, warnings): it serializes with
   `report` and raises `Abandoned` once the outcome is decided. Never call callbacks outside it.
+- A caller with final admission checks calls `ctx.enter()` immediately before invoking its adapter.
 - `report(signals)` runs on the supervisor under `ctx.lock` for each new watchdog signal
   (warnings, the soft-deadline decision). If it fails at the soft deadline the soft limit is denied.
 - Deadlines use the Watchdog's injected clock. Each tick polls it and evaluates `cancelled()`
@@ -67,6 +68,7 @@ class Context:
     def __init__(self, token: CancelToken, lock: threading.RLock):
         self.token, self.lock = token, lock
         self.abandoned = False
+        self.entered = False
         self._gate = (
             threading.Lock()
         )  # guards the result only; never held across a callback
@@ -78,6 +80,13 @@ class Context:
                 raise Abandoned
             yield
 
+    def enter(self) -> None:
+        """Mark adapter admission before the supervisor can abandon the worker."""
+        with self._gate:
+            if self.abandoned or self.token.cancelled:
+                raise Abandoned
+            self.entered = True
+
 
 @dataclass(frozen=True)
 class Supervised[T]:
@@ -87,6 +96,7 @@ class Supervised[T]:
     stopped_within_grace: bool
     operation_id: str
     reason: str = ""
+    entered: bool = False
 
 
 def thread_control(
@@ -95,6 +105,7 @@ def thread_control(
     grace_seconds: float,
     notify: Callable[[dict], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
+    last_sequence: int = 0,
 ) -> ExecutionControl:
     """Control for worker threads; pass policy.factory.execution_control.cancellation_grace_seconds."""
     return ExecutionControl(
@@ -103,6 +114,7 @@ def thread_control(
         record=record,
         terminator=ThreadTerminator(),
         notify=notify,
+        last_sequence=last_sequence,
         grace_seconds=grace_seconds,
         poll_seconds=min(0.02, grace_seconds),
     )
@@ -184,6 +196,7 @@ def run_supervised[T](
     def enforce(action: Action, reason: str, outcome: Outcome) -> Supervised[T]:
         with ctx._gate:
             ctx.abandoned = True  # from here on nothing the worker does is seen
+            entered = ctx.entered
         control.request(
             scope, action, reason, evidence={"signals": [str(s) for s in seen]}
         )
@@ -198,20 +211,21 @@ def run_supervised[T](
             stopped,
             op,
             reason,
+            entered,
         )
 
     threading.Thread(target=work, daemon=True, name=f"supervised-{op}").start()
     try:
-        while (
-            True
-        ):  # the last pass also judges a result that arrives after a deadline or cancel
+        while True:
+            # A result arriving during these checks needs a final supervision pass.
+            worker_done = done.is_set()
             tick()
             if expired := TIMEOUTS & set(seen):
                 return enforce(Action.INTERRUPT, str(min(expired)), Outcome.TIMEOUT)
             if token.cancelled or cancelled():
                 reason = token.reason if token.cancelled else "run_cancelled"
                 return enforce(Action.CANCEL, reason, Outcome.CANCELLED)
-            if done.is_set():
+            if worker_done:
                 break
             done.wait(poll_seconds)
     finally:
@@ -223,4 +237,6 @@ def run_supervised[T](
     ok, payload = box[0]
     if not ok:
         raise payload
-    return Supervised(Outcome.RETURNED, payload, tuple(seen), True, op)
+    return Supervised(
+        Outcome.RETURNED, payload, tuple(seen), True, op, entered=ctx.entered
+    )

@@ -11,7 +11,13 @@ from dataclasses import dataclass
 from typing import cast
 from uuid import UUID
 
-from navora.backoff import BackoffDecision, Randomness, Waited, schedule, wait
+from navora.backoff import Randomness, Waited, schedule, wait
+from navora.contracts.committed_events import (
+    RetryClassified,
+    RetryDenied,
+    RetryPlanRecorded,
+    RetryWaitRecorded,
+)
 from navora.graph.retry import RetryEngine
 from navora.ledger.store import Ledger
 from navora.policy import Policy
@@ -65,10 +71,16 @@ def restore_watchdog(
     ledger: Ledger, run_id: UUID, operation_id: UUID, attempts: int
 ) -> WatchdogState | None:
     """Elapsed time and the soft decision recorded before a restart, so a limit is never reset."""
+    if not attempts:
+        return None
+    start = ledger._timer_anchor(run_id, "tool.started", operation_id)
+    now = ledger.clock()
+    if start is None or now < start.timestamp:
+        return WatchdogState(latched=(Signal.CLOCK_UNCERTAIN,))
     key = f"{operation_id}:{attempts}"
     # The latest record of the last dispatch wins: schedules, waits and failed-attempt stamps.
-    elapsed = [
-        cast(float, event.data["elapsed_seconds"])
+    samples = [
+        event
         for kind, suffix in (
             ("retry.scheduled", ""),
             ("retry.scheduled", ":waited"),
@@ -78,9 +90,22 @@ def restore_watchdog(
         if (event := ledger.find(run_id, kind, f"{key}{suffix}"))
         and "elapsed_seconds" in event.data
     ]
-    if not elapsed:
-        return None
-    state = WatchdogState(active_seconds=max(elapsed))
+    active = (now - start.timestamp).total_seconds()
+    if any(now < event.timestamp for event in samples):
+        return WatchdogState(latched=(Signal.CLOCK_UNCERTAIN,))
+    state = WatchdogState(
+        active_seconds=max(
+            [
+                active,
+                *(
+                    cast(float, event.data["elapsed_seconds"])
+                    + (now - event.timestamp).total_seconds()
+                    for event in samples
+                ),
+            ]
+        ),
+        idle_seconds=active,
+    )
     soft = ledger.find(run_id, "watchdog.soft_decision", f"{operation_id}:soft")
     if soft is not None:
         decision = SoftDecision.model_validate(
@@ -109,7 +134,6 @@ def gate_retry(
     sleep: Callable[[float], None] | None,
     clock: Callable[[], float],
     randomness: Randomness | None = None,
-    retry_after: float | None = None,
 ) -> Gate:
     """Authorize retry `ordinal` of one operation, waiting out its backoff. Replays reuse every record.
 
@@ -124,71 +148,93 @@ def gate_retry(
         sleep = None
     key = f"{operation_id}:{ordinal}"
     scheduled = ledger.find(run_id, "retry.scheduled", key)
-    decision = schedule(
-        policy.factory.retry_backoff,
-        ordinal,
-        randomness=randomness or random.Random(),
-        retry_after=retry_after,
-        remaining_seconds=remaining_seconds(watchdog),
-        recorded=(
-            BackoffDecision.model_validate(scheduled.data["decision"])
-            if scheduled
-            else None
-        ),
-    )
+    if scheduled is None:
+        classification = ledger.find(run_id, "retry.decided", key)
+        decision = schedule(
+            policy.factory.retry_backoff,
+            ordinal,
+            randomness=randomness or random.Random(),
+            retry_after=(
+                RetryClassified.model_validate(classification.data).retry_after
+                if classification is not None
+                else None
+            ),
+            remaining_seconds=remaining_seconds(watchdog),
+        )
+        delay = decision.selected_delay
+    else:
+        plan = RetryPlanRecorded.model_validate(scheduled.data)
+        decision = plan.decision
+        delay = decision.selected_delay
+        now = ledger.clock()
+        if now < scheduled.timestamp:
+            return Gate(False, "deadline_exhausted")
+        if plan.next_eligible_at is not None:
+            delay = min(delay, max(0, (plan.next_eligible_at - now).total_seconds()))
+        if decision.allowed:
+            if ledger.find(run_id, "retry.scheduled", f"{key}:waited"):
+                delay = 0
+            left = remaining_seconds(watchdog)
+            if left <= 0:
+                return Gate(False, "deadline_exhausted")
+            if delay >= left:
+                return Gate(False, "delay_exceeds_deadline")
     # A delay that cannot fit the deadline is denied before any budget is reserved (RA02).
-    if (
-        decision.allowed
-        and retry.reserve_runtime(run_id, operation_id, ordinal) is None
+    if decision.allowed and (
+        retry.reserve_runtime(run_id, operation_id, ordinal) is None
+        or ledger.find(run_id, "retry.reserved", f"runtime:{key}") is None
     ):
         return Gate(False, "retries_exhausted")
     if (
         scheduled is None
     ):  # the drawn delay is kept, so a replay never redraws the jitter
-        ledger.record(
+        watchdog.checkpoint()
+        ledger._record_retry_step(
             run_id,
-            "retry.scheduled",
             key,
-            {
-                "operation_id": operation_id,
-                "ordinal": ordinal,
-                "decision": decision,
-                "elapsed_seconds": watchdog.snapshot().active_seconds,
-            },
+            RetryPlanRecorded(
+                operation_id=operation_id,
+                ordinal=ordinal,
+                decision=decision,
+                elapsed_seconds=watchdog.snapshot().active_seconds,
+            ),
         )
     if not decision.allowed:
-        ledger.record(
+        ledger._record_retry_step(
             run_id,
-            "retry.denied",
             f"{key}:{decision.reason}",
-            {
-                "operation_id": operation_id,
-                "ordinal": ordinal,
-                "reason": decision.reason,
-            },
+            RetryDenied.model_validate(
+                {
+                    "operation_id": operation_id,
+                    "ordinal": ordinal,
+                    "reason": decision.reason,
+                }
+            ),
         )
         return Gate(False, decision.reason)
     if ledger.find(run_id, "retry.scheduled", f"{key}:waited"):
         return Gate(True, "scheduled")  # waited before a crash
     with watchdog.expected_wait():  # counts toward soft and hard time, not inactivity
         waited = wait(
-            decision.selected_delay,
+            delay,
             _Polled(cancelled),
             sleep=sleep,
             clock=clock,
-            poll=POLL_SECONDS if sleep is None else decision.selected_delay,
+            poll=POLL_SECONDS if sleep is None else delay,
         )
-    # An interrupted wait is kept under its own key: the resumed retry must wait in full.
-    ledger.record(
+    watchdog.checkpoint()
+    # An interrupted wait keeps its own receipt. Restart uses the committed eligibility.
+    ledger._record_retry_step(
         run_id,
-        "retry.scheduled",
         f"{key}:{'cancelled' if waited.cancelled else 'waited'}",
-        {
-            "operation_id": operation_id,
-            "ordinal": ordinal,
-            **waited.model_dump(),
-            "elapsed_seconds": watchdog.snapshot().active_seconds,
-        },
+        RetryWaitRecorded.model_validate(
+            {
+                "operation_id": operation_id,
+                "ordinal": ordinal,
+                **waited.model_dump(),
+                "elapsed_seconds": watchdog.snapshot().active_seconds,
+            }
+        ),
     )
     return Gate(
         not waited.cancelled, "cancelled" if waited.cancelled else "scheduled", waited

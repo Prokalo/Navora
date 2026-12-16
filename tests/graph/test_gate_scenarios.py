@@ -1,7 +1,9 @@
 """SPEC-002.8 section 8 (EDD): versioned offline scenarios with exact expected outcomes."""
 
 import json
+import sqlite3
 from collections import Counter
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 
@@ -11,6 +13,7 @@ from mg_support import events
 from test_adversarial_transitions import Run
 from test_runtime_recovery import failing
 
+from navora.contracts.committed_events import CommittedEvent
 from navora.contracts.lifecycle import Cause
 from navora.contracts.state import Action, DecisionType, ErrorCategory, Stage, Status
 from navora.graph.models import ModelResponse
@@ -135,6 +138,13 @@ def test_scenario(tmp_path, monkeypatch, scenario):
         "events": lambda: {
             name: len(events(factory, outcome, name)) for name in expect["events"]
         },
+        "notifications": lambda: {
+            item.data["kind"]: factory.runtime.ledger.notification_status(
+                outcome.run_id, item.data["dedup_key"]
+            )
+            for item in events(factory, outcome, "notification.requested")
+            if item.data["kind"] in expect["notifications"]
+        },
         "notified": lambda: {
             name: Counter(item.kind for item in factory.transport.sent)[name]
             for name in expect["notified"]
@@ -147,3 +157,11 @@ def test_scenario(tmp_path, monkeypatch, scenario):
         },
     }
     assert {key: actual[key]() for key in expect} == expect
+    with closing(sqlite3.connect(ledger.path)) as db:
+        rows = db.execute(
+            "SELECT event FROM event_log WHERE run_id=? ORDER BY sequence",
+            (str(run_id),),
+        ).fetchall()
+    wire = tuple(CommittedEvent.model_validate_json(raw) for (raw,) in rows)
+    assert len(wire) == state.cursor and all(event.run_id == run_id for event in wire)
+    assert ledger.replay(run_id) == state

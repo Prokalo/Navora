@@ -1,14 +1,14 @@
-from datetime import timedelta
-
 """RV02-RV05: retry accounting, hierarchical reservations, concurrency and idempotency."""
 
 from threading import Barrier, Thread
 
 import pytest
+from helpers import archived_event
 from ra_support import make_family, used
+from test_human import authorize_retry
 
 from navora.contracts.budgets import ReworkOrigin
-from navora.contracts.execution import BudgetKind
+from navora.contracts.execution import BudgetKind, Charge, RetryReservation
 from navora.graph.retry import NoCharge, RetryEngine
 from navora.identifiers import derive
 from navora.ledger.store import PersistenceFailure
@@ -81,12 +81,13 @@ def test_rv02_technical_exhaustion_never_charges_specifications(
 
 def test_rv02_diagnostic_rounds_stop_at_three(ledger, run_id, family):
     parent, _ = family
-    ledger.record(
+    archived_event(
+        ledger,
         run_id,
+        parent,
         "diagnosis.started",
         "d",
         {"diagnosis_id": derive("d"), "failure_stage": "INTEGRATE"},
-        spec_id=parent,
     )
     for number in (1, 2, 3):
         ledger.record(
@@ -105,59 +106,43 @@ def test_rv02_diagnostic_rounds_stop_at_three(ledger, run_id, family):
 
 
 def test_rv02_grants_stay_separate_from_automatic_counts(
-    ledger, run_id, clock, family, retries
+    ledger, run_id, family, retries
 ):
     _, (a, _) = family
     retries.reserve(run_id, "r1", (a,))
     retries.reserve(run_id, "r2", (a,))
-    decision = {
-        "decision_id": derive("d"),
-        "spec_id": a,
-        "decision_type": "INTERVENTION",
-        "reason": "exhausted",
-        "available_actions": ["RETURN_TO_BUILDER", "REVISE_AND_REPLAN", "CANCEL"],
-        "requested_at": clock(),
-    }
-    ledger.record(run_id, "spec.transitioned", "pause", {"status": "PAUSED"}, spec_id=a)
-    ledger.record(
-        run_id,
-        "human.requested",
-        "d",
-        {
-            "decision": decision,
-            "action": "intervention",
-            "expires_at": clock() + timedelta(days=1),
-        },
-    )
-    ledger.record(
-        run_id,
-        "human.decided",
-        "d",
-        {
-            "responder": "owner",
-            "decision": {
-                **decision,
-                "status": "RESOLVED",
-                "selected_action": "RETURN_TO_BUILDER",
-                "instructions": "fix it",
-                "additional_retry_budget": 1,
-                "resolved_at": clock(),
-            },
-        },
-    )
-    ledger.record(
-        run_id, "human.consumed", "d", {"decision_id": derive("d")}, spec_id=a
-    )
-    retries.grant(run_id, derive("d"))
-    assert retries.reserve(run_id, "r3", (a,)).charges[0].grant_id == derive("d")
+    decision_id = authorize_retry(ledger, run_id, a)
+    retries.grant(run_id, decision_id)
+    assert retries.reserve(run_id, "r3", (a,)).charges[0].grant_id == decision_id
     state = ledger.state(run_id)
     assert state.spec(a).retries_used == 2  # automatic count untouched by the grant
-    assert state.grants[str(derive("d"))].used == 1
+    assert state.grants[str(decision_id)].used == 1
     # A grant never extends runtime budgets.
     op = derive("op")
     for ordinal in (1, 2, 3, 4):
         last = retries.reserve_runtime(run_id, op, ordinal)
     assert last is None
+
+
+def test_revoking_the_decision_blocks_a_grant_before_its_update(
+    ledger, run_id, family, retries
+):
+    _, (spec_id, _) = family
+    decision_id = authorize_retry(ledger, run_id, spec_id)
+    grant = retries.grant(run_id, decision_id)
+    ledger._invalidate_human(run_id, decision_id, spec_id)
+    before = ledger.state(run_id)
+    assert before.grants[str(grant.grant_id)].revoked_at is None
+    claim = RetryReservation(
+        round_key="late",
+        charges=(
+            Charge(scope_id=spec_id, grant_id=grant.grant_id, expected_consumed=0),
+        ),
+    )
+    with pytest.raises(ValueError, match="active, unspent grant"):
+        ledger.record(run_id, "retry.reserved", claim.round_key, {"reservation": claim})
+    assert ledger.replay(run_id) == before
+    assert ledger.head(run_id) == before.cursor
 
 
 @pytest.mark.parametrize(

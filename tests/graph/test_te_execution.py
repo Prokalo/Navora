@@ -47,14 +47,14 @@ def crash_at(point):
 
 
 def failing_writes(rig, monkeypatch, event_type, error):
-    original = rig.ledger.record
+    original = rig.ledger._append
 
-    def record(run_id, kind, *args, **fields):
+    def record(db, run_id, kind, *args, **fields):
         if kind == event_type:
             raise error
-        return original(run_id, kind, *args, **fields)
+        return original(db, run_id, kind, *args, **fields)
 
-    monkeypatch.setattr(rig.ledger, "record", record)
+    monkeypatch.setattr(rig.ledger, "_append", record)
 
 
 def swallow(attempt):
@@ -396,7 +396,7 @@ def test_ac12_crash_before_intent_leaves_nothing_to_reconcile(rig, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("event_type", ["tool.validating", "tool.completed"])
+@pytest.mark.parametrize("event_type", ["tool.validating", "operation.settled"])
 def test_ac12_lost_outcome_write_is_neither_success_nor_replayed(
     rig, monkeypatch, event_type
 ):
@@ -542,8 +542,20 @@ def test_ac16_legacy_terminal_result_is_preserved_without_dispatch(legacy):
     assert result.status == ToolStatus.COMPLETED and result.reused and spy.calls == []
 
 
-def test_ac16_ambiguous_legacy_operation_is_blocked_not_replayed(legacy):
-    _, engine, context, spy = legacy
+@pytest.mark.parametrize("entry", ["execute", "settle"])
+def test_ac16_ambiguous_legacy_operation_is_blocked_not_replayed(legacy, entry):
+    ledger, engine, context, spy = legacy
     spy.verdict = NOT_EXECUTED
+    operation = next(
+        item
+        for item in ledger.state(context.run_id).operations.values()
+        if item.status == ToolStatus.RUNNING
+    )
+    if entry == "settle":
+        assert (
+            engine.settle(context.run_id, operation.operation_id) == ToolStatus.PAUSED
+        )
     result = run(engine, context, key="interrupted", path="a")
     assert result.status == ToolStatus.PAUSED and spy.calls == []
+    assert not spy.reconciled
+    assert ledger.replay(context.run_id) == ledger.state(context.run_id)

@@ -256,17 +256,45 @@ def test_a_grant_is_spent_separately_and_only_on_its_exhausted_scope():
         Charge(kind="runtime", scope_id=derive("a"), grant_id=derive("g"))
 
 
+def failed_attempt_reservation(ledger, run_id, charge):
+    attempt_id = derive(run_id, charge.scope_id, "failed-attempt")
+    ledger.record(
+        run_id,
+        "attempt.started",
+        str(attempt_id),
+        {"attempt_id": attempt_id, "trigger": "initial"},
+        spec_id=charge.scope_id,
+    )
+    failure = ledger.record(
+        run_id,
+        "attempt.finished",
+        str(attempt_id),
+        {"attempt_id": attempt_id, "status": "FAILED", "failure_stage": "TEST"},
+        spec_id=charge.scope_id,
+    )
+    key = f"rework:{attempt_id}:1"
+    return b.reservation(
+        charge,
+        key=key,
+        reservation_id=derive(run_id, "reservation", key),
+        trigger_ref=f"event:{failure.event_id}",
+    )
+
+
 def test_the_ledger_rejects_a_stale_reservation(ledger, run_id, intake):
     spec_id = initialize_root(ledger, run_id, intake)
-    stale = b.reservation(Charge(scope_id=spec_id, expected_consumed=1))
+    stale = failed_attempt_reservation(
+        ledger, run_id, Charge(scope_id=spec_id, expected_consumed=1)
+    )
     with pytest.raises(ValueError, match="stale"):
-        ledger.record(run_id, "retry.reserved", "round-1", {"reservation": stale})
+        ledger.record(run_id, "retry.reserved", stale.round_key, {"reservation": stale})
     assert ledger.state(run_id).spec(spec_id).retries_used == 0
 
 
 @pytest.mark.parametrize("scope", [None, "another-spec"])
 def test_rework_needs_a_reservation_that_covers_it(ledger, run_id, intake, scope):
     spec_id = initialize_root(ledger, run_id, intake)
+    permit = "round-1"
     if scope:
         other = b.spec_state(scope, parent="x").model_copy(
             update={"parent_spec_id": spec_id}
@@ -274,9 +302,11 @@ def test_rework_needs_a_reservation_that_covers_it(ledger, run_id, intake, scope
         ledger.record(
             run_id, "spec.initialized", scope, {"spec": other}, spec_id=other.spec_id
         )
-        ledger.record(
-            run_id, "retry.reserved", "round-1", {"reservation": b.reservation(scope)}
+        reservation = failed_attempt_reservation(
+            ledger, run_id, Charge(scope_id=other.spec_id, expected_consumed=0)
         )
+        permit = reservation.round_key
+        ledger.record(run_id, "retry.reserved", permit, {"reservation": reservation})
     with pytest.raises(ValueError, match="reservation that covers"):
         ledger.record(
             run_id,
@@ -285,7 +315,7 @@ def test_rework_needs_a_reservation_that_covers_it(ledger, run_id, intake, scope
             {
                 "attempt_id": derive("a"),
                 "trigger": "rework",
-                "permit": "round-1",
+                "permit": permit,
             },
             spec_id=spec_id,
         )

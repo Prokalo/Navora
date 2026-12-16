@@ -528,7 +528,12 @@ TOOL_TRANSITIONS: Mapping[ToolStatus, frozenset[ToolStatus]] = {
         {ToolStatus.COMPLETED, ToolStatus.FAILED, ToolStatus.RECONCILING}
     ),
     ToolStatus.RETRYING: frozenset(
-        {ToolStatus.RUNNING, ToolStatus.DENIED, ToolStatus.FAILED}
+        {
+            ToolStatus.RUNNING,
+            ToolStatus.DENIED,
+            ToolStatus.FAILED,
+            ToolStatus.RECONCILING,
+        }
     ),
     ToolStatus.RECONCILING: frozenset(
         {
@@ -573,6 +578,13 @@ class OperationRecord(Record):
     operation_attempt_id: UUID4 | None = None  # the latest dispatch
 
 
+class RecoveryOutcome(StrEnum):
+    REUSE_RESERVATION_AND_DISPATCH = "reuse_reservation_and_dispatch"
+    REUSE_RESULT = "reuse_result"
+    RECONCILE_FIRST = "reconcile_first"
+    PAUSE = "pause"
+
+
 class Route(StrEnum):
     RUNTIME_RETRY = "runtime_retry"
     MODEL_CORRECTION = "model_correction"
@@ -584,6 +596,12 @@ class Route(StrEnum):
     CLARIFY = "clarify"
     BLOCK = "block"
     ESCALATE = "escalate"
+
+
+class RetryDecision(Record):
+    route: Route
+    category: ErrorCategory
+    reason: NonEmptyString
 
 
 ROUTES: Mapping[ErrorCategory, Route] = {

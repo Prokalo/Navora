@@ -161,6 +161,7 @@ class ExecutionControl:
         notify: Callable[[dict[str, Any]], None] | None = None,
         grace_seconds: float = 10,
         poll_seconds: float = 1,
+        last_sequence: int = 0,
     ):
         self.clock, self.wait, self.record = clock, wait, record
         self.terminator, self.notify = terminator, notify
@@ -168,7 +169,9 @@ class ExecutionControl:
         self.root = CancelToken()
         self._scopes: dict[str, _Scope] = {}
         self._lock = threading.RLock()
-        self._seq = 0
+        self._seq = last_sequence
+        self._quarantines: set[str] = set()
+        self._requests: dict[str, tuple[str, Action]] = {}
 
     # -- scope tree --------------------------------------------------------
 
@@ -199,7 +202,11 @@ class ExecutionControl:
                 requires,
                 token,
                 Status.CANCELLED if token.cancelled else status,
+                blocked=name in self._quarantines,
+                quarantined=name in self._quarantines,
             )
+            if name in self._quarantines:
+                token.cancel("quarantined")
             return token
 
     def status(self, scope: str) -> Status:
@@ -209,19 +216,76 @@ class ExecutionControl:
         return self._scopes[scope].token
 
     def quarantined(self, scope: str) -> bool:
-        return self._scopes[scope].quarantined
+        with self._lock:
+            return scope in self._quarantines or (
+                scope in self._scopes and self._scopes[scope].quarantined
+            )
+
+    def restore_quarantine(self, scope: str, held: bool) -> None:
+        """Load a committed quarantine or release without issuing a control action."""
+        with self._lock:
+            existing = self._scopes.get(scope)
+            if held:
+                self._quarantines.add(scope)
+                if existing is not None:
+                    existing.quarantined = existing.blocked = True
+                    existing.token.cancel("quarantined")
+            elif scope in self._quarantines:
+                self._quarantines.remove(scope)
+                if existing is not None:
+                    existing.quarantined = existing.blocked = False
+                    self._renew_token(existing)
+
+    def blocked(self, scope: str) -> bool:
+        with self._lock:
+            return self.quarantined(scope) or any(
+                held == scope for held, _ in self._requests.values()
+            )
+
+    def restore_request(self, key: str, scope: str, action: Action) -> None:
+        with self._lock:
+            self._requests[key] = (scope, action)
+
+    def restore_termination(self, key: str, confirmed: bool) -> None:
+        with self._lock:
+            # A confirmed interrupt ends the stop request. Effect proof is separate.
+            if (
+                confirmed
+                and self._requests.get(key, (None, None))[1] == Action.INTERRUPT
+            ):
+                self._requests.pop(key)
+
+    def restore_release(self, scope: str) -> None:
+        with self._lock:
+            for held in tuple(self._quarantines):
+                if held == scope or held.startswith(f"{scope}:"):
+                    self.restore_quarantine(held, False)
+            self._requests = {
+                key: (held, action)
+                for key, (held, action) in self._requests.items()
+                if action != Action.INTERRUPT
+                or (held != scope and not held.startswith(f"{scope}:"))
+            }
+
+    def _renew_token(self, scope: _Scope) -> None:
+        parent = self._scopes[scope.parent].token if scope.parent else self.root
+        scope.token = parent.child()
 
     def quarantine(self, scope: str, reason: str) -> None:
-        """Contain a scope whose worker could not be stopped; nothing in this phase lifts it."""
+        """Contain a scope whose worker could not be stopped."""
         with self._lock:
             s = self._scopes[scope]
-            s.quarantined = s.blocked = True
-            s.uncertain |= s.in_flight
-            s.in_flight = set()
             self._seq += 1
             key = f"{scope}:{self._seq}"
-        s.token.cancel(reason)
-        self.record("control.quarantined", key, {"scope": scope, "reason": reason})
+            try:
+                self.record(
+                    "control.quarantined", key, {"scope": scope, "reason": reason}
+                )
+            finally:
+                s.quarantined = s.blocked = True
+                s.uncertain |= s.in_flight
+                s.in_flight = set()
+                s.token.cancel(reason)
 
     def idle(self, scope: str) -> bool:
         """True when every worker of the scope and of the attempts under it has stopped."""
@@ -253,14 +317,16 @@ class ExecutionControl:
                 or not all(self.terminator.stopped(x.name) for x in below)
             ):
                 return False
-            for x in below:  # the attempts under it were contained with it
-                x.quarantined = x.blocked = False
             self._seq += 1
             key = f"{scope}:{self._seq}"
-        self.record(
-            "control.released", key, {"scope": scope, "decision": authorization}
-        )
-        return True
+            self.record(
+                "control.released", key, {"scope": scope, "decision": authorization}
+            )
+            for x in below:  # the attempts under it were contained with it
+                self._quarantines.discard(x.name)
+                x.quarantined = x.blocked = False
+            self._renew_token(s)
+            return True
 
     def uncertain(self, scope: str) -> frozenset[str]:
         return frozenset(self._scopes[scope].uncertain)
@@ -277,7 +343,7 @@ class ExecutionControl:
 
     def _open(self, scope: _Scope) -> bool:
         return not any(
-            c.blocked or c.quarantined or c.uncertain or c.token.cancelled
+            c.blocked or self.blocked(c.name) or c.uncertain or c.token.cancelled
             for c in self._chain(scope)
         ) and not any(c.status in _IDLE for c in self._chain(scope))
 
