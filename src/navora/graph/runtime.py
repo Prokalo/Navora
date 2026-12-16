@@ -4,7 +4,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -12,6 +12,7 @@ import langsmith
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
+from navora.clock import utc_now
 from navora.config import ConfigurationError
 from navora.contracts.identity import ProjectIdentity, RunIdentity, SpecIdentity
 from navora.contracts.intake import ContextRef, SpecIntake, authorize_intake
@@ -80,7 +81,7 @@ class Runtime:
         backend: Backend,
         transport: Transport,
         protected_paths: tuple[Path, ...] = (),
-        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        clock: Callable[[], datetime] = utc_now,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         crash: Callable[[str], None] = lambda point: None,

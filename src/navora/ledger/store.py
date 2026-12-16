@@ -13,6 +13,7 @@ from uuid import UUID
 
 from pydantic import UUID4, BaseModel, JsonValue, ValidationError
 
+from navora.clock import utc_now
 from navora.contracts.agent import AgentInput, PlannerOutput
 from navora.contracts.budgets import counter_key
 from navora.contracts.committed_events import (
@@ -232,7 +233,7 @@ class RunCreatedPayload(Record):
 
 
 class Ledger:
-    def __init__(self, path: Path, *, clock: Clock = lambda: datetime.now(UTC)):
+    def __init__(self, path: Path, *, clock: Clock = utc_now):
         self.path = Path(path).resolve()
         self.clock = clock
         with self._connect() as db:

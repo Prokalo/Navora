@@ -153,6 +153,8 @@ def main() -> None:
         help="absolute path to the owner's revocations.yaml (needed when installed)",
     )
     revocations = parser.parse_args().revocations
+    if not revocations.is_absolute():
+        parser.error("--revocations must be an absolute path")
     with TemporaryDirectory(prefix="navora-graph-") as directory:
         print("\n".join(run_demo(Path(directory), revocations=revocations)))
 
