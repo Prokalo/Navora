@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from factory import INTEGRATION, THREE, Factory
 
+from navora.contracts.committed_events import CommittedEvent, ToolRequested
 from navora.contracts.monitor import project_tasks
 from navora.contracts.persistence import CheckpointLink, SQLiteStore
 from navora.contracts.state import Action, Role, Status
@@ -15,6 +16,7 @@ from navora.graph import runtime as runtime_module
 from navora.graph.models import ModelResponse
 from navora.ledger.redaction import REDACTED
 from navora.ledger.store import PersistenceFailure
+from navora.ledger.wire import decode_ledger_event
 from navora.policy import Policy
 from navora.tools.contracts import ToolCall
 from navora.tools.git_tags import fetch_git_tags
@@ -121,6 +123,78 @@ def test_an_approval_cannot_be_spent_twice(tmp_path):
     )
 
 
+def test_delivery_records_the_exact_adapter_receipts(tmp_path):
+    factory = Factory(tmp_path)
+    done = factory.finish(factory.start())
+    assert done.status == Status.COMPLETED
+    with sqlite3.connect(factory.runtime.ledger.path) as db:
+        rows = db.execute(
+            "SELECT event FROM event_log WHERE run_id=? ORDER BY sequence",
+            (str(done.run_id),),
+        ).fetchall()
+    decoded = [decode_ledger_event(raw) for (raw,) in rows]
+    events = {event.event_id: event for event in decoded}
+    delivery = [
+        event
+        for event in events.values()
+        if isinstance(event, CommittedEvent) and event.event_type == "delivery.updated"
+    ]
+    assert [len(event.evidence_refs) for event in delivery] == [1, 2, 1, 1]
+    protected_requests = {
+        event.payload.name: event
+        for event in decoded
+        if isinstance(event, CommittedEvent)
+        and isinstance(event.payload, ToolRequested)
+        and event.payload.name in {"merge_pull_request", "deploy"}
+    }
+    merge = protected_requests["merge_pull_request"]
+    consumed = events[merge.causation_id]
+    assert isinstance(merge.payload, ToolRequested)
+    assert isinstance(consumed, CommittedEvent)
+    assert consumed.event_type == "human.consumed"
+    assert consumed.decision_id == merge.payload.approval_id
+    assert protected_requests["deploy"].causation_id == delivery[2].event_id
+    for event in delivery:
+        receipts = [events[link.producer_event_id] for link in event.evidence_refs]
+        assert all(isinstance(receipt, CommittedEvent) for receipt in receipts)
+        for receipt, link in zip(receipts, event.evidence_refs, strict=True):
+            assert receipt.event_type == "tool.completed"
+            assert receipt.spec_id == event.spec_id
+            assert receipt.sequence_number < event.sequence_number
+            assert link in receipt.evidence_refs
+        assert (
+            event.causation_id
+            == max(receipts, key=lambda item: item.sequence_number).event_id
+        )
+
+
+def test_direct_delivery_cannot_project_an_unproved_pr(tmp_path, monkeypatch):
+    factory = Factory(tmp_path)
+    ledger = factory.runtime.ledger
+    record = ledger.record
+    checked = []
+
+    def append(run_id, event_type, key, data=None, **scope):
+        if event_type == "delivery.updated" and key.startswith("pr:"):
+            before = ledger.state(run_id)
+            payload = {**data, "pr_url": "https://example.invalid/unproved"}
+            with pytest.raises(ValueError, match="verified results"):
+                record(
+                    run_id, event_type, "unproved-pr", payload, spec_id=scope["spec_id"]
+                )
+            with pytest.raises(
+                ValueError, match="does not match the verified adapter result"
+            ):
+                record(run_id, event_type, "unproved-pr", payload, **scope)
+            assert ledger.state(run_id) == ledger.replay(run_id) == before
+            checked.append(key)
+        return record(run_id, event_type, key, data, **scope)
+
+    monkeypatch.setattr(ledger, "record", append)
+    assert factory.start().pending.type == "APPROVAL"
+    assert len(checked) == 1
+
+
 def test_diagnostic_tests_need_an_open_investigation(tmp_path):
     factory = Factory(tmp_path)
     waiting = factory.start()
@@ -139,14 +213,14 @@ def test_diagnostic_tests_need_an_open_investigation(tmp_path):
 
 def test_failed_audit_write_blocks_the_dependent_action(tmp_path):
     factory = Factory(tmp_path)
-    original = factory.runtime.ledger.record
+    original = factory.runtime.ledger._record_tool_fact
 
     def failing(run_id, event_type, key, data=None, **fields):
         if event_type == "tool.started":
             raise PersistenceFailure("disk full")
         return original(run_id, event_type, key, data, **fields)
 
-    factory.runtime.ledger.record = failing
+    factory.runtime.ledger._record_tool_fact = failing
     with pytest.raises(PersistenceFailure):
         factory.start()
     assert factory.world.performed == []
@@ -203,10 +277,14 @@ def test_every_operation_is_traceable(tmp_path):
         "human.requested",
         "human.decided",
         "human.consumed",
-        "notification.delivered",
+        "notification.requested",
         "delivery.updated",
         "run.transitioned",
     } <= kinds
+    assert (
+        factory.runtime.ledger.notification_status(done.run_id, "completed")
+        == "delivered"
+    )
 
 
 def test_a_run_keeps_its_configuration_and_tool_versions(tmp_path, monkeypatch):

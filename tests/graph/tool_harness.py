@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from helpers import initialize_root
+from helpers import archived_event, initialize_root
 
 from navora.contracts.execution import ToolStatus
 from navora.contracts.state import Record, SpecState, Stage, Status
@@ -160,8 +160,10 @@ class Rig:
     def __init__(self, ledger, intake, root: Path):
         self.ledger, self.run_id = ledger, intake.identity.run_id
         if ledger.state(self.run_id).run is None:
-            ledger.record(
+            archived_event(
+                ledger,
                 self.run_id,
+                None,
                 "run.created",
                 "run",
                 {"project_id": intake.identity.project_id, "intake": intake},

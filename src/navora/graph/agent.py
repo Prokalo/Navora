@@ -236,6 +236,7 @@ class AgentGraph:
                 )
             key = str(identity.execution_id)
             # The start event binds the effective request without retaining its conversation.
+            invocation_input = {"request": request, "diagnosis_id": diagnosis_id}
             start = {
                 "execution_id": identity.execution_id,
                 "agent_id": identity.agent_id,
@@ -244,12 +245,7 @@ class AgentGraph:
                 "task_name": task_name,
                 "stage": stage,
                 "binding": binding,
-                "input_ref": evidence_ref(
-                    {
-                        "request": request,
-                        "diagnosis_id": diagnosis_id,
-                    }
-                ),
+                "input_ref": evidence_ref(invocation_input),
             }
             started = key in run.executions or key in run.results
             if started:
@@ -316,6 +312,7 @@ class AgentGraph:
                     key,
                     start,
                     spec_id=identity.spec_id,
+                    evidence=(invocation_input,),
                 )
             return self._invoke(channels, task_name, stage, diagnosis_id)
         except LedgerConflict:
@@ -588,9 +585,8 @@ class AgentGraph:
         )
         key = f"{identity.execution_id}:{state['steps']}:{phase}"
         if self.ledger.find(identity.run_id, "execution.progress", key) is None:
-            self.ledger.record(
+            self.ledger._record_execution_progress(
                 identity.run_id,
-                "execution.progress",
                 key,
                 {
                     "execution_id": identity.execution_id,
@@ -627,7 +623,7 @@ class AgentGraph:
                 budgets_ok=self._budget_problem(state) is None,
                 safe=not self._stopped(state),
             )
-            self.ledger.record(
+            self.ledger._record_watchdog(
                 identity.run_id,
                 "watchdog.soft_decision",
                 f"{identity.execution_id}:soft",
@@ -652,7 +648,7 @@ class AgentGraph:
                 "execution.timeout" if signal in TIMEOUTS else "execution.warning"
             )
             if self.ledger.find(identity.run_id, event_type, f"{key}:{signal}") is None:
-                self.ledger.record(
+                self.ledger._record_watchdog(
                     identity.run_id,
                     event_type,
                     f"{key}:{signal}",
@@ -901,6 +897,7 @@ class AgentGraph:
                 {
                     "role": request.role,
                     "step": step,
+                    "execution_id": identity.execution_id,
                     **getattr(self.model, "identity", lambda role: {})(request.role),
                 },
                 spec_id=identity.spec_id,
@@ -942,17 +939,17 @@ class AgentGraph:
                     usage=invalid.usage,
                 )
             if error is not None:
-                self.ledger.record(
+                self.ledger._record_model_outcome(
                     identity.run_id,
                     "model.failed",
                     str(operation_id),
-                    {"error": error},
+                    {"error": error, "execution_id": identity.execution_id},
                     spec_id=identity.spec_id,
                     operation_id=operation_id,
                 )
                 return self._finish({**state, "steps": step}, error)
             content = plain(response)
-            self.ledger.record(
+            self.ledger._record_model_outcome(
                 identity.run_id,
                 "model.responded",
                 str(operation_id),
@@ -1161,7 +1158,7 @@ class AgentGraph:
         key = f"{identity.execution_id}:{state['steps']}"
         if len(new) > limit - count:
             # Whole-batch admission: nothing runs unless every new request fits.
-            self.ledger.record(
+            self.ledger._record_invocation_fact(
                 identity.run_id,
                 "tool.batch_rejected",
                 key,
@@ -1176,7 +1173,7 @@ class AgentGraph:
                     "Tool call budget is exhausted",
                 ),
             )
-        self.ledger.record(
+        self.ledger._record_invocation_fact(
             identity.run_id,
             "tool.batch_admitted",
             key,
@@ -1301,9 +1298,10 @@ class AgentGraph:
             self.engine.retry.decide(
                 _failure(ErrorCategory.INVALID_OUTPUT, "invalid_output", feedback)
             ),
+            execution_id=identity.execution_id,
         )
         # Recorded even when exhausted, so the last call's usage and the stop are on the ledger.
-        self.ledger.record(
+        self.ledger._record_invocation_fact(
             identity.run_id,
             "agent.correction",
             correction_key,

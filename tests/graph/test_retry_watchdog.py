@@ -1,7 +1,6 @@
-from datetime import timedelta
-
 import pytest
 from helpers import initialize_root
+from test_human import authorize_retry
 
 from navora.contracts.state import Complexity, SpecState, Stage, Status
 from navora.graph.retry import RetryEngine
@@ -67,57 +66,18 @@ def test_hierarchical_reservation_is_all_or_nothing(ledger, run_id, family):
     assert used(ledger, run_id, parent, a, b) == [1, 2, 1]
 
 
-def test_grants_require_a_human_decision_and_stay_separate(
-    ledger, run_id, clock, family
-):
+def test_grants_require_a_human_decision_and_stay_separate(ledger, run_id, family):
     _, (a, _) = family
     retries = RetryEngine(ledger, Policy())
     with pytest.raises(KeyError):
         retries.grant(run_id, derive("nothing"))
     retries.reserve(run_id, "r1", (a,))
     retries.reserve(run_id, "r2", (a,))
-    decision = {
-        "decision_id": derive("d"),
-        "spec_id": a,
-        "decision_type": "INTERVENTION",
-        "reason": "exhausted",
-        "available_actions": ["RETURN_TO_BUILDER", "REVISE_AND_REPLAN", "CANCEL"],
-        "requested_at": clock(),
-    }
-    ledger.record(run_id, "spec.transitioned", "pause", {"status": "PAUSED"}, spec_id=a)
-    ledger.record(
-        run_id,
-        "human.requested",
-        "d",
-        {
-            "decision": decision,
-            "action": "intervention",
-            "expires_at": clock() + timedelta(days=1),
-        },
-    )
-    ledger.record(
-        run_id,
-        "human.decided",
-        "d",
-        {
-            "responder": "owner",
-            "decision": {
-                **decision,
-                "status": "RESOLVED",
-                "selected_action": "RETURN_TO_BUILDER",
-                "instructions": "fix it",
-                "additional_retry_budget": 1,
-                "resolved_at": clock(),
-            },
-        },
-    )
-    ledger.record(
-        run_id, "human.consumed", "d", {"decision_id": derive("d")}, spec_id=a
-    )
-    assert retries.grant(run_id, derive("d")).approver == "owner"
-    assert retries.reserve(run_id, "r3", (a,)).charges[0].grant_id == derive("d")
+    decision_id = authorize_retry(ledger, run_id, a)
+    assert retries.grant(run_id, decision_id).approver == "owner"
+    assert retries.reserve(run_id, "r3", (a,)).charges[0].grant_id == decision_id
     state = ledger.state(run_id)
-    assert state.spec(a).retries_used == 2 and state.grants[str(derive("d"))].used == 1
+    assert state.spec(a).retries_used == 2 and state.grants[str(decision_id)].used == 1
     assert retries.reserve(run_id, "r4", (a,)) is None
 
 

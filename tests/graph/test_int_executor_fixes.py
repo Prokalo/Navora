@@ -158,7 +158,7 @@ def test_m5_a_never_replay_tool_is_paused_not_redispatched(rig):
     assert result.status == ToolStatus.PAUSED and spy.calls == [] == spy.reconciled
 
 
-def retried_then_crashed(rig, build, name, *, reserve=None):
+def retried_then_crashed(rig, build, name, *, monkeypatch=None):
     """Attempt 2 starts (after its reservation) and the process dies before the handler runs."""
     spy = Spy()
     spy.fail = [TransientFailure()]
@@ -171,10 +171,17 @@ def retried_then_crashed(rig, build, name, *, reserve=None):
                 raise Crash
 
     first, _ = world(rig, build(spy), crash=hook)
-    if reserve is not None:
-        first.retry.reserve_runtime = reserve
     with pytest.raises(Crash):
-        run(first, rig.context(), name)
+        if monkeypatch is None:
+            run(first, rig.context(), name)
+        else:
+            # Reproduce an unreserved dispatch from before the gate checked the ledger.
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    "navora.tools.engine.gate_retry",
+                    lambda **_: attempts.Gate(True, "scheduled"),
+                )
+                run(first, rig.context(), name)
     return spy, rig.events("tool.requested")[0].operation_id
 
 
@@ -198,11 +205,10 @@ def test_m5_a_crashed_retry_reuses_its_own_reservation_and_attempt(rig, build):
     }
 
 
-def test_m5_a_retry_without_a_committed_reservation_is_paused_even_for_a_read(rig):
-    def unrecorded(*_):  # the gate believes it reserved, but nothing reached the ledger
-        return object()
-
-    spy, _ = retried_then_crashed(rig, read_tool, "read_thing", reserve=unrecorded)
+def test_m5_a_retry_without_a_committed_reservation_is_paused_even_for_a_read(
+    rig, monkeypatch
+):
+    spy, _ = retried_then_crashed(rig, read_tool, "read_thing", monkeypatch=monkeypatch)
     assert not rig.events("retry.reserved") and len(started(rig)) == 2
     calls = len(spy.calls)
     result = run(world(rig, read_tool(spy))[0], rig.context(), "read_thing")

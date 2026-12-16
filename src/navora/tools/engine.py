@@ -22,12 +22,14 @@ from uuid import UUID, uuid4
 from navora.backoff import Randomness
 from navora.config import ConfigurationError
 from navora.contracts.budgets import RetryBudgetState, ScopeKind, counter_key
+from navora.contracts.committed_events import OperationRecoveryRecorded
 from navora.contracts.execution import (
     BudgetKind,
     OperationRecord,
     ReplayPolicy,
     ToolStatus,
 )
+from navora.contracts.lifecycle import TransitionRejected
 from navora.contracts.state import (
     TERMINAL,
     Action,
@@ -318,7 +320,9 @@ class ToolEngine:
 
                 def record(kind: str, name: str, data: dict) -> None:
                     # The latest engine writes: an earlier one's ledger handle may be gone.
-                    owner[0].ledger.record(run_id, kind, f"{epoch}:{name}", data)
+                    owner[0].ledger._record_control(
+                        run_id, kind, f"{epoch}:{name}", data
+                    )
 
                 control = thread_control(
                     record,
@@ -395,7 +399,7 @@ class ToolEngine:
         arguments_ref = evidence_ref(call.arguments)
         operation = self._operation(context, operation_id)
         if operation is None:
-            self.ledger.record(
+            self.ledger._record_tool_fact(
                 context.run_id,
                 "tool.requested",
                 str(operation_id),
@@ -413,7 +417,6 @@ class ToolEngine:
                 },
                 spec_id=context.spec_id,
                 operation_id=operation_id,
-                causation_id=context.execution_id,
                 evidence=(call.arguments,),
             )
             operation = self._operation(context, operation_id)
@@ -611,16 +614,16 @@ class ToolEngine:
                 if cut_short and outcome is None:
                     if mutating:
                         # execute() reuses this verdict instead of asking the adapter again.
-                        self.ledger.record(
+                        self.ledger._record_operation_recovery(
                             run_id,
-                            "retry.recovery",
                             self._next_verdict_key(
                                 run_id, operation_id, operation.attempts
                             ),
-                            {
-                                "operation_id": str(operation_id),
-                                "outcome": "not_executed",
-                            },
+                            OperationRecoveryRecorded(
+                                operation_id=operation_id,
+                                ordinal=operation.attempts,
+                                outcome="not_executed",
+                            ),
                         )
                     return (
                         ToolStatus.RETRYING
@@ -656,10 +659,10 @@ class ToolEngine:
         stale one is ignored: the adapter is asked again, and anything short of NOT_EXECUTED pauses.
         """
         verdicts = self._verdicts(run_id, operation_id, attempt)
-        if not verdicts:
+        if not verdicts or not self.ledger._has_verified_settlement(verdicts[-1]):
             return False
         age = (self.ledger.clock() - verdicts[-1].timestamp).total_seconds()
-        return age <= self.policy.factory.execution_control.settlement_seconds
+        return 0 <= age <= self.policy.factory.execution_control.settlement_seconds
 
     def _next_verdict_key(self, run_id, operation_id, attempt) -> str:
         base = self._verdict_key(run_id, operation_id, attempt)
@@ -733,7 +736,7 @@ class ToolEngine:
             """Elapsed time when an attempt fails, so a restart before the retry is scheduled keeps it."""
             key = f"{operation_id}:{self._known(context, operation_id).attempts}:end"
             if self.ledger.find(context.run_id, "execution.progress", key) is None:
-                self.ledger.record(
+                self.ledger._record_tool_fact(
                     context.run_id,
                     "execution.progress",
                     key,
@@ -988,7 +991,10 @@ class ToolEngine:
         }:
             return False
         control.settle_below(str(operation_id), "verified by reconciliation")
-        return control.release(str(operation_id), authorization)
+        try:
+            return control.release(str(operation_id), authorization)
+        except TransitionRejected:
+            return False
 
     def _contained(self, run_id: UUID, operation_id: UUID) -> bool:
         try:
@@ -1105,11 +1111,14 @@ class ToolEngine:
                     kind, "recovery_exhausted", "Too many recoveries of one attempt"
                 ),
             )
-        self.ledger.record(
+        self.ledger._record_operation_recovery(
             context.run_id,
-            "retry.recovery",
             f"{operation_id}:{attempt}:redispatch:{count + 1}",
-            {"operation_id": operation_id, "outcome": "redispatch_same_attempt"},
+            OperationRecoveryRecorded(
+                operation_id=operation_id,
+                ordinal=attempt,
+                outcome="redispatch_same_attempt",
+            ),
         )
         return None
 
@@ -1139,7 +1148,7 @@ class ToolEngine:
 
         def soft_decision() -> tuple[Signal, ...]:
             decision = watchdog.evaluate_soft(budgets_ok(), safe())
-            self.ledger.record(
+            self.ledger._record_watchdog(
                 context.run_id,
                 "watchdog.soft_decision",
                 f"{operation_id}:soft",
@@ -1166,7 +1175,7 @@ class ToolEngine:
                 if (signal, cycle) in seen:
                     continue
                 seen.add((signal, cycle))
-                self.ledger.record(
+                self.ledger._record_watchdog(
                     context.run_id,
                     "execution.timeout" if timed_out else "execution.warning",
                     f"{operation_id}:{attempt}:{signal}:{watchdog.state.active_seconds:.3f}",
@@ -1301,6 +1310,16 @@ class ToolEngine:
                 outcome = None
         if outcome is NOT_EXECUTED:
             if not in_place:
+                attempt = self._known(context, operation_id).attempts
+                self.ledger._record_operation_recovery(
+                    context.run_id,
+                    self._next_verdict_key(context.run_id, operation_id, attempt),
+                    OperationRecoveryRecorded(
+                        operation_id=operation_id,
+                        ordinal=attempt,
+                        outcome="not_executed",
+                    ),
+                )
                 self._advance(context, operation_id, "tool.retrying")
             return None
         if outcome is not None:
@@ -1540,13 +1559,23 @@ class ToolEngine:
     def _advance(
         self, context, operation_id, event_type, data=None, evidence=()
     ) -> None:
-        operation = self._operation(context, operation_id)
+        operation = self._known(context, operation_id)
         if operation.operation_attempt_id is not None:
             data = {
                 "operation_attempt_id": operation.operation_attempt_id,
                 **(data or {}),
             }
-        self.ledger.record(
+        if event_type == "tool.completed":
+            self.ledger._record_tool_result(
+                context.run_id,
+                f"{operation_id}:{operation.revision}",
+                data or {},
+                spec_id=context.spec_id,
+                operation_id=operation_id,
+                evidence=evidence,
+            )
+            return
+        self.ledger._record_tool_fact(
             context.run_id,
             event_type,
             f"{operation_id}:{operation.revision}",
@@ -1583,12 +1612,8 @@ class ToolEngine:
             and tool.requires_approval
             and approval in self.ledger.state(context.run_id).bindings
         ):
-            self.ledger.record(
-                context.run_id,
-                "human.invalidated",
-                approval,
-                {"decision_id": approval},
-                spec_id=context.spec_id,
+            self.ledger._invalidate_human(
+                context.run_id, UUID(approval), context.spec_id
             )
         return self._refuse(context, call, operation_id, error)
 
@@ -1601,12 +1626,10 @@ class ToolEngine:
         status: ToolStatus = ToolStatus.DENIED,
     ) -> ToolResult:
         """Turn a caller away from a recorded operation without rewriting what happened to it."""
-        self.ledger.record(
+        self.ledger._record_tool_access_denial(
             context.run_id,
-            "tool.access_denied",
             f"{operation_id}:{uuid4()}",
-            {"actor": context.actor, "error": error},
-            spec_id=context.spec_id,
+            {"actor": context.actor, "error": error, "caller_spec_id": context.spec_id},
             operation_id=operation_id,
         )
         return ToolResult(

@@ -12,13 +12,7 @@ from uuid import UUID
 from pydantic import Field
 
 from navora.config import NonEmptyString
-from navora.contracts.lifecycle import (
-    Cause,
-    Entity,
-    TransitionIntent,
-    TransitionRejected,
-    validate_transition,
-)
+from navora.contracts.notifications import Notification, categorize
 from navora.contracts.state import (
     DECISION_ACTIONS,
     OPTIONAL_ACTIONS,
@@ -35,37 +29,10 @@ from navora.ledger.store import Ledger, LedgerConflict, PersistenceFailure
 from navora.policy import Policy
 
 
-class Category(StrEnum):
-    INFORMATIONAL = "informational"
-    WARNING = "warning"
-    ACTION_REQUIRED = "action_required"
-
-
-def categorize(kind: str) -> Category:
-    """A human decision, a halt, a hold or a quarantine needs someone; completion only informs."""
-    if kind.startswith("human.") or kind in {
-        "run.halted",
-        "run.held",
-        "execution.quarantined",
-    }:
-        return Category.ACTION_REQUIRED
-    return Category.INFORMATIONAL if kind.startswith("run.") else Category.WARNING
-
-
 def incident(ledger: Ledger, run_id: UUID) -> str:
     """Tells a later hold of an operation from a replay of the first: an authorization was spent."""
     spent = sum(item.type == "human.consumed" for item in ledger.events(run_id))
     return f":{spent}" if spent else ""
-
-
-class Notification(Record):
-    dedup_key: NonEmptyString
-    kind: NonEmptyString
-    category: Category = Category.WARNING
-    run_id: UUID
-    spec_id: UUID
-    message: NonEmptyString
-    decision_id: UUID | None = None
 
 
 class HumanReply(Record):
@@ -121,9 +88,6 @@ class Notifier:
         decision_id: UUID | None = None,
     ) -> None:
         """Delivery failure is recorded, never raised: safety does not depend on notification."""
-        status = self.ledger.state(run_id).notifications.get(dedup_key)
-        if status == "delivered":
-            return
         notification = Notification(
             dedup_key=dedup_key,
             kind=kind,
@@ -133,32 +97,15 @@ class Notifier:
             message=redact_text(message),
             decision_id=decision_id,
         )
-        if status is None:
-            self.ledger.record(
-                run_id,
-                "notification.requested",
-                dedup_key,
-                {
-                    "dedup_key": dedup_key,
-                    "kind": kind,
-                    "category": notification.category,
-                    **({"decision_id": decision_id} if decision_id else {}),
-                },
-                spec_id=spec_id,
-            )
+        receipt = self.ledger._queue_notification(notification)
+        if receipt is None:
+            return
         try:
             delivered = self.transport.send(notification) is True
         # Record a failed delivery even when the transport raises.
         except Exception:  # noqa: BLE001
             delivered = False
-        # Each failed attempt is its own fact; a delivery is the one fact of its occurrence.
-        self.ledger.record(
-            run_id,
-            f"notification.{'delivered' if delivered else 'failed'}",
-            dedup_key if delivered else f"{dedup_key}:{self.ledger.head(run_id)}",
-            {"dedup_key": dedup_key},
-            spec_id=spec_id,
-        )
+        self.ledger._finish_notification(receipt, delivered=delivered)
 
 
 class DecisionRejected(ValueError):
@@ -213,6 +160,7 @@ class HumanGate:
         evidence_refs: tuple[str, ...] = (),
         pr_url: str | None = None,
         commit_sha: str | None = None,
+        park_run: bool = False,
     ) -> HumanDecisionState:
         """Idempotent per `key`; an expired request or approval is replaced by a fresh one."""
         generation = 0
@@ -238,6 +186,14 @@ class HumanGate:
                 if (
                     existing.status == DecisionStatus.PENDING
                 ):  # a failed send is retried
+                    if (
+                        park_run
+                        and state.run is not None
+                        and state.run.status == Status.RUNNING
+                    ):
+                        self.ledger._request_human(
+                            run_id, existing, action, binding.expires_at, park_run=True
+                        )
                     self.notifier(
                         run_id=run_id,
                         spec_id=spec_id,
@@ -249,37 +205,6 @@ class HumanGate:
                 return existing
             generation += 1
         now = self.ledger.clock()
-        waiting = (
-            Status.WAITING if decision_type == DecisionType.APPROVAL else Status.PAUSED
-        )
-        spec = state.specs.get(str(spec_id))  # none while the first assessment asks
-        # A finished child awaiting rework authorization keeps its status; the run is what pauses.
-        finished_child = (
-            spec is not None
-            and spec.parent_spec_id is not None
-            and spec.status == Status.COMPLETED
-        )
-        if spec is not None and spec.status != waiting and not finished_child:
-            try:
-                validate_transition(
-                    TransitionIntent(
-                        entity=Entity.SPEC,
-                        entity_id=spec_id,
-                        previous_status=spec.status,
-                        next_status=waiting,
-                        cause=Cause.DECISION_REQUESTED,
-                    ),
-                    spec=spec,
-                )
-            except ValueError as error:
-                raise TransitionRejected(str(error)) from None
-            self.ledger.record(
-                run_id,
-                "spec.transitioned",
-                f"gate:{decision_id}",
-                {"status": waiting},
-                spec_id=spec_id,
-            )
         decision = HumanDecisionState(
             decision_id=decision_id,
             spec_id=spec_id,
@@ -301,19 +226,13 @@ class HumanGate:
             pr_url=pr_url,
             commit_sha=commit_sha,
         )
-        self.ledger.record(
+        self.ledger._request_human(
             run_id,
-            "human.requested",
-            str(decision_id),
-            {
-                "decision": decision,
-                "action": action,
-                "expires_at": now
-                + timedelta(
-                    seconds=self.policy.security.human_approval.expiration_seconds
-                ),
-            },
-            spec_id=spec_id,
+            decision,
+            action,
+            now
+            + timedelta(seconds=self.policy.security.human_approval.expiration_seconds),
+            park_run=park_run,
         )
         self.notifier(
             run_id=run_id,
@@ -359,32 +278,16 @@ class HumanGate:
             except ValueError:
                 problem = "The action is missing required instructions or budget"
         if problem is not None:
-            self.ledger.record(
-                reply.run_id,
-                "human.rejected",
-                f"{reply.decision_id}:{self.ledger.head(reply.run_id)}",
-                {
-                    "decision_id": reply.decision_id,
-                    "actor": reply.actor,
-                    "reason": problem,
-                },
-                spec_id=decision.spec_id,
-            )
+            self.ledger._reject_human(reply.run_id, decision, reply.actor, problem)
             raise DecisionRejected(problem)
         try:
-            self.ledger.record(
-                reply.run_id,
-                "human.decided",
-                str(reply.decision_id),
-                {
-                    "decision": resolved,
-                    "responder": reply.actor,
-                    "chat_id": reply.chat_id,
-                },
-                spec_id=decision.spec_id,
+            self.ledger._resolve_human(
+                reply.run_id, resolved, reply.actor, reply.chat_id
             )
         except LedgerConflict:  # a competing reply was committed first
             raise DecisionRejected("The request has already been used") from None
+        except ValueError as error:
+            raise DecisionRejected(str(error)) from None
         return resolved
 
     def _problem(
@@ -441,13 +344,7 @@ class HumanGate:
         """Withdraw an unspent authorization, and the retry grant made from it. Spent effects stay."""
         state = self.ledger.state(run_id)
         decision = state.decisions[str(decision_id)]
-        self.ledger.record(
-            run_id,
-            "human.invalidated",
-            str(decision_id),
-            {"decision_id": decision_id},
-            spec_id=decision.spec_id,
-        )
+        self.ledger._invalidate_human(run_id, decision_id, decision.spec_id)
         grant = state.grants.get(str(decision_id))
         if grant is not None and grant.revoked_at is None:
             self.ledger.record(

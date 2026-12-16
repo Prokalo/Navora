@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 from factory import Factory
+from helpers import archived_event
 from pydantic import ValidationError
 from test_found_legacy import legacy, unchanged  # noqa: F401
 from test_planning_evidence import family
@@ -113,8 +114,10 @@ def test_a_passing_runner_report_carries_outcomes():
 def pin_without_tools(factory, intake):
     """A run pinned before tool pins existed: the event has no `tools` key."""
     runtime, run_id = factory.runtime, intake.identity.run_id
-    runtime.ledger.record(
+    archived_event(
+        runtime.ledger,
         run_id,
+        None,
         "config.pinned",
         "config",
         {

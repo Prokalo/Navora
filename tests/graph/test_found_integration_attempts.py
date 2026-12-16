@@ -112,7 +112,11 @@ def test_terminal_attempts_are_immutable_and_complete_on_their_own_checkpoint(
             done.run_id,
             "integration.attempt_finished",
             "again",
-            {"attempt_id": attempt.attempt_id, "status": Status.CANCELLED},
+            {
+                "attempt_id": attempt.attempt_id,
+                "status": Status.CANCELLED,
+                "integrated_commit": None,
+            },
             spec_id=root,
         )
 

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from factory import INTEGRATION, MERGE, Factory
+from helpers import archived_event
 from mg_support import events, l3
 
 from navora.contracts.state import Status
@@ -374,8 +375,10 @@ def test_a_recorded_failure_without_an_identity_is_blocked(tmp_path):
     attempt = factory.state(waiting).integration_attempts_for(
         factory.spec(waiting, "root").spec_id
     )[-1]
-    master.s.record(
+    archived_event(
+        master.s.ledger,
         waiting.run_id,
+        factory.spec(waiting, "root").spec_id,
         "integration.failed",
         "integration:legacy",
         {
@@ -387,7 +390,6 @@ def test_a_recorded_failure_without_an_identity_is_blocked(tmp_path):
             "evidence_refs": [],
             "message": "recorded by older code",
         },
-        spec_id=factory.spec(waiting, "root").spec_id,
     )
     update = master._node("diagnose")(
         {

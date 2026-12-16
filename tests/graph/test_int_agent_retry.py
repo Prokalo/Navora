@@ -3,7 +3,7 @@
 from uuid import uuid4
 
 import pytest
-from helpers import initialize_root
+from helpers import archived_event, initialize_root
 from int_executor_support import Clock
 from test_agent_graph import Script, final, fresh
 
@@ -297,12 +297,13 @@ def test_rv13_soft_deadline_continues_on_verified_progress_without_a_retry_debit
 
 
 def test_rv13_soft_deadline_denied_without_progress_interrupts_with_no_model_call(rig):
-    rig.ledger.record(
+    archived_event(
+        rig.ledger,
         rig.run_id,
+        rig.identity.spec_id,
         "execution.progress",
         f"{rig.identity.execution_id}:0:context",
         {"execution_id": rig.identity.execution_id, "active_seconds": 80},
-        spec_id=rig.identity.spec_id,
     )
     model = Script(final())
     result = rig.run(model, limits(hard=100, inactivity=100))

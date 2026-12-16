@@ -1,7 +1,8 @@
 import asyncio
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
@@ -9,6 +10,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
 
 from navora.contracts.agent import AgentResult, ReviewerOutput
+from navora.contracts.committed_events import CommittedEvent
 from navora.contracts.events import (
     AgentCompleted,
     AgentStarted,
@@ -24,6 +26,11 @@ from navora.contracts.events import (
     Lifecycle,
     TaskEvent,
     UsageUpdated,
+)
+from navora.contracts.foundation_events import (
+    FoundationCheckpointAccepted,
+    FoundationDeliveryRequested,
+    FoundationPublished,
 )
 from navora.contracts.identity import ExecutionIdentity
 from navora.contracts.monitor import aggregate_usage, project_tasks
@@ -49,6 +56,8 @@ from navora.contracts.state import (
     SpecState,
     TaskState,
 )
+from navora.ledger.store import IntegrityFailure
+from navora.ledger.wire import decode_ledger_event
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -333,6 +342,433 @@ def test_concurrent_sequences_and_atomic_rollback(storage):
     )
     with pytest.raises(ValueError, match="different fact"):
         store.append_event(Publication(event=conflicting))
+
+
+@pytest.mark.parametrize("table", ["event_log", "ledger_outbox"])
+def test_foundation_publication_outbox_and_snapshot_share_one_commit(storage, table):
+    checkpoint, store, links = storage
+    run_id = checkpoint.run.run_id
+    publication = Publication(event=run_event(checkpoint))
+    # Fail the publication after the accepted snapshot, or the outbox after both facts.
+    condition = "WHEN NEW.sequence=2" if table == "event_log" else ""
+    with sqlite3.connect(store.path) as db:
+        db.execute(
+            f"CREATE TRIGGER inject BEFORE INSERT ON {table} {condition} "
+            "BEGIN SELECT RAISE(ABORT, 'test rollback'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="test rollback"):
+        store.save_checkpoint(checkpoint, publications=(publication,))
+    reopened = SQLiteStore(store.path, links.__contains__)
+    assert reopened.load_checkpoint(run_id) is None
+    assert not reopened.events(run_id)
+    assert not reopened.pending_deliveries(Destination.TERMINAL)
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT COUNT(*) FROM event_log").fetchone() == (0,)
+        db.execute("DROP TRIGGER inject")
+    reopened.save_checkpoint(checkpoint, publications=(publication,))
+    with sqlite3.connect(store.path) as db:
+        facts = [
+            decode_ledger_event(raw)
+            for (raw,) in db.execute("SELECT event FROM event_log ORDER BY sequence")
+        ]
+        assert [fact.event_type for fact in facts] == [
+            "foundation.checkpoint_accepted",
+            "foundation.published",
+        ]
+        assert facts[1].previous_hash == facts[0].hash
+        assert facts[1].causation_id == facts[0].event_id
+        assert db.execute("SELECT COUNT(*) FROM runs").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM outbox").fetchone() == (0,)
+
+
+def test_foundation_new_destination_requires_original_link_and_atomic_enqueue(storage):
+    checkpoint, store, links = storage
+    run_id = checkpoint.run.run_id
+    event = run_event(checkpoint)
+    publication = Publication(event=event, destinations=(Destination.TERMINAL,))
+    store.save_checkpoint(checkpoint, publications=(publication,))
+    original = store.events(run_id)
+    next_link = checkpoint.link.model_copy(update={"checkpoint_id": "next"})
+    links.add(next_link)
+    changed = checkpoint.model_copy(update={"link": next_link})
+    saved = store.save_checkpoint(changed, expected_revision=1)
+    delivery = Publication(event=event, destinations=(Destination.TELEGRAM,))
+
+    links.remove(checkpoint.link)
+    with pytest.raises(
+        UnreconciledCheckpoint, match="Publication checkpoint is unavailable"
+    ):
+        store.append_event(delivery)
+    assert store.pending_deliveries(Destination.TELEGRAM) == ()
+    links.add(checkpoint.link)
+
+    with sqlite3.connect(store.path) as db:
+        head = db.execute("SELECT COUNT(*) FROM event_log").fetchone()
+        db.execute("""CREATE TRIGGER fail_new_destination BEFORE INSERT ON ledger_outbox
+            BEGIN SELECT RAISE(ABORT, 'new destination failed'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="new destination failed"):
+        store.append_event(delivery)
+    reopened = SQLiteStore(store.path, links.__contains__)
+    assert reopened.load_checkpoint(run_id) == saved
+    assert reopened.events(run_id) == original
+    assert not reopened.pending_deliveries(Destination.TELEGRAM)
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT COUNT(*) FROM event_log").fetchone() == head
+        db.execute("DROP TRIGGER fail_new_destination")
+
+    assert reopened.append_event(delivery) == original[0]
+    assert reopened.append_event(delivery) == original[0]
+    assert reopened.events(run_id) == original
+    (pending,) = reopened.pending_deliveries(Destination.TELEGRAM)
+    assert pending.event == original[0] and pending.attempts == 0
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT COUNT(*) FROM event_log").fetchone() == (head[0] + 1,)
+
+
+def test_foundation_archive_preserves_bytes_and_delivery_receipts(storage):
+    checkpoint, store, links = storage
+    run_id = str(checkpoint.run.run_id)
+    event = run_event(checkpoint).model_copy(update={"sequence_number": 1})
+    raw = event.model_dump_json()
+    with sqlite3.connect(store.path) as db:
+        db.execute(
+            "INSERT INTO runs VALUES (?, 1, ?)", (run_id, checkpoint.model_dump_json())
+        )
+        db.execute(
+            "INSERT INTO events VALUES (?, ?, 1, ?, ?)",
+            (str(event.event_id), run_id, raw, checkpoint.link.model_dump_json()),
+        )
+        db.executemany(
+            "INSERT INTO outbox VALUES (?, ?, ?, ?, ?)",
+            (
+                (str(event.event_id), Destination.TERMINAL.value, 2, 1, None),
+                (
+                    str(event.event_id),
+                    Destination.TELEGRAM.value,
+                    3,
+                    0,
+                    "unacknowledged",
+                ),
+            ),
+        )
+    links.clear()
+    assert not store.pending_deliveries(Destination.TELEGRAM)
+    links.add(checkpoint.link)
+    assert not store.pending_deliveries(Destination.TERMINAL)
+    (delivery,) = store.pending_deliveries(Destination.TELEGRAM)
+    assert (delivery.event, delivery.attempts) == (event, 3)
+    store.record_delivery(delivery, accepted=True)
+    store.save_checkpoint(checkpoint, expected_revision=1)
+    reopened = SQLiteStore(store.path, links.__contains__)
+    assert not reopened.pending_deliveries(Destination.TELEGRAM)
+    assert reopened.events(checkpoint.run.run_id) == (event,)
+    assert reopened.load_checkpoint(checkpoint.run.run_id).revision == 2
+    healthy = snapshot()
+    links.add(healthy.link)
+    healthy_event = run_event(healthy)
+    reopened.save_checkpoint(
+        healthy,
+        publications=(
+            Publication(event=healthy_event, destinations=(Destination.TELEGRAM,)),
+        ),
+    )
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT event FROM events").fetchone() == (raw,)
+        assert db.execute("SELECT revision FROM runs").fetchone() == (1,)
+        assert db.execute(
+            "SELECT attempts, acknowledged FROM outbox ORDER BY attempts"
+        ).fetchall() == [(2, 1), (3, 0)]
+        db.execute(
+            "UPDATE ledger_outbox SET acknowledged=0 WHERE publication_id=? AND destination=?",
+            (str(event.event_id), Destination.TELEGRAM.value),
+        )
+        db.execute(
+            "UPDATE events SET event=json_set(event, '$.timestamp', ?) WHERE run_id=?",
+            ((NOW + timedelta(seconds=1)).isoformat(), run_id),
+        )
+    with pytest.raises(UnreconciledCheckpoint, match="archive digest differs"):
+        reopened.events(checkpoint.run.run_id)
+    (pending,) = reopened.pending_deliveries(Destination.TELEGRAM)
+    assert pending.event.event_id == healthy_event.event_id
+    assert reopened.save_checkpoint(healthy, expected_revision=1).revision == 2
+    separate = snapshot()
+    links.add(separate.link)
+    assert reopened.save_checkpoint(separate).revision == 1
+    conflicting_id = uuid4()
+    conflicting = checkpoint.model_copy(
+        update={
+            "run": checkpoint.run.model_copy(update={"run_id": conflicting_id}),
+            "link": checkpoint.link.model_copy(
+                update={"thread_id": str(conflicting_id)}
+            ),
+            "results": (),
+        }
+    )
+    links.add(conflicting.link)
+    with pytest.raises(ValueError, match="Identity belongs to a different run"):
+        reopened.save_checkpoint(conflicting)
+    assert reopened.load_checkpoint(conflicting_id) is None
+
+
+def test_foundation_first_append_adopts_archive_and_preserves_pending_delivery(storage):
+    checkpoint, store, links = storage
+    run_id = checkpoint.run.run_id
+    event = run_event(checkpoint)
+    original = event.model_copy(update={"sequence_number": 1})
+    raw = original.model_dump_json()
+    publication = Publication(event=event, destinations=(Destination.TELEGRAM,))
+    with sqlite3.connect(store.path) as db:
+        db.execute(
+            "INSERT INTO runs VALUES (?, 1, ?)",
+            (str(run_id), checkpoint.model_dump_json()),
+        )
+        db.execute(
+            "INSERT INTO events VALUES (?, ?, 1, ?, ?)",
+            (str(event.event_id), str(run_id), raw, checkpoint.link.model_dump_json()),
+        )
+    assert store.append_event(publication) == original
+    assert store.append_event(publication) == original
+    reopen = SQLiteStore(store.path, links.__contains__)
+    assert reopen.events(run_id) == (original,)
+    (delivery,) = reopen.pending_deliveries(Destination.TELEGRAM)
+    assert delivery.event == original and delivery.attempts == 0
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT event FROM events").fetchone() == (raw,)
+        assert db.execute("SELECT COUNT(*) FROM event_log").fetchone() == (2,)
+        db.execute("DELETE FROM runs WHERE run_id=?", (str(run_id),))
+    with pytest.raises(UnreconciledCheckpoint, match="archive is missing"):
+        reopen.events(run_id)
+
+
+@pytest.mark.parametrize("archive_contains_canonical_fact", (False, True))
+def test_foundation_refuses_to_adopt_an_inconsistent_archive(
+    storage, archive_contains_canonical_fact
+):
+    checkpoint, store, links = storage
+    run_id = checkpoint.run.run_id
+    event = run_event(checkpoint).model_copy(update={"sequence_number": 1})
+    if archive_contains_canonical_fact:
+        from navora.contracts.foundation_events import FoundationCheckpointAccepted
+
+        raw = (
+            CommittedEvent.seal(
+                event_type="foundation.checkpoint_accepted",
+                sequence_number=1,
+                timestamp=NOW,
+                project_id=checkpoint.run.project_id,
+                run_id=run_id,
+                key="1",
+                config_ref=None,
+                payload=FoundationCheckpointAccepted(
+                    revision=1, expected_revision=0, checkpoint=checkpoint
+                ),
+            )
+            .to_bytes()
+            .decode()
+        )
+        message = "archive contains a committed event"
+    else:
+        raw = event.model_dump_json()
+        message = "disagrees with its original row"
+    with sqlite3.connect(store.path) as db:
+        db.execute(
+            "INSERT INTO runs VALUES (?, 1, ?)",
+            (str(run_id), checkpoint.model_dump_json()),
+        )
+        db.execute(
+            "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+            (
+                str(event.event_id),
+                str(run_id),
+                2,
+                raw,
+                checkpoint.link.model_dump_json(),
+            ),
+        )
+    with pytest.raises(ValueError, match=message):
+        store.append_event(Publication(event=run_event(checkpoint), destinations=()))
+    reopened = SQLiteStore(store.path, links.__contains__)
+    assert reopened.load_checkpoint(run_id).revision == 1
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT event FROM events").fetchone() == (raw,)
+        assert db.execute("SELECT COUNT(*) FROM event_log").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM ledger_outbox").fetchone() == (0,)
+
+
+@pytest.mark.parametrize(
+    ("revision", "bad_chain", "error", "message"),
+    [
+        (2, False, IntegrityFailure, "references another snapshot"),
+        (1, True, IntegrityFailure, "history is inconsistent"),
+        (1, False, ValueError, "references an unknown publication"),
+    ],
+)
+def test_foundation_fails_closed_on_unusable_delivery_record(
+    storage, revision, bad_chain, error, message
+):
+    checkpoint, store, links = storage
+    run_id = checkpoint.run.run_id
+    store.save_checkpoint(checkpoint)
+    with sqlite3.connect(store.path) as db:
+        (raw,) = db.execute("SELECT event FROM event_log").fetchone()
+        previous = decode_ledger_event(raw)
+        assert isinstance(previous, CommittedEvent)
+        record = CommittedEvent.seal(
+            event_type="foundation.delivery_requested",
+            sequence_number=2,
+            timestamp=NOW,
+            project_id=checkpoint.run.project_id,
+            run_id=run_id,
+            key="unusable-destination",
+            config_ref=None,
+            payload=FoundationDeliveryRequested(
+                publication_id=uuid4(),
+                snapshot_revision=revision,
+                destinations=(Destination.TELEGRAM,),
+            ),
+            causation_id=previous.event_id,
+            previous_hash="1" * 64 if bad_chain else previous.hash,
+        )
+        db.execute(
+            "INSERT INTO event_log VALUES (?, ?, ?, ?)",
+            (str(run_id), 2, str(record.event_id), record.to_bytes().decode()),
+        )
+    reopen = SQLiteStore(store.path, links.__contains__)
+    with pytest.raises(error, match=message):
+        reopen.events(run_id)
+    assert reopen.pending_deliveries(Destination.TELEGRAM) == ()
+
+
+def test_foundation_receipt_cannot_move_between_run_streams(storage):
+    checkpoint, store, links = storage
+    event = run_event(checkpoint)
+    publication = Publication(event=event, destinations=(Destination.TERMINAL,))
+    store.save_checkpoint(checkpoint, publications=(publication,))
+    other = snapshot()
+    links.add(other.link)
+    store.save_checkpoint(other)
+    copied = Publication(
+        event=event.model_copy(update={"run_id": other.run.run_id}),
+        destinations=(Destination.TELEGRAM,),
+    )
+    with pytest.raises(ValueError, match="identity already contains a different fact"):
+        store.append_event(copied)
+    assert store.events(other.run.run_id) == ()
+    assert store.pending_deliveries(Destination.TELEGRAM) == ()
+    assert store.events(checkpoint.run.run_id)[0].event_id == event.event_id
+
+
+def test_foundation_refuses_adoption_without_the_archived_checkpoint(storage):
+    checkpoint, store, links = storage
+    run_id = checkpoint.run.run_id
+    raw = checkpoint.model_dump_json()
+    newer = checkpoint.model_copy(
+        update={"link": checkpoint.link.model_copy(update={"checkpoint_id": "new"})}
+    )
+    with sqlite3.connect(store.path) as db:
+        db.execute("INSERT INTO runs VALUES (?, 1, ?)", (str(run_id), raw))
+    links.remove(checkpoint.link)
+    links.add(newer.link)
+    with pytest.raises(UnreconciledCheckpoint, match="Archived graph checkpoint"):
+        store.save_checkpoint(newer, expected_revision=1)
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT revision, checkpoint FROM runs").fetchone() == (
+            1,
+            raw,
+        )
+        assert db.execute("SELECT COUNT(*) FROM event_log").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM ledger_outbox").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("tag", ("checkpoint_accepted", "published"))
+def test_foundation_rejects_discontinuous_snapshot_or_publication(storage, tag):
+    checkpoint, store, links = storage
+    run_id = checkpoint.run.run_id
+    store.save_checkpoint(checkpoint)
+    with sqlite3.connect(store.path) as db:
+        (raw,) = db.execute("SELECT event FROM event_log").fetchone()
+        head = CommittedEvent.model_validate_json(raw)
+        payload = (
+            FoundationCheckpointAccepted(
+                checkpoint=checkpoint,
+                expected_revision=3,
+                revision=4,
+            )
+            if tag == "checkpoint_accepted"
+            else FoundationPublished(
+                publication=run_event(checkpoint).model_copy(
+                    update={"sequence_number": 2}
+                ),
+                snapshot_revision=1,
+                destinations=(),
+            )
+        )
+        event = CommittedEvent.seal(
+            event_type=f"foundation.{tag}",
+            sequence_number=2,
+            timestamp=NOW,
+            project_id=checkpoint.run.project_id,
+            run_id=run_id,
+            key="discontinuous",
+            config_ref=None,
+            payload=payload,
+            causation_id=head.event_id,
+            previous_hash=head.hash,
+        )
+        db.execute(
+            "INSERT INTO event_log VALUES (?, ?, ?, ?)",
+            (str(run_id), 2, str(event.event_id), event.to_bytes().decode()),
+        )
+    reopen = SQLiteStore(store.path, links.__contains__)
+    error, message = (
+        (IntegrityFailure, "snapshot history is inconsistent")
+        if tag == "checkpoint_accepted"
+        else (ValueError, "publications do not agree with history")
+    )
+    with pytest.raises(error, match=message):
+        reopen.events(run_id)
+    assert reopen.pending_deliveries(Destination.TELEGRAM) == ()
+
+
+@pytest.mark.parametrize(
+    ("index", "field", "value", "message"),
+    [
+        (0, "config_ref", "core-pin", "cannot carry Core authority"),
+        (
+            0,
+            "causation_id",
+            UUID("00000000-0000-4000-8000-000000000001"),
+            "must link to their predecessor",
+        ),
+        (
+            0,
+            "project_id",
+            UUID("00000000-0000-4000-8000-000000000001"),
+            "scope does not match its run",
+        ),
+        (
+            1,
+            "spec_id",
+            UUID("00000000-0000-4000-8000-000000000001"),
+            "scope does not match its stream",
+        ),
+    ],
+)
+def test_foundation_wire_scope_matches_snapshot_and_publication(
+    storage, index, field, value, message
+):
+    checkpoint, store, _ = storage
+    store.save_checkpoint(
+        checkpoint,
+        publications=(Publication(event=run_event(checkpoint), destinations=()),),
+    )
+    with sqlite3.connect(store.path) as db:
+        rows = db.execute("SELECT event FROM event_log ORDER BY sequence").fetchall()
+    event = decode_ledger_event(rows[index][0])
+    assert isinstance(event, CommittedEvent)
+    with pytest.raises(ValueError, match=message):
+        CommittedEvent.model_validate(event.model_dump() | {field: value})
 
 
 def test_decision_validation_and_additional_budget(storage):

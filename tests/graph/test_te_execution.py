@@ -47,14 +47,14 @@ def crash_at(point):
 
 
 def failing_writes(rig, monkeypatch, event_type, error):
-    original = rig.ledger.record
+    original = rig.ledger._append
 
-    def record(run_id, kind, *args, **fields):
+    def record(db, run_id, kind, *args, **fields):
         if kind == event_type:
             raise error
-        return original(run_id, kind, *args, **fields)
+        return original(db, run_id, kind, *args, **fields)
 
-    monkeypatch.setattr(rig.ledger, "record", record)
+    monkeypatch.setattr(rig.ledger, "_append", record)
 
 
 def swallow(attempt):

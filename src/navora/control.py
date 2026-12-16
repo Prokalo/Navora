@@ -253,14 +253,14 @@ class ExecutionControl:
                 or not all(self.terminator.stopped(x.name) for x in below)
             ):
                 return False
-            for x in below:  # the attempts under it were contained with it
-                x.quarantined = x.blocked = False
             self._seq += 1
             key = f"{scope}:{self._seq}"
-        self.record(
-            "control.released", key, {"scope": scope, "decision": authorization}
-        )
-        return True
+            self.record(
+                "control.released", key, {"scope": scope, "decision": authorization}
+            )
+            for x in below:  # the attempts under it were contained with it
+                x.quarantined = x.blocked = False
+            return True
 
     def uncertain(self, scope: str) -> frozenset[str]:
         return frozenset(self._scopes[scope].uncertain)

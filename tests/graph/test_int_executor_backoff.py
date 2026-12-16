@@ -1,11 +1,20 @@
 """SPEC-002.7 RV08, RV09, RV19 on the tool executor: reservations, backoff, cancellation, replay."""
 
+import sqlite3
+from contextlib import closing
+
 import pytest
 import tool_harness as harness
 from int_executor_support import Clock, spent, tuned, world
 from tool_harness import Crash, Spy, read_tool, run, write_tool
 
+from navora.contracts.committed_events import (
+    CommittedEvent,
+    RetryPlanRecorded,
+    RetryWaitRecorded,
+)
 from navora.contracts.execution import BudgetKind, ToolStatus
+from navora.ledger.wire import decode_ledger_event
 from navora.tools.contracts import (
     NOT_EXECUTED,
     Revocation,
@@ -43,6 +52,42 @@ def test_rv08_each_runtime_retry_consumes_exactly_one_reservation_at_2_4_8_secon
     ] * 3
     assert state.spec(rig.spec_id).retries_used == 0
     assert not rig.events("retry.exhausted") and not rig.events("retry.granted")
+    with closing(sqlite3.connect(rig.ledger.path)) as db:
+        rows = db.execute(
+            "SELECT event FROM event_log WHERE json_extract(event, '$.event_type')=? "
+            "ORDER BY sequence",
+            ("retry.scheduled",),
+        ).fetchall()
+    records = [decode_ledger_event(raw) for (raw,) in rows]
+    assert len(records) == 6
+    for ordinal, (plan, waited) in enumerate(zip(records[::2], records[1::2]), 1):
+        assert isinstance(plan, CommittedEvent) and isinstance(waited, CommittedEvent)
+        assert isinstance(plan.payload, RetryPlanRecorded)
+        assert isinstance(waited.payload, RetryWaitRecorded)
+        assert plan.operation_id == waited.operation_id == result.operation_id
+        assert plan.payload.ordinal == waited.payload.ordinal == ordinal
+        assert waited.causation_id == plan.event_id
+        reservation = rig.ledger.find(
+            rig.run_id, "retry.reserved", f"runtime:{result.operation_id}:{ordinal}"
+        )
+        assert plan.causation_id == reservation.event_id
+    assert rig.ledger.replay(rig.run_id) == state
+
+
+def test_only_the_retry_gate_can_record_a_completed_wait(rig):
+    spy = Spy()
+    engine, _ = world(rig, read_tool(spy))
+    result = run(engine, rig.context(), "read_thing")
+    before = rig.ledger.state(rig.run_id)
+    with pytest.raises(ValueError, match="Only the retry gate"):
+        rig.ledger.record(
+            rig.run_id,
+            "retry.scheduled",
+            f"{result.operation_id}:1:waited",
+            {"operation_id": result.operation_id, "ordinal": 1, "actual": 0},
+        )
+    assert rig.ledger.state(rig.run_id) == before
+    assert rig.ledger.replay(rig.run_id) == before
 
 
 @pytest.mark.parametrize(

@@ -12,6 +12,11 @@ from typing import cast
 from uuid import UUID
 
 from navora.backoff import BackoffDecision, Randomness, Waited, schedule, wait
+from navora.contracts.committed_events import (
+    RetryDenied,
+    RetryPlanRecorded,
+    RetryWaitRecorded,
+)
 from navora.graph.retry import RetryEngine
 from navora.ledger.store import Ledger
 from navora.policy import Policy
@@ -137,35 +142,35 @@ def gate_retry(
         ),
     )
     # A delay that cannot fit the deadline is denied before any budget is reserved (RA02).
-    if (
-        decision.allowed
-        and retry.reserve_runtime(run_id, operation_id, ordinal) is None
+    if decision.allowed and (
+        retry.reserve_runtime(run_id, operation_id, ordinal) is None
+        or ledger.find(run_id, "retry.reserved", f"runtime:{key}") is None
     ):
         return Gate(False, "retries_exhausted")
     if (
         scheduled is None
     ):  # the drawn delay is kept, so a replay never redraws the jitter
-        ledger.record(
+        ledger._record_retry_step(
             run_id,
-            "retry.scheduled",
             key,
-            {
-                "operation_id": operation_id,
-                "ordinal": ordinal,
-                "decision": decision,
-                "elapsed_seconds": watchdog.snapshot().active_seconds,
-            },
+            RetryPlanRecorded(
+                operation_id=operation_id,
+                ordinal=ordinal,
+                decision=decision,
+                elapsed_seconds=watchdog.snapshot().active_seconds,
+            ),
         )
     if not decision.allowed:
-        ledger.record(
+        ledger._record_retry_step(
             run_id,
-            "retry.denied",
             f"{key}:{decision.reason}",
-            {
-                "operation_id": operation_id,
-                "ordinal": ordinal,
-                "reason": decision.reason,
-            },
+            RetryDenied.model_validate(
+                {
+                    "operation_id": operation_id,
+                    "ordinal": ordinal,
+                    "reason": decision.reason,
+                }
+            ),
         )
         return Gate(False, decision.reason)
     if ledger.find(run_id, "retry.scheduled", f"{key}:waited"):
@@ -179,16 +184,17 @@ def gate_retry(
             poll=POLL_SECONDS if sleep is None else decision.selected_delay,
         )
     # An interrupted wait is kept under its own key: the resumed retry must wait in full.
-    ledger.record(
+    ledger._record_retry_step(
         run_id,
-        "retry.scheduled",
         f"{key}:{'cancelled' if waited.cancelled else 'waited'}",
-        {
-            "operation_id": operation_id,
-            "ordinal": ordinal,
-            **waited.model_dump(),
-            "elapsed_seconds": watchdog.snapshot().active_seconds,
-        },
+        RetryWaitRecorded.model_validate(
+            {
+                "operation_id": operation_id,
+                "ordinal": ordinal,
+                **waited.model_dump(),
+                "elapsed_seconds": watchdog.snapshot().active_seconds,
+            }
+        ),
     )
     return Gate(
         not waited.cancelled, "cancelled" if waited.cancelled else "scheduled", waited

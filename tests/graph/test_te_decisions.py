@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 import tool_harness as harness
 from factory import Factory
+from helpers import archived_event
 from tool_harness import Crash, Done, Spy, git, read_tool, repository, run, write_tool
 
 from navora.config import ConfigurationError
@@ -121,8 +122,13 @@ def test_startup_recovery_verifies_effects_of_a_cancelled_run(tmp_path):
     with pytest.raises(Crash):
         factory.reply(waiting)
     factory.world.perform = perform
-    factory.runtime.ledger.record(
-        waiting.run_id, "run.transitioned", "stop", {"status": Status.CANCELLED}
+    archived_event(
+        factory.runtime.ledger,
+        waiting.run_id,
+        None,
+        "run.transitioned",
+        "stop",
+        {"status": Status.CANCELLED},
     )
     (outcome,) = factory.restart().recover()
     assert outcome.status == Status.CANCELLED

@@ -5,13 +5,17 @@ from uuid import uuid4
 
 import pytest
 from factory import Factory, child
+from helpers import archived_event
 from test_sg_lifecycle import L1, Leaf
 
 import navora.graph.spec as spec_module
+from navora.contracts.agent import AgentInput
+from navora.contracts.committed_events import InvocationStarted
 from navora.contracts.state import ErrorCategory, ExecutionError, Role, Status
 from navora.graph.services import Services
 from navora.graph.spec import SpecGraph
 from navora.identifiers import commit_id, derive
+from navora.ledger.store import evidence_ref
 from navora.policy import Policy
 from navora.tools.contracts import ToolResult, ToolStatus
 
@@ -84,12 +88,13 @@ def forged_completed_attempt(leaf, refs=("sha256:" + "0" * 64,)):
             },
         ),
     ):
-        leaf.ledger.record(
+        archived_event(
+            leaf.ledger,
             leaf.run_id,
+            leaf.spec_id,
             kind,
             str(attempt_id),
             {"attempt_id": attempt_id, **data},
-            spec_id=leaf.spec_id,
         )
     return attempt_id
 
@@ -158,19 +163,34 @@ def test_a_builder_that_ran_again_after_the_review_refuses_readiness(tmp_path, g
     def operation(run_id, spec_id, name, key, arguments, **context):
         if name == "run_tests":  # the review is recorded; now the Builder runs again
             task = derive(run_id, "task", f"{key}:{Role.BUILDER.value}")
+            start = next(
+                event
+                for event in leaf.ledger.events(run_id)
+                if event.type == "agent.started" and event.data["task_id"] == str(task)
+            )
+            builder = InvocationStarted.model_validate(start.data)
+            attachment = dict(leaf.ledger.evidence(builder.input_ref))
+            request = AgentInput.model_validate(attachment["request"])
+            execution_id = uuid4()
+            identity = request.identity.model_copy(
+                update={"execution_id": execution_id}
+            )
+            attachment["request"] = request.model_copy(update={"identity": identity})
             leaf.ledger.record(
                 run_id,
                 "agent.started",
-                "late-builder",
+                str(execution_id),
                 {
-                    "execution_id": uuid4(),
-                    "agent_id": derive("agent", Role.BUILDER),
-                    "task_id": task,
-                    "role": Role.BUILDER,
+                    **start.data,
+                    "execution_id": execution_id,
                     "task_name": "late",
-                    "stage": "BUILD",
+                    "binding": builder.binding.model_copy(
+                        update={"identity": identity}
+                    ),
+                    "input_ref": evidence_ref(attachment),
                 },
                 spec_id=spec_id,
+                evidence=(attachment,),
             )
         return real(run_id, spec_id, name, key, arguments, **context)
 

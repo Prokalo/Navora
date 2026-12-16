@@ -1,6 +1,7 @@
 """RV01, RV06, RV18 (decision part), RV19 (audit events): the Retry Engine decides, never executes."""
 
 import pytest
+from helpers import archived_event, pin_config
 from pydantic import ValidationError
 from ra_support import make_family
 
@@ -36,7 +37,8 @@ def error(kind, **extra):
 
 @pytest.fixture
 def family_free(ledger, run_id):
-    return run_id  # reservations of operations need only the run
+    pin_config(ledger, run_id)
+    return run_id
 
 
 @pytest.fixture
@@ -120,7 +122,7 @@ def test_rv19_audit_events_change_no_state_and_replay(ledger, run_id, intake):
     make_family(ledger, run_id, intake)
     before = ledger.state(run_id)
     for index, event_type in enumerate(AUDIT_ONLY):
-        ledger.record(run_id, event_type, f"k{index}", {"scope": "x"})
+        archived_event(ledger, run_id, None, event_type, f"k{index}", {"scope": "x"})
     after = ledger.state(run_id)
     for name in type(before).model_fields:
         if name not in {"cursor", "run"}:
@@ -135,6 +137,13 @@ def ev(**facts):
 
 def reserved(retries, run_id):
     op = derive("op")
+    retries.ledger.record(
+        run_id,
+        "tool.requested",
+        str(op),
+        {"name": "read_thing", "replay_policy": "safe_read"},
+        operation_id=op,
+    )
     reservation = retries.reserve_runtime(run_id, op, 1)
     return reservation.round_key, reservation
 

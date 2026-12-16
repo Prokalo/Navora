@@ -37,6 +37,15 @@ Step 3 checks the hash chain and every committed evidence item of a run before i
 writes that run's state. Only the `projections` table changes. Events, evidence and
 LangGraph checkpoints are not modified. Running it again changes nothing.
 
+## Projection rebuild checks
+
+Replay reads event rows and attached evidence from one SQLite snapshot. It
+checks the row's run, sequence and event ID against the event envelope before
+applying the event. Rebuild verifies the same history under the transaction that
+writes the replacement projection. If the stored projection cursor is ahead of
+the verified log, rebuild leaves it in place and reports a failure. Restore a
+trusted backup when events are missing.
+
 ## If step 3 fails
 
 The other runs are still rebuilt; the error lists each run that was not.
@@ -348,10 +357,37 @@ and dependents are withdrawn there), and an L2 specification is researched and p
 Unused delivery approvals are revoked. The work is held PAUSED when there is no budget, the
 change is already merged, or an L3 root is revised (impact cannot be established).
 
-## Open authorization risks
+## SPEC-002.9 delivery and Foundation compatibility
 
-None of these was shown reachable from agent output, tool results or a resumed checkpoint.
-Cases marked (test) are strict xfails in `tests/graph/test_adversarial_transitions.py`.
+New events use the canonical wire format, including writes that follow a
+verified legacy history. Legacy event and evidence rows remain readable and
+retain their original bytes and hashes. Runtime intake creates the run and pins
+its policy and tools together.
+
+New Core pull request, check, merge, and deployment updates require the
+corresponding scoped adapter receipts in the ledger transaction. Each update
+links its evidence producers and uses the latest required receipt as the cause.
+Replay keeps historical delivery records and verifies a historical adapter
+receipt before using it to continue a recorded operation.
+
+Run and specification transitions resolve lifecycle and authorization rules in
+that same writer transaction. An approval wait opens with a current consumed
+approval for the matching pull request and commit. The wait lift and the move
+to MERGE cite the recorded consumption. If the approval expires between
+eligibility and the MERGE write, the write is refused and the run halts.
+
+Foundation checks its adopted archive digest when reading publications. A direct
+read reports invalid history for that run. A destination-wide pending delivery
+scan logs the affected run and continues serving verified publications from
+other runs in the database.
+An adopted run's verified canonical checkpoint still reserves its identities
+when its archive is damaged. Independent checkpoints can continue to save.
+
+## Authorization gaps recorded at the SPEC-002.8 closeout
+
+The SPEC-002.8 closeout found no route to these gaps from agent output,
+tool results or a resumed checkpoint. It recorded some as strict xfails in
+`tests/graph/test_adversarial_transitions.py`.
 
 Through `Services.move` / `run_status`, so trusted in-process code only:
 

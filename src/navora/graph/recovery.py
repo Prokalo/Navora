@@ -9,8 +9,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
 
+from navora.contracts.committed_events import ReconciliationReport
 from navora.contracts.execution import OperationRecord, ReplayPolicy, ToolStatus
-from navora.contracts.state import Record
 from navora.ledger.store import IntegrityFailure, Ledger, PersistenceFailure
 from navora.policy import Policy
 from navora.tools.engine import ToolEngine
@@ -38,12 +38,6 @@ class ReconciliationBlocked(PersistenceFailure):
 
 class RunLocked(PersistenceFailure):
     """Another process is already executing or recovering this run."""
-
-
-class ReconciliationReport(Record):
-    projection_rebuilt: bool = False
-    settled: tuple[UUID, ...] = ()
-    unresolved: tuple[UUID, ...] = ()
 
 
 @contextmanager
@@ -141,14 +135,12 @@ def reconcile(ledger: Ledger, saver, run_id: UUID, engine_for) -> Reconciliation
     report = ReconciliationReport(
         projection_rebuilt=rebuilt, settled=tuple(settled), unresolved=tuple(unresolved)
     )
-    ledger.record(
-        run_id, "reconciliation.completed", str(ledger.head(run_id)), {"report": report}
-    )
+    ledger._record_reconciliation(run_id, report=report)
     return report
 
 
 def _blocked(ledger: Ledger, run_id: UUID, reason: str) -> None:
     try:
-        ledger.record(run_id, "reconciliation.blocked", reason, {"reason": reason})
+        ledger._record_reconciliation(run_id, reason=reason)
     except IntegrityFailure, PersistenceFailure:
         pass  # the raise that follows still blocks dispatch

@@ -361,8 +361,8 @@
         "notified": {
           "human.approval": 1
         },
-        "events": {
-          "notification.delivered": 1
+        "notifications": {
+          "human.approval": "delivered"
         }
       }
     },

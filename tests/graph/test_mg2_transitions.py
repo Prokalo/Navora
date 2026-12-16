@@ -271,7 +271,7 @@ def test_every_stage_move_of_a_run_is_authorized_by_the_validator(
         checked.append((intent.next_stage, intent.cause))
         return real(intent, **kwargs)
 
-    monkeypatch.setattr("navora.graph.services.validate_transition", spy)
+    monkeypatch.setattr("navora.ledger.authority.validate_transition", spy)
     factory = l3(tmp_path)
     done = factory.finish(factory.start())
     assert done.status == Status.COMPLETED

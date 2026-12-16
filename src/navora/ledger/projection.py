@@ -996,6 +996,7 @@ def _notification_outcome(state, event, data):
 
 @on(
     "assessment.rejected",
+    "plan.accepted",
     "error.detected",
     "model.failed",
     "human.rejected",

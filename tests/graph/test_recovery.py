@@ -11,6 +11,7 @@ from langgraph.graph.state import CompiledStateGraph
 from navora.contracts.state import Status
 from navora.graph.master import MasterGraph
 from navora.graph.recovery import ReconciliationBlocked, RunLocked, run_lock
+from navora.ledger.projection import RunProjection
 from navora.ledger.store import IntegrityFailure
 
 MUTATIONS = {
@@ -234,6 +235,38 @@ def test_ledger_and_checkpoints_share_one_database(tmp_path):
     assert {"event_log", "projections", "evidence", "checkpoints", "writes"} <= tables
 
 
+def test_standalone_reconciliation_respects_the_run_lock(tmp_path):
+    factory = Factory(tmp_path)
+    run_id = factory.start().run_id
+    ledger = factory.runtime.ledger
+    events = ledger.events(run_id)
+    with run_lock(ledger.path, run_id), pytest.raises(RunLocked):
+        factory.runtime.reconcile(run_id)
+    assert ledger.events(run_id) == events
+
+
+def test_rebuilding_refuses_a_divergent_projection_at_the_log_head(tmp_path):
+    factory = Factory(tmp_path)
+    run_id = factory.start().run_id
+    ledger = factory.runtime.ledger
+    events = ledger.events(run_id)
+    current = ledger.state(run_id)
+    corrupt = current.model_copy(
+        update={"delivery": current.delivery.model_copy(update={"deployed": True})}
+    )
+    assert corrupt != current
+    with closing(sqlite3.connect(ledger.path)) as db, db:
+        db.execute(
+            "UPDATE projections SET state=? WHERE run_id=?",
+            (corrupt.model_dump_json(), str(run_id)),
+        )
+    with pytest.raises(IntegrityFailure):
+        ledger.rebuild(run_id)
+    assert ledger.events(run_id) == events
+    assert ledger.state(run_id) == corrupt
+    assert ledger.replay(run_id) == current
+
+
 def truncate_log(factory, run_id, keep):
     with sqlite3.connect(factory.runtime.ledger.path) as db:
         db.execute("DROP TRIGGER event_log_no_delete")
@@ -252,7 +285,12 @@ def test_checkpoint_ahead_of_the_log_blocks(tmp_path):
     factory = Factory(tmp_path)
     waiting = factory.start()
     truncate_log(factory, waiting.run_id, 5)
-    factory.runtime.ledger.rebuild(waiting.run_id)
+    stale = RunProjection()
+    with sqlite3.connect(factory.runtime.ledger.path) as db:
+        db.execute(
+            "UPDATE projections SET cursor=?, state=? WHERE run_id=?",
+            (stale.cursor, stale.model_dump_json(), str(waiting.run_id)),
+        )
     with pytest.raises(ReconciliationBlocked, match="checkpoint"):
         factory.restart().resume(waiting.run_id)
 

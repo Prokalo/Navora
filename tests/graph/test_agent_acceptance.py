@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from helpers import initialize_root
+from helpers import archived_event, initialize_root
 from pydantic import ValidationError
 from test_agent_graph import DONE, Script, final, fresh, tools
 
@@ -27,6 +29,7 @@ from navora.contracts.agent import (
     ReviewerOutput,
     Workspace,
 )
+from navora.contracts.committed_events import CommittedEvent, EvidenceLink
 from navora.contracts.execution import Route, ToolStatus, route
 from navora.contracts.identity import ExecutionIdentity
 from navora.contracts.state import (
@@ -48,6 +51,7 @@ from navora.graph.retry import RetryEngine
 from navora.graph.services import Services
 from navora.identifiers import derive
 from navora.ledger.store import LedgerConflict, PersistenceFailure
+from navora.ledger.wire import decode_ledger_event
 from navora.policy import Policy
 from navora.tools.contracts import ToolCall, ToolRegistry, ToolResult
 from navora.tools.engine import ToolEngine
@@ -262,14 +266,14 @@ def test_ac08_soft_alerts_fire_and_work_continues(world):
 def test_ac11_a_failed_evidence_write_blocks_progress_with_a_typed_result(
     world, ledger, monkeypatch
 ):
-    record = ledger.record
+    record = ledger._record_model_outcome
 
     def failing(run_id, event_type, *args, **kwargs):
         if event_type == "model.responded":
             raise PersistenceFailure("disk full")
         return record(run_id, event_type, *args, **kwargs)
 
-    monkeypatch.setattr(ledger, "record", failing)
+    monkeypatch.setattr(ledger, "_record_model_outcome", failing)
     model = Script(tools("get_specification"), final())
     result = world.run(model)
     assert result.error.code == "evidence_write_failed" and len(model.requests) == 1
@@ -372,8 +376,10 @@ def test_wp1_hard_step_budget_still_wins_over_corrections(world):
 def test_wp1_a_rejected_decision_is_replayed_not_asked_again(world, ledger, run_id):
     call = world.request()
     operation = derive(run_id, "model", call.identity.execution_id, 1)
-    ledger.record(
+    archived_event(
+        ledger,
         run_id,
+        call.identity.spec_id,
         "agent.correction",
         str(operation),
         {
@@ -385,7 +391,6 @@ def test_wp1_a_rejected_decision_is_replayed_not_asked_again(world, ledger, run_
             "feedback": "Model reply did not parse",
             "usage": Usage(),
         },
-        spec_id=call.identity.spec_id,
     )
     model = baml(GOOD)
     assert world.run(model, call=call).status == Status.COMPLETED
@@ -465,14 +470,14 @@ def test_wp2_a_mixed_batch_that_does_not_fit_runs_nothing(world):
 
 
 def test_wp2_a_failed_admission_write_runs_nothing(world, ledger, monkeypatch):
-    record = ledger.record
+    record = ledger._record_invocation_fact
 
     def failing(run_id, event_type, *args, **kwargs):
         if event_type == "tool.batch_admitted":
             raise PersistenceFailure("disk full")
         return record(run_id, event_type, *args, **kwargs)
 
-    monkeypatch.setattr(ledger, "record", failing)
+    monkeypatch.setattr(ledger, "_record_invocation_fact", failing)
     result = world.run(Script(batch("a", 2), final()))
     assert result.error.code == "evidence_write_failed"
     assert not world.events("tool.requested")
@@ -584,14 +589,14 @@ def test_wp4_corrections_and_reservations_are_recorded_in_order(world):
 def test_wp4_a_failed_correction_write_blocks_further_inference(
     world, ledger, monkeypatch
 ):
-    record = ledger.record
+    record = ledger._record_invocation_fact
 
     def failing(run_id, event_type, *args, **kwargs):
         if event_type == "agent.correction":
             raise PersistenceFailure("disk full")
         return record(run_id, event_type, *args, **kwargs)
 
-    monkeypatch.setattr(ledger, "record", failing)
+    monkeypatch.setattr(ledger, "_record_invocation_fact", failing)
     model = baml("not a decision", GOOD)
     assert (
         world.run(model).error.code == "evidence_write_failed" and len(model.seen) == 1
@@ -1103,6 +1108,32 @@ def test_compaction_keeps_tool_evidence_and_audits_thresholds_with_alerts_disabl
     (compacted,) = world.events("context.compacted")
     (ref,) = compacted.data["manifest"]["offloaded"]
     assert json.loads(world.ledger.evidence(ref)) == output
+    with closing(sqlite3.connect(world.ledger.path)) as db:
+        rows = db.execute(
+            "SELECT event FROM event_log WHERE run_id=? ORDER BY sequence",
+            (str(compacted.run_id),),
+        ).fetchall()
+    decoded = [decode_ledger_event(raw) for (raw,) in rows]
+    facts = {fact.event_id: fact for fact in decoded}
+    persisted = facts[compacted.event_id]
+    assert isinstance(persisted, CommittedEvent)
+    built = facts[persisted.causation_id]
+    assert isinstance(built, CommittedEvent) and built.event_type == "context.built"
+    pin = facts[built.causation_id]
+    assert isinstance(pin, CommittedEvent) and pin.event_type == "agent.config_pinned"
+    started = facts[pin.causation_id]
+    assert isinstance(started, CommittedEvent) and started.event_type == "agent.started"
+    assert (
+        persisted.execution_id
+        == built.execution_id
+        == pin.execution_id
+        == started.execution_id
+    )
+    assert persisted.evidence_refs == (
+        EvidenceLink(
+            kind="context_offload", ref=ref, producer_event_id=persisted.event_id
+        ),
+    )
     (result_item,) = [
         item for item in model.requests[1].context if item.kind == "tool_result"
     ]
@@ -1144,19 +1175,21 @@ def test_resumed_timeout_reuses_its_record_and_spent_time(world):
     request = world.request()
     identity = request.identity
     key = f"{identity.execution_id}:0:context"
-    world.ledger.record(
+    archived_event(
+        world.ledger,
         identity.run_id,
+        identity.spec_id,
         "execution.progress",
         key,
         {"execution_id": identity.execution_id, "active_seconds": 10},
-        spec_id=identity.spec_id,
     )
-    original = world.ledger.record(
+    original = archived_event(
+        world.ledger,
         identity.run_id,
+        identity.spec_id,
         "execution.timeout",
         f"{key}:absolute_timeout",
         {"signal": "absolute_timeout"},
-        spec_id=identity.spec_id,
     )
     model = Script(final())
     policy = Policy().restrict(
@@ -1559,8 +1592,10 @@ def test_a_clarified_invocation_keeps_the_time_its_question_already_used(world):
     """Waiting for a human costs no time, and the answer does not buy a fresh budget."""
     asked = world.request()
     first = asked.identity
-    world.ledger.record(
+    archived_event(
+        world.ledger,
         first.run_id,
+        first.spec_id,
         "execution.progress",
         f"{first.execution_id}:0:context",
         {
@@ -1568,7 +1603,6 @@ def test_a_clarified_invocation_keeps_the_time_its_question_already_used(world):
             "task_id": first.task_id,
             "active_seconds": 10,
         },
-        spec_id=first.spec_id,
     )
     answered = asked.model_copy(
         update={

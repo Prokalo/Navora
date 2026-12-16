@@ -228,16 +228,8 @@ class Runtime:
         run_id = intake.identity.run_id
         # Building the registry first makes a bad tool selection fail before the run exists.
         registry = self.services(self.policy).engine.registry
-        self.ledger.record(
-            run_id,
-            "run.created",
-            "run",
-            {"project_id": intake.identity.project_id, "intake": intake},
-        )
-        self.ledger.record(
-            run_id,
-            "config.pinned",
-            "config",
+        self.ledger._accept_intake(
+            intake,
             {
                 "version": self.policy.version,
                 "config": self.policy.model_dump(mode="json"),
@@ -324,6 +316,10 @@ class Runtime:
         return RunOutcome(run_id=run_id, status=state.run.status, pending=pending)
 
     def reconcile(self, run_id: UUID) -> ReconciliationReport:
+        with run_lock(self.ledger.path, run_id):
+            return self._reconcile_locked(run_id)
+
+    def _reconcile_locked(self, run_id: UUID) -> ReconciliationReport:
         self._require_pinned(run_id)  # reconciliation records events
         return reconcile(
             self.ledger,
@@ -338,7 +334,7 @@ class Runtime:
             return self._refused(run_id) or self._resume(run_id)
 
     def _resume(self, run_id: UUID) -> RunOutcome:
-        report = self.reconcile(run_id)
+        report = self._reconcile_locked(run_id)
         self._announce(
             run_id
         )  # whatever failed to send is retried, whatever comes next
@@ -386,7 +382,10 @@ class Runtime:
         """A halt whose notification failed is announced again; a delivered one never is."""
         state = self.ledger.state(run_id)
         assert state.run is not None
-        if state.notifications.get("completed") == "failed":
+        if self.ledger.notification_status(run_id, "completed") in {
+            "requested",
+            "failed",
+        }:
             self.run_services(run_id).notifier(
                 run_id=run_id,
                 spec_id=state.run.root_spec_id,
@@ -398,7 +397,7 @@ class Runtime:
             if (
                 item.type in {"control.paused", "control.escalated"}
                 and item.key.startswith("halt:")
-                and state.notifications.get(item.key) != "delivered"
+                and self.ledger.notification_status(run_id, item.key) != "delivered"
             ):
                 self.run_services(run_id).notifier(
                     run_id=run_id,
@@ -463,7 +462,7 @@ class Runtime:
             return False
         services.gate.consume(run_id, decision.decision_id)
         if decision.selected_action == Action.CANCEL:
-            services.cancel_run(run_id, f"cancel:{decision.decision_id}")
+            services.cancel_run(run_id, decision.decision_id)
             return False
         for scope in held:
             if not services.engine.release(
@@ -497,7 +496,7 @@ class Runtime:
                 return refused
             gate = self.run_services(reply.run_id).gate
             gate.authenticate(reply)  # nothing is written or reconciled before this
-            self.reconcile(reply.run_id)
+            self._reconcile_locked(reply.run_id)
             gate.submit(reply)
             return self._resume(reply.run_id)
 

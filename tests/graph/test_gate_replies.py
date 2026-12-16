@@ -1,15 +1,24 @@
 """VA-18/20: a reply authenticates before anything is written; the gate's own status writes are validated."""
 
+import sqlite3
+from contextlib import closing
+
 import pytest
 from factory import Factory
 from mg_support import l3
 from test_adversarial_transitions import Run
 from test_gate_transitions import ask
 
-from navora import human
+from navora.contracts.committed_events import (
+    CommittedEvent,
+    HumanInvalidated,
+    HumanRejected,
+)
 from navora.contracts.state import Action, DecisionStatus, DecisionType, Status
 from navora.graph.services import TransitionRejected
 from navora.human import DecisionRejected, HumanReply
+from navora.ledger import authority
+from navora.ledger.wire import decode_ledger_event
 
 BAD = [{"token": "forged"}, {"actor": "intruder"}, {"chat_id": "elsewhere"}]
 
@@ -80,6 +89,59 @@ def test_an_authenticated_reply_that_is_invalid_is_audited_and_grants_nothing(ru
     assert len(rejected) == 1 and run.ledger.head(run.id) > before
     assert run.status() == Status.WAITING
 
+    (event,) = rejected
+    request = run.ledger.find(run.id, "human.requested", event.key.split(":")[0])
+    with closing(sqlite3.connect(run.ledger.path)) as db:
+        raw = db.execute(
+            "SELECT event FROM event_log WHERE event_id=?", (str(event.event_id),)
+        ).fetchone()[0]
+    committed = decode_ledger_event(raw)
+    assert isinstance(committed, CommittedEvent)
+    assert isinstance(committed.payload, HumanRejected)
+    assert committed.causation_id == request.event_id
+    assert committed.payload.actor == "owner"
+    assert "mock-token" not in raw
+
+
+def test_direct_human_audit_cannot_reject_or_revoke_a_decision(run):
+    reply = reply_to(run)
+    baseline = snapshot(run)
+    for tag, key, data in (
+        (
+            "human.rejected",
+            f"{reply.decision_id}:1",
+            {
+                "decision_id": reply.decision_id,
+                "actor": reply.actor,
+                "reason": "The request has expired",
+            },
+        ),
+        (
+            "human.invalidated",
+            str(reply.decision_id),
+            {
+                "decision_id": reply.decision_id,
+            },
+        ),
+    ):
+        with pytest.raises(ValueError, match="authenticated gate or tool engine"):
+            run.ledger.record(run.id, tag, key, data, spec_id=reply.spec_id)
+    assert snapshot(run) == baseline
+
+    run.services.gate.revoke(run.id, reply.decision_id, "owner withdrawal")
+    run.services.gate.revoke(run.id, reply.decision_id, "owner withdrawal")
+    request = run.ledger.find(run.id, "human.requested", str(reply.decision_id))
+    with closing(sqlite3.connect(run.ledger.path)) as db:
+        ((raw,),) = db.execute(
+            "SELECT event FROM event_log WHERE json_extract(event, '$.event_type')=?",
+            ("human.invalidated",),
+        ).fetchall()
+    event = decode_ledger_event(raw)
+    assert isinstance(event, CommittedEvent)
+    assert event.payload == HumanInvalidated(decision_id=reply.decision_id)
+    assert (event.spec_id, event.causation_id) == (reply.spec_id, request.event_id)
+    assert run.ledger.replay(run.id) == run.ledger.state(run.id)
+
 
 def test_an_authenticated_reply_still_completes_the_run(run):
     assert run.factory.finish(run.outcome).status == Status.COMPLETED
@@ -90,9 +152,9 @@ def test_an_authenticated_reply_still_completes_the_run(run):
 
 def test_the_gate_asks_through_the_canonical_validator(run, monkeypatch):
     seen = []
-    real = human.validate_transition
+    real = authority.validate_transition
     monkeypatch.setattr(
-        human,
+        authority,
         "validate_transition",
         lambda intent, **kwargs: seen.append(intent) or real(intent, **kwargs),
     )

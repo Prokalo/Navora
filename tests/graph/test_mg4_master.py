@@ -37,7 +37,7 @@ def test_a_recorded_delivery_operation_needs_eligibility_before_dispatch(
 
     factory, waiting, _ = at_approval(tmp_path)
     factory.restart(crash=crash)
-    real = Ledger.record
+    real = Ledger._record_tool_fact
 
     def record(ledger, run_id, kind, key, data=None, **fields):
         event = real(ledger, run_id, kind, key, data, **fields)
@@ -50,7 +50,7 @@ def test_a_recorded_delivery_operation_needs_eligibility_before_dispatch(
         return event
 
     with monkeypatch.context() as patch:
-        patch.setattr(Ledger, "record", record)
+        patch.setattr(Ledger, "_record_tool_fact", record)
         with pytest.raises(Crash):
             factory.reply(waiting)
 

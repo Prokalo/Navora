@@ -3,13 +3,13 @@
 from datetime import UTC, datetime, timedelta
 from threading import Barrier, BrokenBarrierError, Thread
 
+from legacy_ledger import LegacyLedger
 from ra_support import make_family
 
 from navora.contracts.budgets import counter_key
 from navora.contracts.execution import BudgetKind
 from navora.graph.retry import RetryEngine
 from navora.identifiers import derive
-from navora.ledger.store import Ledger
 from navora.policy import Policy
 
 
@@ -40,7 +40,8 @@ def test_m8_concurrent_duplicate_delivery_returns_the_existing_reservation(
     gate = Barrier(2, timeout=10)
     engines = [
         RetryEngine(
-            Ledger(tmp_path / "navora.db", clock=RacingClock(gate, offset)), Policy()
+            LegacyLedger(tmp_path / "navora.db", clock=RacingClock(gate, offset)),
+            Policy(),
         )
         for offset in (100, 200)
     ]

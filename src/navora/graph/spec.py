@@ -712,9 +712,8 @@ class SpecGraph:
             },
             spec_id=spec_id,
         )
-        self.s.record(
+        self.s.ledger._record_error(
             run_id,
-            "error.detected",
             attempt_id,
             {"reason": reason, **({"route": path} if path else {})},
             spec_id=spec_id,
@@ -731,9 +730,8 @@ class SpecGraph:
                 run_id, "error.detected", str(attempt.attempt_id)
             )
             if event is None:  # crashed between `attempt.finished` and its cause
-                event = self.s.record(
+                event = self.s.ledger._record_error(
                     run_id,
-                    "error.detected",
                     str(attempt.attempt_id),
                     {"reason": "Technical failure; its cause was not recorded"},
                     spec_id=attempt.spec_id,

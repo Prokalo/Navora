@@ -281,7 +281,7 @@ def test_run_spec_and_config_cannot_be_reinitialized_with_distinct_events(
         run_id,
         "config.pinned",
         "pinned",
-        {"version": "v1", "config": {"name": "initial"}},
+        {"version": intake.config_ref, "config": {"name": "initial"}},
     )
     before = ledger.state(run_id)
     events = ledger.events(run_id)

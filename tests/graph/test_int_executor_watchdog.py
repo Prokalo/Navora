@@ -5,6 +5,7 @@ import tool_harness as harness
 from int_executor_support import Clock, spent, tuned, world
 from tool_harness import Crash, Done, Spy, read_tool, run, write_tool
 
+from navora.contracts.committed_events import CommittedEvent, WatchdogDecision
 from navora.contracts.execution import ToolStatus
 from navora.tools.contracts import TransientFailure
 from navora.watchdog import OperationTimeout
@@ -242,6 +243,22 @@ def test_rv19_the_soft_decision_and_timeout_are_recorded_with_stable_keys(rig):
         and event.operation_id == result.operation_id
     )
     assert event.data["evidence"]["budgets_ok"] and event.data["evidence"]["safe"]
+    *_, dispatch = rig.events("tool.started")
+    with rig.ledger._connect() as db:
+        (raw,) = rig.ledger._find_row(db, rig.run_id, event.type, event.key)
+    wire = CommittedEvent.model_validate_json(raw)
+    assert isinstance(wire.payload, WatchdogDecision)
+    assert str(wire.operation_attempt_id) == dispatch.data["operation_attempt_id"]
+    assert wire.causation_id == dispatch.event_id
+    with pytest.raises(ValueError, match="recorded timer owner"):
+        rig.ledger.record(
+            rig.run_id,
+            event.type,
+            event.key,
+            event.data,
+            spec_id=event.spec_id,
+            operation_id=event.operation_id,
+        )
     classified = rig.events("retry.decided")
     assert [e.data["decision"]["route"] for e in classified] == ["runtime_retry"]
     assert rig.ledger.replay(rig.run_id) == rig.ledger.state(rig.run_id)

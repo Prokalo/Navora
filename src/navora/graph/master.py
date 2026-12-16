@@ -12,11 +12,13 @@ from langgraph.types import interrupt
 
 from navora.contracts.agent import (
     FailureOrigin,
+    OrchestratorOutput,
     PlannerInput,
     ResearcherInput,
     ResearcherOutput,
 )
 from navora.contracts.diagnosis import DiagnosticRequest
+from navora.contracts.event_payloads import ClassificationFailed, SpecClassified
 from navora.contracts.evidence import (
     EvidenceError,
     EvidenceKind,
@@ -42,7 +44,7 @@ from navora.contracts.execution import (
 from navora.contracts.identity import AttemptIdentity
 from navora.contracts.intake import SpecIntake, orchestrator_input
 from navora.contracts.lifecycle import Cause
-from navora.contracts.planning import PlanError, normalize_plan
+from navora.contracts.planning import NormalizedPlan, PlanError, normalize_plan
 from navora.contracts.state import (
     TERMINAL,
     Action,
@@ -229,6 +231,8 @@ class MasterGraph:
         verdict = self.s.recovery(run_id, root) if stage == Stage.INTEGRATE else None
         if verdict:
             cause, authorization = Cause.RUNTIME_RECOVERY, str(verdict.diagnosis_id)
+        elif stage == Stage.MERGE:
+            cause, authorization = Cause.DISPATCH, state["decision_id"]
         else:
             cause, authorization = Cause.DISPATCH, self._reservation(run_id, root)
         self.s.move(
@@ -272,8 +276,18 @@ class MasterGraph:
         try:
             level = classify(result.output)
         except ClassificationError as error:
-            self.s.record(
-                run_id, "assessment.rejected", "assessment", {"reason": str(error)}
+            assert isinstance(result.output, OrchestratorOutput)
+            self.s.ledger._record_classification(
+                run_id,
+                result.identity.execution_id,
+                ClassificationFailed(
+                    assessment=result.output,
+                    error=ExecutionError(
+                        code="invalid_assessment",
+                        message=str(error),
+                        kind=ErrorCategory.INVALID_OUTPUT,
+                    ),
+                ),
             )
             return self._halted(str(error), Status.BLOCKED)
         spec = SpecState(
@@ -285,12 +299,11 @@ class MasterGraph:
             branch_name=f"navora/{intake.spec_id.hex[:8]}",
         )
         if str(spec.spec_id) not in self.s.state(run_id).specs:
-            self.s.record(
+            assert isinstance(result.output, OrchestratorOutput)
+            self.s.ledger._record_classification(
                 run_id,
-                "spec.initialized",
-                str(spec.spec_id),
-                {"spec": spec},
-                spec_id=spec.spec_id,
+                result.identity.execution_id,
+                SpecClassified(assessment=result.output, spec=spec),
             )
         return {"next": "decompose" if level == Complexity.L3 else "execute"}
 
@@ -392,9 +405,8 @@ class MasterGraph:
         )
         if outcome.route == Route.RECONCILE:
             key = f"unresolved:spec:{outcome.attempt_id}:{self.s.ledger.head(run_id)}"
-            self.s.record(
+            self.s.ledger._record_error(
                 run_id,
-                "error.detected",
                 key,
                 {"code": error.code, "category": error.kind, "reason": error.message},
                 spec_id=spec_id,
@@ -493,7 +505,7 @@ class MasterGraph:
         if plan.error:
             return self._parent_failure(root, plan, "planning")
         try:
-            children = self._plan(root, intake, plan.output)
+            normalized = self._plan(root, intake, plan.output)
         except PlanError as error:
             # One correction round, then fail closed: Python never repairs a plan itself.
             plan = self.s.agent(
@@ -514,16 +526,19 @@ class MasterGraph:
             if plan.error:
                 return self._parent_failure(root, plan, "planning")
             try:
-                children = self._plan(root, intake, plan.output)
+                normalized = self._plan(root, intake, plan.output)
             except PlanError as error:
                 return self._halted(f"invalid decomposition: {error}", Status.BLOCKED)
         self._stage(run_id, state, "decompose", Stage.DECOMPOSE)
-        for child in children:
-            self._initialize_child(run_id, child)
+        accepted = self.s.ledger._record_plan(
+            run_id, plan.identity.execution_id, normalized
+        )
+        for child in normalized.children:
+            self._initialize_child(run_id, child, accepted.event_id)
         return {"next": "children"}
 
     @staticmethod
-    def _plan(root: UUID, intake, output) -> tuple[ChildSpec, ...]:
+    def _plan(root: UUID, intake, output) -> NormalizedPlan:
         """O-07: the plan must give every child criteria and cover every requirement and criterion."""
         keys = lambda items: tuple(i.key for i in items if hasattr(i, "key"))
         return normalize_plan(
@@ -532,7 +547,7 @@ class MasterGraph:
             complexity=Complexity.L3,
             requirement_keys=keys(intake.requirements),
             criterion_keys=keys(getattr(intake, "acceptance_criteria", ())),
-        ).children
+        )
 
     def _parent_failure(self, root: UUID, result, activity: str) -> dict:
         outcome = route(result.error)
@@ -601,7 +616,9 @@ class MasterGraph:
             error,
         )
 
-    def _initialize_child(self, run_id: UUID, child: ChildSpec) -> None:
+    def _initialize_child(
+        self, run_id: UUID, child: ChildSpec, plan_event_id: UUID
+    ) -> None:
         if str(child.spec_id) in self.s.state(run_id).specs:
             return
         spec = SpecState(
@@ -619,6 +636,7 @@ class MasterGraph:
             str(spec.spec_id),
             {"spec": spec, "child": child},
             spec_id=spec.spec_id,
+            causation_id=plan_event_id,
         )
 
     def _ordered_children(self, run_id: UUID) -> tuple[ChildSpec, ...]:
@@ -1559,6 +1577,7 @@ class MasterGraph:
                 "checks_passed": None,
             },
             spec_id=root,
+            delivery_operations=(pr.operation_id,),
         )
         return {"next": "checks"}
 
@@ -1568,7 +1587,7 @@ class MasterGraph:
             state["candidate"],
             self._turn(state),
         )
-        passed, failed = True, []
+        passed, failed, operations = True, [], []
         for name, stage in (
             ("greptile_review", Stage.GREPTILE_REVIEW),
             ("run_ci_checks", Stage.CI_CONFLICT_CHECK),
@@ -1582,6 +1601,7 @@ class MasterGraph:
                     run_id, result.error, f"required check {name}", "deliver", state
                 )
             passed &= result.output["passed"]
+            operations.append(result.operation_id)
             if (result.output or {}).get("passed") is False:  # cite the failed gate
                 assert result.result_ref is not None
                 failed.append(cite(result.operation_id, result.result_ref))
@@ -1591,6 +1611,7 @@ class MasterGraph:
             f"checks:{turn}",
             {"checks_passed": passed},
             spec_id=root,
+            delivery_operations=tuple(operations),
         )
         if not passed:
             return {
@@ -1605,20 +1626,8 @@ class MasterGraph:
 
     def _await(self, run_id: UUID, spec_id: UUID, key: str, **request):
         """Return the recorded decision, or pause. The resume value itself is never trusted."""
-        decision = self.s.gate.request(run_id, spec_id, key, **request)
-        waiting = (
-            Status.WAITING
-            if request["decision_type"] == DecisionType.APPROVAL
-            else Status.PAUSED
-        )
+        decision = self.s.gate.request(run_id, spec_id, key, park_run=True, **request)
         if decision.status == DecisionStatus.PENDING:
-            self.s.run_status(
-                run_id,
-                waiting,
-                f"wait:{decision.decision_id}",
-                request["reason"],
-                cause=Cause.DECISION_REQUESTED,
-            )
             interrupt(
                 {
                     "decision_id": str(decision.decision_id),
@@ -1684,15 +1693,16 @@ class MasterGraph:
                     "reason": reason,
                 },
             }
+        if decision.selected_action == Action.CANCEL:
+            return self._cancel(run_id, root, str(decision.decision_id))
         self.s.move(
             run_id,
             root,
             f"decided:{decision.decision_id}",
             status=Status.RUNNING,
             cause=Cause.DECISION_RESOLVED,
+            lift=str(decision.decision_id),
         )
-        if decision.selected_action == Action.CANCEL:
-            return self._cancel(run_id, root, str(decision.decision_id))
         return {
             "next": "deploy" if merged else "merge",
             "decision_id": str(decision.decision_id),
@@ -1772,6 +1782,7 @@ class MasterGraph:
                     f"recheck:{approval}",
                     {"checks_passed": False},
                     spec_id=root,
+                    delivery_operations=(recheck.operation_id,),
                 )
                 return {
                     "next": "rework",
@@ -1815,6 +1826,7 @@ class MasterGraph:
             f"merged:{candidate}",
             {"merged_sha": merge.output["merged_sha"]},
             spec_id=root,
+            operation_id=merge.operation_id,
         )
         return {"next": "deploy"}
 
@@ -1857,9 +1869,8 @@ class MasterGraph:
             return {"next": "approval"}
         if deploy.error or not deploy.output["deployed"]:
             # Immediate escalation: never a retry, never an automatic production repair.
-            self.s.record(
+            self.s.ledger._record_error(
                 run_id,
-                "error.detected",
                 f"deploy:{candidate}",
                 {"category": "deployment_failure"},
                 spec_id=root,
@@ -1875,6 +1886,7 @@ class MasterGraph:
             f"deployed:{candidate}",
             {"deployed": True},
             spec_id=root,
+            operation_id=deploy.operation_id,
         )
         self.s.move(
             run_id,
@@ -2114,6 +2126,7 @@ class MasterGraph:
                 f"merged:{state['candidate']}",
                 {"merged_sha": output["merged_sha"]},
                 spec_id=self._root(run_id),
+                operation_id=operation.operation_id,
             )
         if operation is not None and operation.status not in {
             ToolStatus.FAILED,
@@ -2140,6 +2153,7 @@ class MasterGraph:
                 f"cancel:{key}",
                 status=Status.CANCELLED,
                 cause=Cause.CANCELLATION,
+                authorization=key,
             )
         root = spec_id == self._root(run_id)
         self.s.revoke_unused(run_id, None if root else {spec_id}, "cancelled")
@@ -2150,6 +2164,7 @@ class MasterGraph:
                 f"cancel:{key}",
                 "Cancelled by a human decision",
                 cause=Cause.CANCELLATION,
+                authorization=key,
             )
             return {"next": END}
         if known is not None and known.status == Status.COMPLETED:
@@ -2233,9 +2248,8 @@ class MasterGraph:
         failure = state["failure"]
         root = self._root(run_id)
         key = f"halt:{state.get('cursor', 0)}"
-        self.s.record(
+        self.s.ledger._record_error(
             run_id,
-            "error.detected",
             key,
             {
                 "reason": failure["reason"],
@@ -2254,7 +2268,7 @@ class MasterGraph:
         escalated = "escalate" in failure or category in {
             item.value for item, where in ROUTES.items() if where == Route.ESCALATE
         }
-        self.s.record(
+        self.s.ledger._record_control(
             run_id,
             "control.escalated" if escalated else "control.paused",
             key,

@@ -6,6 +6,7 @@ from int_executor_support import Clock, tuned, world
 from tool_harness import Crash, Done, Spy, policy, read_tool, run, write_tool
 
 from navora.contracts.execution import ToolStatus
+from navora.graph.attempts import Gate
 from navora.tools.contracts import TransientFailure
 from navora.watchdog import Watchdog
 
@@ -15,7 +16,7 @@ def rig(ledger, intake, tmp_path):
     return harness.Rig(ledger, intake, tmp_path)
 
 
-def attempt_two_in_flight(rig, *, retries=3, fail=1, reserve=None):
+def attempt_two_in_flight(rig, *, retries=3, fail=1):
     """The process dies right before attempt `fail + 1` runs its handler, with its reservations made."""
     spy, seen = Spy(), []
     spy.fail = [TransientFailure()] * fail
@@ -27,8 +28,6 @@ def attempt_two_in_flight(rig, *, retries=3, fail=1, reserve=None):
                 raise Crash
 
     engine, _ = world(rig, read_tool(spy), crash=hook, policy_=tuned(retries=retries))
-    if reserve is not None:
-        engine.retry.reserve_runtime = reserve
     with pytest.raises(Crash):
         run(engine, rig.context(), "read_thing")
     return spy, rig.events("tool.requested")[0].operation_id
@@ -52,8 +51,18 @@ def test_f7_a_reserved_retry_within_every_budget_may_continue(rig):
     assert check(rig, operation_id)
 
 
-def test_f7_a_retry_with_no_reservation_for_its_attempt_is_denied(rig):
-    _, operation_id = attempt_two_in_flight(rig, reserve=lambda *_: object())
+@pytest.fixture
+def bypass_retry_gate(monkeypatch):
+    # Exercise the watchdog's independent budget check on an unreserved dispatch.
+    monkeypatch.setattr(
+        "navora.tools.engine.gate_retry", lambda **_: Gate(True, "scheduled")
+    )
+
+
+def test_f7_a_retry_with_no_reservation_for_its_attempt_is_denied(
+    rig, bypass_retry_gate
+):
+    _, operation_id = attempt_two_in_flight(rig)
     assert not rig.events("retry.reserved")
     assert not check(rig, operation_id)
 
@@ -104,7 +113,9 @@ def alive_past_the_soft_deadline(spy, clock):
     return handler
 
 
-def test_f7_rv12_a_retry_that_was_never_reserved_is_denied_with_budget_exhausted(rig):
+def test_f7_rv12_a_retry_that_was_never_reserved_is_denied_with_budget_exhausted(
+    rig, bypass_retry_gate
+):
     spy, clock = Spy(), Clock()
     engine, _ = world(
         rig,
@@ -112,9 +123,6 @@ def test_f7_rv12_a_retry_that_was_never_reserved_is_denied_with_budget_exhausted
         clock=clock,
         policy_=tuned(inactivity=None),
     )
-    engine.retry.reserve_runtime = (
-        lambda *_: object()
-    )  # the gate proceeds, the ledger knows nothing
     run(engine, rig.context(), "read_thing")
     (decision,) = soft_decisions(rig)
     assert decision["continue_"] is False and decision["reason"] == "budget_exhausted"
@@ -139,3 +147,18 @@ def test_f7_rv12_the_same_retry_with_its_reservation_continues(rig):
     (decision,) = soft_decisions(rig)
     assert result.status == ToolStatus.COMPLETED and len(spy.calls) == 2
     assert decision["continue_"] and decision["evidence"]["budgets_ok"] is True
+
+
+def test_retry_gate_refuses_a_reservation_missing_from_the_ledger(rig, monkeypatch):
+    spy = Spy()
+    spy.fail = [TransientFailure()]
+    engine, _ = world(rig, read_tool(spy), policy_=tuned())
+    monkeypatch.setattr(engine.retry, "reserve_runtime", lambda *_: object())
+
+    result = run(engine, rig.context(), "read_thing")
+
+    assert result.status == ToolStatus.FAILED
+    assert result.error is not None and result.error.code == "retries_exhausted"
+    assert len(spy.calls) == 1
+    assert not rig.events("retry.reserved")
+    assert not rig.events("retry.scheduled")

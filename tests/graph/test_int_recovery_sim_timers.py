@@ -1,6 +1,7 @@
 """RV06 (WD20 simulated): a restored watchdog keeps its elapsed time and warning cycle; durable timers are 002.9."""
 
 import pytest
+from helpers import archived_event
 
 from navora.policy import Timeout
 from navora.watchdog import Evidence, Signal, SoftReason, Watchdog, WatchdogState
@@ -24,8 +25,10 @@ def crash_at_soft(ledger, run_id, timeout):
     clock.now = 900
     assert dog.poll() == (Signal.SOFT_DEADLINE,)
     decision = dog.evaluate_soft(budgets_ok=True, safe=True)
-    ledger.record(
+    archived_event(
+        ledger,
         run_id,
+        None,
         "execution.progress",  # audit-only: carries the data, projects nothing
         "wd:snapshot",
         {"scope": "op", "watchdog": dog.snapshot().model_dump(mode="json")},

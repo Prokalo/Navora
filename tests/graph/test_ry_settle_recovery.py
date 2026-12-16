@@ -2,6 +2,7 @@
 
 import pytest
 import tool_harness as harness
+from helpers import archived_event
 from int_executor_support import Clock, spent, tuned, world
 from tool_harness import Crash, Spy, read_tool, run, write_tool
 
@@ -186,6 +187,32 @@ def _cut_short_mutation(rig, point="after_effect"):
         run(first, rig.context())
     operation_id = rig.events("tool.requested")[0].operation_id
     return spy, tool, operation_id
+
+
+def test_uncorroborated_legacy_settlement_cannot_authorize_redispatch(rig):
+    spy, tool, operation_id = _cut_short_mutation(rig)
+    key = f"{operation_id}:1:settled:0"
+    data = {"operation_id": operation_id, "outcome": "not_executed"}
+    before = rig.ledger.state(rig.run_id)
+    with pytest.raises(ValueError, match="tool adapter"):
+        rig.ledger.record(rig.run_id, "retry.recovery", key, data)
+    assert rig.ledger.state(rig.run_id) == before
+
+    archived_event(rig.ledger, rig.run_id, None, "retry.recovery", key, data)
+    spy.verdict = None
+    engine, _ = world(rig, tool)
+    assert run(engine, rig.context()).status == ToolStatus.PAUSED
+    assert len(spy.reconciled) == 1 and len(spy.calls) == 1
+
+
+def test_a_verdict_from_the_future_cannot_authorize_redispatch(rig):
+    spy, tool, operation_id = _cut_short_mutation(rig)
+    engine, _ = world(rig, tool)
+    assert engine.settle(rig.run_id, operation_id) == ToolStatus.RETRYING
+    rig.ledger.clock.advance(-1)
+    spy.verdict = None
+    assert run(engine, rig.context()).status == ToolStatus.PAUSED
+    assert len(spy.reconciled) == 2 and len(spy.calls) == 1
 
 
 def test_ry_settlement_a_stale_verdict_is_asked_again_before_any_redispatch(rig):

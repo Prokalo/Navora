@@ -2,6 +2,7 @@
 
 import pytest
 from factory import INTEGRATION, PARENT, THREE, Factory
+from helpers import archived_event
 from mg_support import effects, events, l3, roles, used
 
 from navora.contracts.agent import AgentResult
@@ -115,12 +116,13 @@ def test_an_unauthorized_stage_change_blocks_the_run(tmp_path):
             ledger = factory.runtime.ledger
             run_id = ledger.run_ids()[0]
             root = ledger.state(run_id).run.root_spec_id
-            ledger.record(
+            archived_event(
+                ledger,
                 run_id,
+                root,
                 "spec.transitioned",
                 f"{root}:tamper",
                 {"stage": Stage.INTEGRATE, "status": None},
-                spec_id=root,
             )
 
     factory = l3(tmp_path, crash=tamper)
@@ -141,12 +143,13 @@ def test_a_root_already_past_planning_is_not_blocked(tmp_path):
             ledger = factory.runtime.ledger
             run_id = ledger.run_ids()[0]
             root = ledger.state(run_id).run.root_spec_id
-            ledger.record(
+            archived_event(
+                ledger,
                 run_id,
+                root,
                 "spec.transitioned",
                 f"{root}:legacy",
                 {"stage": Stage.DECOMPOSE, "status": None},
-                spec_id=root,
             )
 
     factory = l3(tmp_path, crash=legacy)

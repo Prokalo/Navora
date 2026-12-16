@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 from factory import Factory, child
-from helpers import initialize_root
+from helpers import archived_event, initialize_root
 
 from navora.contracts.state import (
     AcceptanceCriterion,
@@ -155,12 +155,13 @@ def test_an_l3_specification_is_not_executed_as_a_leaf(tmp_path):
 
 def test_a_stage_off_the_lifecycle_path_halts_the_first_attempt(tmp_path):
     leaf = Leaf(tmp_path, L1)
-    leaf.ledger.record(
+    archived_event(
+        leaf.ledger,
         leaf.run_id,
+        leaf.spec_id,
         "spec.transitioned",
         f"{leaf.spec_id}:ahead",
         {"stage": Stage.TEST},
-        spec_id=leaf.spec_id,
     )
     nodes, outcome = leaf.run()  # only authorized rework may go back to the Builder
     assert nodes == ["begin", "build"] and outcome.kind == "halted"
@@ -196,19 +197,21 @@ def test_a_missing_plan_blocks_the_builder_of_an_l2_rework(tmp_path):
     leaf = Leaf(tmp_path, L2)
     first = "attempt-without-plan"
     attempt_id = uuid4()
-    leaf.ledger.record(
+    archived_event(
+        leaf.ledger,
         leaf.run_id,
+        leaf.spec_id,
         "attempt.started",
         first,
         {"attempt_id": attempt_id, "trigger": "initial"},
-        spec_id=leaf.spec_id,
     )
-    leaf.ledger.record(
+    archived_event(
+        leaf.ledger,
         leaf.run_id,
+        leaf.spec_id,
         "attempt.finished",
         first,
         {"attempt_id": attempt_id, "status": Status.FAILED, "failure_stage": "review"},
-        spec_id=leaf.spec_id,
     )
     key = rework_key(attempt_id)
     assert leaf.services.retries.reserve(leaf.run_id, key, (leaf.spec_id,))

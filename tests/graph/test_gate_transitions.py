@@ -1,15 +1,17 @@
 """VA-16/17: delivery needs recorded evidence, and no pending decision is lifted past."""
 
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from factory import Factory
+from helpers import archived_event
 from mg_support import l3
 from test_adversarial_transitions import (
     Run,
     approved,
     consume,
+    deliver_until,
     reach,
     renew,
     resumed,
@@ -68,13 +70,27 @@ def rejected(run):
 
 def other_commit(run):
     ref = consumed(run)
-    run.delivery(commit_sha="rebuilt")
+    archived_event(
+        run.ledger,
+        run.id,
+        run.root,
+        "delivery.updated",
+        "rebuilt",
+        {"commit_sha": "rebuilt"},
+    )
     return ref
 
 
 def other_pr(run):
     ref = consumed(run)
-    run.delivery(pr_url="https://example.invalid/other")
+    archived_event(
+        run.ledger,
+        run.id,
+        run.root,
+        "delivery.updated",
+        "other-pr",
+        {"pr_url": "https://example.invalid/other"},
+    )
     return ref
 
 
@@ -93,9 +109,7 @@ def spent_on_renewal(run):
 
 def revoked(run):
     ref = consumed(run)
-    run.ledger.record(
-        run.id, "human.invalidated", ref, {"decision_id": ref}, spec_id=run.root
-    )
+    run.ledger._invalidate_human(run.id, UUID(ref), run.root)
     return ref
 
 
@@ -146,50 +160,47 @@ def test_merge_is_refused_without_a_consumed_approval(run, setup):
 
 
 def test_a_consumed_approval_of_the_delivered_commit_opens_merge(run):
-    consumed(run)
-    run.move(stage=Stage.MERGE)
+    ref = consumed(run)
+    run.move(ref, stage=Stage.MERGE)
     assert run.spec().current_stage == Stage.MERGE
 
 
 # VA-16: DEPLOY needs a recorded merge, DONE a recorded deployment -------------
 
 
-def test_deploy_needs_a_recorded_merge(run):
-    consumed(run)
+def test_deploy_needs_a_recorded_merge(run, monkeypatch):
+    approved(run)
     run.force(stage=Stage.MERGE)
     run.refused(run.move, stage=Stage.DEPLOY)
-    run.delivery(merged_sha="merged")
+    deliver_until(run, monkeypatch, Stage.DEPLOY)
     run.move(stage=Stage.DEPLOY)
     assert run.spec().current_stage == Stage.DEPLOY
 
 
-def finish(run):
+def finish(run, evidence=("e",)):
     run.move(
         cause=Cause.GATE_PASSED,
         stage=Stage.DONE,
         status=Status.COMPLETED,
-        evidence=("e",),
+        evidence=evidence,
     )
 
 
-def complete(run):
-    run.run_status(Status.COMPLETED, Cause.GATE_PASSED, evidence=("e",))
+def complete(run, evidence=("e",)):
+    run.run_status(Status.COMPLETED, Cause.GATE_PASSED, evidence=evidence)
 
 
-def deploying(run):
-    consumed(run)
-    reach(run, Status.RUNNING)
-    run.delivery(merged_sha="merged")
-    run.force(stage=Stage.DEPLOY)
+def deploying(run, monkeypatch):
+    deliver_until(run, monkeypatch, Stage.DEPLOY)
+    run.move(stage=Stage.DEPLOY)
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_done_needs_a_recorded_deployment(run, failed):
-    deploying(run)
+def test_done_needs_a_recorded_deployment(run, failed, monkeypatch):
+    deploying(run, monkeypatch)
     if failed:
-        run.ledger.record(
+        run.ledger._record_error(
             run.id,
-            "error.detected",
             "deploy",
             {"category": "deployment_failure"},
             spec_id=run.root,
@@ -198,16 +209,20 @@ def test_done_needs_a_recorded_deployment(run, failed):
     run.refused(finish, run)
 
 
-def test_a_run_completes_only_after_a_recorded_deployment(run):
-    deploying(run)
+def test_a_run_completes_only_after_a_recorded_deployment(run, monkeypatch):
+    deploying(run, monkeypatch)
     run.refused(complete, run)
 
 
-def test_a_recorded_deployment_completes_the_spec_and_run(run):
-    deploying(run)
-    run.delivery(deployed=True)
-    finish(run)
-    complete(run)
+def test_a_recorded_deployment_completes_the_spec_and_run(run, monkeypatch):
+    deliver_until(run, monkeypatch, Stage.DONE)
+    deployment = next(
+        item
+        for item in run.ledger.state(run.id).operations.values()
+        if item.name == "deploy"
+    )
+    finish(run, (deployment.result_ref,))
+    complete(run, (deployment.result_ref,))
     assert (run.spec().current_stage, run.status()) == (Stage.DONE, Status.COMPLETED)
 
 
@@ -249,9 +264,9 @@ def test_one_answer_does_not_lift_past_another_pending_decision(run):
 @pytest.mark.parametrize("cause", [Cause.DECISION_RESOLVED, Cause.RECONCILIATION])
 def test_an_answered_decision_lifts_the_wait(run, cause):
     Run(run.factory)  # another run's pending decision is no concern of this one
-    approved(run)
-    run.move(cause=cause, status=Status.RUNNING)
-    run.run_status(Status.RUNNING, cause)
+    answer = consumed(run)
+    run.move(cause=cause, status=Status.RUNNING, lift=answer)
+    run.run_status(Status.RUNNING, cause, lift=answer)
     assert (run.spec().status, run.status()) == (Status.RUNNING, Status.RUNNING)
 
 
@@ -265,8 +280,8 @@ def test_an_answered_renewal_is_not_held_by_the_request_it_replaced(run):
     fresh = ask(run, "renewal")
     pending = run.outcome.pending.model_copy(update={"decision_id": fresh.decision_id})
     run.outcome = run.outcome.model_copy(update={"pending": pending})
-    approved(run)
-    run.run_status(Status.RUNNING, Cause.DECISION_RESOLVED)
+    answer = consumed(run)
+    run.run_status(Status.RUNNING, Cause.DECISION_RESOLVED, lift=answer)
     assert run.status() == Status.RUNNING
 
 
@@ -289,8 +304,13 @@ def test_a_siblings_pending_decision_holds_the_run_but_not_this_child(tmp_path):
 
 def test_a_verified_effect_does_not_lift_a_pause_with_a_pending_decision(run):
     reach(run, Status.RUNNING)
-    run.ledger.record(
-        run.id, "run.transitioned", "unresolved:x", {"status": Status.PAUSED}
+    archived_event(
+        run.ledger,
+        run.id,
+        None,
+        "run.transitioned",
+        "unresolved:x",
+        {"status": Status.PAUSED},
     )
     run.factory.runtime._lift_reconciliation_pause(run.id)
     assert run.status() == Status.PAUSED
