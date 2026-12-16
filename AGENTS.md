@@ -16,8 +16,7 @@ deferred work.
 
 - Read the relevant spec and check the active code path before changing workflow
   behavior. Local specs live under `specs/` when present. The tracked roadmap and
-  closeout notes in `docs/architecture/` and `graphify-out/GRAPH_REPORT.md` describe implementation status.
-  and codebase.
+  closeout notes in `docs/architecture/` describe implementation status.
 - Follow the existing typed contracts in `src/navora/contracts/`, graph routing
   in `src/navora/graph/`, SQLite ledger in `src/navora/ledger/`, and tool authority
   checks in `src/navora/tools/`. Keep changes focused and reuse existing models,
@@ -40,8 +39,16 @@ deferred work.
   reports lines and branches exercised by the test suite.
 
 ## Pull requests and documentation
-
+- Break work into logical, self-contained milestones 
+  (e.g., contracts/schemas, core graph/ledger logic, tests, wiring). Never accumulate an 
+  entire spec or task into a single giant commit or one final push.
+- After completing and verifying each logical unit locally 
+  (`uv run --locked pytest` on the relevant test path), commit with a Conventional Commit message and push 
+  immediately to the active PR branch (`git push`).
+- Open the PR on the first milestone push, keep pushing 
+  incremental checkpoints to the same branch, and run `make all` before marking the PR ready (`gh pr ready`).
 - Use [the PR template](.github/pull_request_template.md) and record the checks actually run.
 - Update [README.md](README.md) when setup, commands, configuration, or documented
   behavior changes. Update the relevant architecture notes in `docs/architecture/`
   when workflow contracts, persistence, or recovery behavior changes.
+
