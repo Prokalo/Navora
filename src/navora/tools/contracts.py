@@ -137,6 +137,7 @@ _TRUSTED_FIELDS = frozenset(
         "config_ref",
         "config_version",
         "operation_attempt_id",
+        "dispatch_id",
         "diagnosis_id",
         "workflow_authorized",
     }
@@ -184,6 +185,9 @@ class ToolContext:
     # Set by the engine, so that reconciliation can tell two identical requests apart.
     operation_id: UUID | None = None
     operation_attempt_id: UUID | None = None  # one per actual dispatch (GC03)
+    dispatch_id: UUID | None = (
+        None  # one per physical dispatch, including same-attempt recovery
+    )
     progress: Callable[[str], None] = field(
         default=lambda milestone: None, compare=False
     )

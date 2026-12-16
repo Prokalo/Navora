@@ -213,14 +213,14 @@ def test_diagnostic_tests_need_an_open_investigation(tmp_path):
 
 def test_failed_audit_write_blocks_the_dependent_action(tmp_path):
     factory = Factory(tmp_path)
-    original = factory.runtime.ledger._record_tool_fact
+    original = factory.runtime.ledger._append
 
-    def failing(run_id, event_type, key, data=None, **fields):
-        if event_type == "tool.started":
+    def failing(db, run_id, event_type, key, data=None, **fields):
+        if event_type == "operation.dispatch_intent":
             raise PersistenceFailure("disk full")
-        return original(run_id, event_type, key, data, **fields)
+        return original(db, run_id, event_type, key, data, **fields)
 
-    factory.runtime.ledger._record_tool_fact = failing
+    factory.runtime.ledger._append = failing
     with pytest.raises(PersistenceFailure):
         factory.start()
     assert factory.world.performed == []

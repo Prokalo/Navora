@@ -166,6 +166,7 @@ def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario, monkeypa
     required = {
         "before_execution",
         "after_effect",
+        "after_settlement",
         "after_result",
         "after_model",
         "before_checkpoint",

@@ -528,7 +528,12 @@ TOOL_TRANSITIONS: Mapping[ToolStatus, frozenset[ToolStatus]] = {
         {ToolStatus.COMPLETED, ToolStatus.FAILED, ToolStatus.RECONCILING}
     ),
     ToolStatus.RETRYING: frozenset(
-        {ToolStatus.RUNNING, ToolStatus.DENIED, ToolStatus.FAILED}
+        {
+            ToolStatus.RUNNING,
+            ToolStatus.DENIED,
+            ToolStatus.FAILED,
+            ToolStatus.RECONCILING,
+        }
     ),
     ToolStatus.RECONCILING: frozenset(
         {

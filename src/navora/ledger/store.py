@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import cast
@@ -35,6 +35,7 @@ from navora.contracts.committed_events import (
     ContextThreshold,
     ControlCancelled,
     ControlFact,
+    ControlQuarantined,
     ControlReleased,
     ControlRequested,
     ControlSummary,
@@ -64,8 +65,10 @@ from navora.contracts.committed_events import (
     ModelStep,
     ModelStepRequested,
     ModelStepResponded,
+    OperationDispatchIntent,
     OperationProgress,
     OperationRecoveryRecorded,
+    OperationSettled,
     ReadinessGranted,
     ReadinessWithdrawn,
     ReconciliationBlockedFact,
@@ -77,11 +80,13 @@ from navora.contracts.committed_events import (
     RetryPlanRecorded,
     RetryWaitRecorded,
     RoundRecoveryRecorded,
+    TimerRecorded,
     ToolAccessDenied,
     ToolBatch,
     ToolCompleted,
     ToolLifecycle,
     ToolRequested,
+    ToolStarted,
     WatchdogDecision,
     WatchdogSignal,
 )
@@ -118,9 +123,11 @@ from navora.contracts.model import ModelResponse
 from navora.contracts.notifications import Notification, categorize
 from navora.contracts.planning import NormalizedPlan, normalize_plan
 from navora.contracts.state import (
+    TERMINAL,
     Action,
     DecisionStatus,
     DecisionType,
+    ExecutionError,
     HumanDecisionState,
     Record,
     Role,
@@ -140,7 +147,9 @@ from navora.ledger.projection import (
 )
 from navora.ledger.redaction import canonical, redact, redact_text
 from navora.ledger.wire import decode_ledger_event, projection_event
-from navora.policy import Policy
+from navora.policy import Policy, Timeout
+from navora.tools.contracts import SideEffect, ToolDefinition
+from navora.watchdog import TIMEOUTS, model_dispatch_timeout, soft_threshold
 
 Clock = Callable[[], datetime]
 DELIVERY_EFFECTS = frozenset({"merge_pull_request", "deploy"})
@@ -186,6 +195,10 @@ class LedgerConflict(PersistenceFailure):
 
 class IntegrityFailure(PersistenceFailure):
     """Stored history or evidence cannot be trusted."""
+
+
+class DispatchSettlementRejected(TransitionRejected):
+    """The effect is no longer proven absent at the dispatch boundary."""
 
 
 def plain(value) -> JsonValue:
@@ -275,6 +288,8 @@ class Ledger:
             )
         if event_type in {"retry.scheduled", "retry.denied"}:
             raise ValueError("Only the retry gate can record schedules and waits")
+        if event_type in {"operation.dispatch_intent", "operation.settled"}:
+            raise ValueError("Only the tool engine can commit operation effects")
         if event_type in {"model.failed", "model.responded"}:
             raise ValueError("Only the invocation can commit a model outcome")
         if event_type in {"reconciliation.completed", "reconciliation.blocked"}:
@@ -597,6 +612,419 @@ class Ledger:
                 typed_payload=schema.model_validate(redact(plain(data or {}))),
             )
 
+    @staticmethod
+    def _latest_effect_fact(
+        db: sqlite3.Connection,
+        run_id: UUID,
+        operation_id: UUID,
+        tag: str,
+        *,
+        before: int | None = None,
+    ) -> CommittedEvent | None:
+        row = db.execute(
+            "SELECT event FROM event_log WHERE run_id=? AND "
+            "json_extract(event, '$.event_type')=? AND "
+            "json_extract(event, '$.operation_id')=? AND "
+            "sequence<COALESCE(?, sequence+1) ORDER BY sequence DESC LIMIT 1",
+            (str(run_id), tag, str(operation_id), before),
+        ).fetchone()
+        fact = decode_ledger_event(row[0]) if row else None
+        return fact if isinstance(fact, CommittedEvent) else None
+
+    def _latest_tool_effects(
+        self, run_id: UUID, operation_id: UUID
+    ) -> tuple[CommittedEvent | None, CommittedEvent | None]:
+        with self._connect() as db:
+            db.execute("BEGIN")
+            return (
+                self._latest_effect_fact(
+                    db, run_id, operation_id, "operation.dispatch_intent"
+                ),
+                self._latest_effect_fact(db, run_id, operation_id, "operation.settled"),
+            )
+
+    def _record_tool_settlement(
+        self,
+        run_id: UUID,
+        operation_id: UUID,
+        payload: OperationSettled,
+        *,
+        evidence: tuple = (),
+    ) -> LedgerEvent:
+        with self._connect(write=True) as db:
+            state = self._projection(db, run_id, for_write=True)
+            operation = state.operations[str(operation_id)]
+            key = f"{payload.dispatch_event_id}:{state.cursor + 1}"
+            return self._append(
+                db,
+                run_id,
+                "operation.settled",
+                key,
+                payload.model_dump(mode="json"),
+                spec_id=operation.spec_id,
+                operation_id=operation_id,
+                typed_payload=payload,
+                evidence=evidence,
+            )
+
+    def _record_tool_dispatch(
+        self,
+        run_id: UUID,
+        operation: OperationRecord,
+        tool: ToolDefinition,
+        *,
+        redispatch: int | None,
+    ) -> LedgerEvent:
+        """Claim the exact physical dispatch atomically with its logical attempt."""
+        op = operation.operation_id
+        assert operation.spec_id is not None
+        with self._connect(write=True) as db:
+            state = self._projection(db, run_id, for_write=True)
+            request_row = self._find_row(db, run_id, "tool.requested", str(op))
+            request = decode_ledger_event(request_row[0]) if request_row else None
+            request_view = projection_event(request) if request is not None else None
+            payload = (
+                request.payload
+                if isinstance(request, CommittedEvent)
+                else (
+                    ToolRequested.model_validate(request.data)
+                    if isinstance(request, LedgerEvent)
+                    and request.schema_version == 2
+                    and "binding" in request.data
+                    else None
+                )
+            )
+            if (
+                state.operations.get(str(op)) != operation
+                or state.run is None
+                or state.run.status in TERMINAL
+                or request_view is None
+                or request_view.config_version != state.config_version
+                or request_view.spec_id != operation.spec_id
+                or request_view.operation_id != op
+                or not isinstance(payload, ToolRequested)
+                or request_view.evidence_refs != (payload.arguments_ref,)
+                or payload.binding.execution_id != operation.execution_id
+                or payload.approval_id != operation.approval_id
+                or payload.name != operation.name
+                or payload.name != tool.name
+                or payload.version != tool.version
+                or payload.replay_policy != operation.replay_policy
+                or payload.replay_policy != tool.replay_policy
+            ):
+                raise TransitionRejected(
+                    "Tool dispatch requires its current pinned request"
+                )
+            pin_row = self._find_row(db, run_id, "config.pinned", "config")
+            pin = decode_ledger_event(pin_row[0]) if pin_row else None
+            if (
+                isinstance(pin, CommittedEvent)
+                and isinstance(pin.payload, ConfigurationPinned)
+                and pin.payload.tools
+                and pin.payload.tools.get(tool.name) != (tool.version, tool.digest)
+            ):
+                raise TransitionRejected(
+                    "Tool dispatch does not match its pinned version"
+                )
+            if self._tool_dispatch_held(db, state, operation, tool.side_effect):
+                raise TransitionRejected("The tool dispatch scope is held")
+            if (
+                redispatch is not None
+                and self._find_row(
+                    db, run_id, "retry.decided", f"{op}:{operation.attempts}"
+                )
+                is not None
+            ):
+                raise TransitionRejected("A classified failure requires the retry gate")
+            previous = self._latest_effect_fact(
+                db, run_id, op, "operation.dispatch_intent"
+            )
+            serial = (
+                previous.payload.dispatch_ordinal + 1
+                if previous is not None
+                and isinstance(previous.payload, OperationDispatchIntent)
+                else 1
+            )
+            attempt = operation.attempts + (redispatch is None)
+            predecessor = (
+                self._find_row(
+                    db, run_id, "retry.reserved", f"runtime:{op}:{attempt - 1}"
+                )
+                if attempt > 1
+                else None
+            )
+            if attempt > 1 and predecessor is None:
+                raise TransitionRejected(
+                    "Retry dispatch requires its charged reservation"
+                )
+            if attempt > 1:
+                reservation = state.reservations[f"runtime:{op}:{attempt - 1}"]
+                if (
+                    len(reservation.charges) != 1
+                    or reservation.charges[0].kind != BudgetKind.RUNTIME
+                    or reservation.charges[0].scope_id != op
+                    or state.retry_counters.get(counter_key(BudgetKind.RUNTIME, op))
+                    != attempt - 1
+                    or self._find_row(
+                        db, run_id, "retry.scheduled", f"{op}:{attempt - 1}:waited"
+                    )
+                    is None
+                ):
+                    raise TransitionRejected(
+                        "Retry dispatch requires its eligible reservation"
+                    )
+            timer = self._timer_head(db, run_id, op)
+            if timer is None:
+                raise TransitionRejected("Tool dispatch requires its pinned timer")
+            saved = TimerRecorded.model_validate(timer.data)
+            now = self.clock()
+            if operation.attempts and (
+                tool.replay_policy == ReplayPolicy.NEVER
+                or (
+                    previous is None
+                    and tool.replay_policy != ReplayPolicy.SAFE_READ
+                    and not self._legacy_no_effect(db, state, operation, now)
+                )
+            ):
+                raise DispatchSettlementRejected(
+                    "Replay policy and verified settlement must permit redispatch"
+                )
+            elapsed = (now - saved.observed_at).total_seconds()
+            if (
+                elapsed < 0
+                or TIMEOUTS.intersection(saved.state.latched)
+                or saved.state.active_seconds + elapsed
+                >= saved.timeout.absolute_seconds
+            ):
+                raise TransitionRejected("Tool dispatch timer is expired or uncertain")
+            approval = None
+            if tool.requires_approval:
+                approval = self._tool_dispatch_approval(db, state, operation, tool, now)
+                if approval is None:
+                    raise TransitionRejected(
+                        "Tool dispatch requires its current consumed authorization"
+                    )
+            if redispatch is None:
+                payload = ToolStarted(
+                    operation_attempt_id=derive(op, "attempt", attempt)
+                )
+                self._append(
+                    db,
+                    run_id,
+                    "tool.started",
+                    f"{op}:{operation.revision}",
+                    payload.model_dump(mode="json"),
+                    spec_id=operation.spec_id,
+                    operation_id=op,
+                    typed_payload=payload,
+                )
+            else:
+                recovery = OperationRecoveryRecorded(
+                    operation_id=op,
+                    ordinal=attempt,
+                    outcome="redispatch_same_attempt",
+                )
+                self._append(
+                    db,
+                    run_id,
+                    "retry.recovery",
+                    f"{op}:{attempt}:redispatch:{redispatch}",
+                    recovery.model_dump(mode="json"),
+                    spec_id=operation.spec_id,
+                    operation_id=op,
+                    typed_payload=recovery,
+                )
+            intent = OperationDispatchIntent(
+                dispatch_ordinal=serial,
+                attempt_ordinal=attempt,
+                adapter_version=tool.version,
+                timer_event_id=timer.event_id,
+                reservation_event_id=(
+                    decode_ledger_event(predecessor[0]).event_id
+                    if predecessor
+                    else None
+                ),
+                authorization_event_id=approval,
+            )
+            return self._append(
+                db,
+                run_id,
+                "operation.dispatch_intent",
+                f"{op}:{serial}",
+                intent.model_dump(mode="json"),
+                spec_id=operation.spec_id,
+                operation_id=op,
+                typed_payload=intent,
+            )
+
+    def _tool_dispatch_approval(
+        self,
+        db: sqlite3.Connection,
+        state: RunProjection,
+        operation: OperationRecord,
+        tool: ToolDefinition,
+        now: datetime,
+    ) -> UUID | None:
+        assert state.run is not None
+        key = str(operation.approval_id)
+        binding = state.bindings.get(key)
+        decision = state.decisions.get(key)
+        if (
+            binding is None
+            or decision is None
+            or not binding.consumed
+            or now >= binding.expires_at
+            or decision.spec_id != operation.spec_id
+            or decision.selected_action != Action.APPROVE
+            or binding.action != tool.approval_action
+            or decision.commit_sha != state.delivery.commit_sha
+            or decision.pr_url != state.delivery.pr_url
+            or state.delivery.checks_passed is not True
+            or (state.delivery.merged_sha is not None) != tool.requires_merged
+        ):
+            return None
+        row = self._find_row(db, state.run.run_id, "human.consumed", key)
+        return decode_ledger_event(row[0]).event_id if row else None
+
+    def _admit_tool_dispatch(
+        self, intent: LedgerEvent, predecessor: OperationRecord, tool: ToolDefinition
+    ) -> bool:
+        """Check the claimed dispatch and its predecessor proof in one SQLite snapshot."""
+        run_id, op = intent.run_id, predecessor.operation_id
+        with self._connect() as db:
+            db.execute("BEGIN")
+            state = self._projection(db, run_id)
+            operation = state.operations[str(op)]
+            latest = self._latest_effect_fact(
+                db, run_id, op, "operation.dispatch_intent"
+            )
+            if (
+                operation.status != ToolStatus.RUNNING
+                or state.run is None
+                or state.run.status in TERMINAL
+                or state.config_version != intent.config_version
+                or latest is None
+                or latest.event_id != intent.event_id
+                or latest.operation_attempt_id != operation.operation_attempt_id
+                or self._tool_dispatch_held(db, state, operation, tool.side_effect)
+            ):
+                return False
+            now = self.clock()
+            if tool.requires_approval and (
+                (
+                    approval := self._tool_dispatch_approval(
+                        db, state, operation, tool, now
+                    )
+                )
+                is None
+                or str(approval) != intent.data["authorization_event_id"]
+            ):
+                return False
+            settled = self._latest_effect_fact(db, run_id, op, "operation.settled")
+            if settled is not None and settled.sequence_number > intent.sequence:
+                return False
+            if predecessor.attempts and tool.replay_policy != ReplayPolicy.SAFE_READ:
+                previous = self._latest_effect_fact(
+                    db, run_id, op, "operation.dispatch_intent", before=intent.sequence
+                )
+                if previous is None:
+                    # The adjacent lifecycle record belongs to the new claim, not its legacy predecessor.
+                    fresh = self._legacy_no_effect(
+                        db, state, predecessor, now, before=intent.sequence - 1
+                    )
+                else:
+                    fresh = (
+                        settled is not None
+                        and settled.event_id == latest.causation_id
+                        and self._fresh_no_effect(state, previous, settled, now)
+                    )
+                if not fresh:
+                    raise DispatchSettlementRejected(
+                        "The predecessor settlement is stale"
+                    )
+            return True
+
+    def _tool_dispatch_held(
+        self,
+        db: sqlite3.Connection,
+        state: RunProjection,
+        operation: OperationRecord,
+        side_effect: SideEffect,
+    ) -> bool:
+        assert state.run is not None and operation.spec_id is not None
+        if operation.execution_id is not None:
+            execution = state.executions.get(str(operation.execution_id))
+            if execution is None or execution.status != Status.RUNNING:
+                return True
+        scopes = {
+            str(operation.operation_id),
+            f"run:{state.run.run_id}",
+            str(operation.execution_id),
+        }
+        if operation.status == ToolStatus.RUNNING:
+            scopes.add(f"{operation.operation_id}:{operation.attempts}")
+        lineage = [operation.spec_id]
+        for scope in lineage:
+            scopes.add(str(scope))
+            spec = state.specs.get(str(scope))
+            if spec is not None and spec.status == Status.CANCELLED:
+                return True
+            if side_effect in {
+                SideEffect.WORKSPACE_MUTATION,
+                SideEffect.EXTERNAL_MUTATION,
+                SideEffect.CRITICAL,
+            } and pending_decision(state, scope):
+                return True
+            if (
+                spec is not None
+                and spec.parent_spec_id is not None
+                and spec.parent_spec_id not in lineage
+            ):
+                lineage.append(spec.parent_spec_id)
+            child = state.child_specs.get(str(scope))
+            if child is not None:
+                for dependency in child.dependency_ids:
+                    if dependency not in lineage:
+                        lineage.append(dependency)
+                    for item in state.operations.values():
+                        if item.spec_id == dependency:
+                            scopes.add(str(item.operation_id))
+                            if item.status in {
+                                ToolStatus.RUNNING,
+                                ToolStatus.VALIDATING,
+                                ToolStatus.RECONCILING,
+                                ToolStatus.PAUSED,
+                            }:
+                                scopes.add(f"{item.operation_id}:{item.attempts}")
+        held: set[str] = set()
+        requests = {}
+        for fact in self._control_history(db, state.run.run_id, 0):
+            scope = str(fact.data["scope"])
+            if scope not in scopes:
+                continue
+            if fact.type == "control.quarantined":
+                held.add(scope)
+            elif fact.type == "control.released":
+                held = {
+                    name
+                    for name in held
+                    if name != scope and not name.startswith(f"{scope}:")
+                }
+                requests = {
+                    key: (name, action)
+                    for key, (name, action) in requests.items()
+                    if action != ControlAction.INTERRUPT
+                    or (name != scope and not name.startswith(f"{scope}:"))
+                }
+            elif fact.type == "control.requested":
+                requests[fact.key] = (scope, fact.data["action"])
+            elif fact.data["outcome"] != "unconfirmed" and requests.get(fact.key) == (
+                scope,
+                ControlAction.INTERRUPT,
+            ):
+                del requests[fact.key]
+        return bool(held or requests)
+
     def _record_model_outcome(
         self,
         run_id: UUID,
@@ -630,10 +1058,20 @@ class Ledger:
         decision: RetryDecision,
         *,
         execution_id: UUID | None,
+        retry_after: float | None = None,
+        model_error: ExecutionError | None = None,
     ) -> None:
+        payload = RetryClassified(
+            decision=decision,
+            execution_id=execution_id,
+            retry_after=retry_after,
+            model_error=model_error,
+        )
+        data = payload.model_dump(
+            mode="json", exclude_none=True, exclude={"execution_id"}
+        )
         with self._connect(write=True) as db:
             state = self._projection(db, run_id)
-            data = {"decision": decision}
             if state.config_version is None:
                 self._append(db, run_id, "retry.decided", key, data)
                 return
@@ -670,7 +1108,6 @@ class Ledger:
                 old = decode_ledger_event(receipt[0])
                 if isinstance(old, LedgerEvent) and old.data == plain(data):
                     return
-            payload = RetryClassified(decision=decision, execution_id=execution_id)
             self._append(
                 db,
                 run_id,
@@ -829,24 +1266,59 @@ class Ledger:
 
     def _has_verified_settlement(self, event: LedgerEvent) -> bool:
         with self._connect() as db:
-            row = self._find_row(db, event.run_id, event.type, event.key)
-            if row is None:
-                return False
-            committed = decode_ledger_event(row[0])
-            if not isinstance(committed, CommittedEvent) or not isinstance(
-                committed.payload, OperationRecoveryRecorded
-            ):
-                return False
             state = self._projection(db, event.run_id)
-            operation = state.operations.get(str(committed.operation_id))
-            return (
-                committed.payload.outcome == "not_executed"
-                and committed.config_ref == state.config_version
-                and operation is not None
-                and operation.spec_id == committed.spec_id
-                and operation.attempts == committed.payload.ordinal
-                and operation.operation_attempt_id == committed.operation_attempt_id
+            operation = state.operations.get(str(event.operation_id))
+            return operation is not None and self._legacy_no_effect(
+                db, state, operation, self.clock(), event_id=event.event_id
             )
+
+    def _legacy_no_effect(
+        self,
+        db: sqlite3.Connection,
+        state: RunProjection,
+        operation: OperationRecord,
+        now: datetime,
+        *,
+        event_id: UUID | None = None,
+        after: int = 0,
+        before: int | None = None,
+    ) -> bool:
+        assert state.run is not None
+        dispatch = self._legacy_dispatch(db, state.run.run_id, operation, before=before)
+        if dispatch is None or state.config is None:
+            return False
+        prefix = f"{operation.operation_id}:{operation.attempts}:settled:"
+        row = db.execute(
+            "SELECT event FROM event_log WHERE run_id=? AND sequence>? AND "
+            "sequence<COALESCE(?, sequence+1) AND "
+            "COALESCE(json_extract(event, '$.event_type'), "
+            "json_extract(event, '$.type'))='retry.recovery' AND "
+            "json_extract(event, '$.key') GLOB ? ORDER BY sequence DESC LIMIT 1",
+            (
+                str(state.run.run_id),
+                max(dispatch.sequence, after),
+                before,
+                f"{prefix}*",
+            ),
+        ).fetchone()
+        fact = decode_ledger_event(row[0]) if row else None
+        return (
+            isinstance(fact, CommittedEvent)
+            and isinstance(fact.payload, OperationRecoveryRecorded)
+            and (event_id is None or event_id == fact.event_id)
+            and fact.payload.outcome == "not_executed"
+            and fact.causation_id == dispatch.event_id
+            and fact.config_ref == dispatch.config_version == state.config_version
+            and fact.spec_id == operation.spec_id
+            and fact.operation_id == operation.operation_id
+            and fact.operation_attempt_id == operation.operation_attempt_id
+            and fact.payload.ordinal == operation.attempts
+            and dispatch.timestamp <= fact.timestamp <= now
+            and (now - fact.timestamp).total_seconds()
+            <= Policy.model_validate(
+                state.config
+            ).factory.execution_control.settlement_seconds
+        )
 
     def _record_control(
         self,
@@ -966,26 +1438,14 @@ class Ledger:
             raise TransitionRejected(
                 "The quarantine release decision has already been used"
             )
-        prior = db.execute(
-            "SELECT event FROM event_log WHERE run_id=? AND "
-            "COALESCE(json_extract(event, '$.event_type'), json_extract(event, '$.type')) "
-            "IN ('control.quarantined', 'control.released') AND "
-            "COALESCE(json_extract(event, '$.payload.scope'), json_extract(event, '$.data.scope'))=? "
-            "ORDER BY sequence DESC LIMIT 1",
-            (str(run_id), payload.scope),
-        ).fetchone()
-        quarantine = decode_ledger_event(prior[0]) if prior else None
-        sequence = (
-            quarantine.sequence_number
-            if isinstance(quarantine, CommittedEvent)
-            else quarantine.sequence if quarantine else 0
-        )
-        if (
-            quarantine is None
-            or projection_event(quarantine).type != "control.quarantined"
-            or consumed.sequence_number <= sequence
-        ):
+        quarantine = self._quarantine_at(db, run_id, payload.scope)
+        if quarantine is None or consumed.sequence_number <= quarantine.sequence:
             raise TransitionRejected("Release must follow the quarantine it resolves")
+        if binding.action != f"release:{payload.scope}:{quarantine.event_id}":
+            raise TransitionRejected(
+                "Quarantine release does not match the authorized operation"
+            )
+        sequence = quarantine.sequence
         if operation.status == ToolStatus.COMPLETED:
             result = self._find_row(
                 db,
@@ -1001,31 +1461,93 @@ class Ledger:
         if operation.status == ToolStatus.RETRYING:
             if operation.replay_policy == ReplayPolicy.SAFE_READ:
                 return consumed.event_id
-            row = db.execute(
-                "SELECT event FROM event_log WHERE run_id=? AND "
-                "json_extract(event, '$.event_type')='retry.recovery' AND "
-                "json_extract(event, '$.operation_id')=? "
-                "ORDER BY sequence DESC LIMIT 1",
-                (str(run_id), payload.scope),
-            ).fetchone()
-            settled = decode_ledger_event(row[0]) if row else None
-            if (
-                isinstance(settled, CommittedEvent)
-                and isinstance(settled.payload, OperationRecoveryRecorded)
-                and settled.payload.outcome == "not_executed"
-                and settled.operation_attempt_id == operation.operation_attempt_id
-                and settled.sequence_number > sequence
-                and settled.spec_id == operation.spec_id
-                and settled.config_ref == state.config_version
-                and state.config is not None
-                and 0
-                <= (now - settled.timestamp).total_seconds()
-                <= Policy.model_validate(
-                    state.config
-                ).factory.execution_control.settlement_seconds
-            ):
+            intent = self._latest_effect_fact(
+                db, run_id, operation.operation_id, "operation.dispatch_intent"
+            )
+            if intent is not None:
+                settled = self._latest_effect_fact(
+                    db, run_id, operation.operation_id, "operation.settled"
+                )
+                if (
+                    settled is not None
+                    and settled.sequence_number > sequence
+                    and intent.operation_attempt_id == operation.operation_attempt_id
+                    and self._fresh_no_effect(state, intent, settled, now)
+                ):
+                    return consumed.event_id
+                raise TransitionRejected(
+                    "Quarantine release requires verified settlement"
+                )
+            if self._legacy_no_effect(db, state, operation, now, after=sequence):
                 return consumed.event_id
         raise TransitionRejected("Quarantine release requires verified settlement")
+
+    @staticmethod
+    def _quarantine_at(
+        db: sqlite3.Connection, run_id: UUID, scope: str
+    ) -> LedgerEvent | None:
+        prior = db.execute(
+            "SELECT event FROM event_log WHERE run_id=? AND "
+            "COALESCE(json_extract(event, '$.event_type'), json_extract(event, '$.type')) "
+            "IN ('control.quarantined', 'control.released') AND "
+            "COALESCE(json_extract(event, '$.payload.scope'), json_extract(event, '$.data.scope'))=? "
+            "ORDER BY sequence DESC LIMIT 1",
+            (str(run_id), scope),
+        ).fetchone()
+        fact = projection_event(decode_ledger_event(prior[0])) if prior else None
+        return fact if fact is not None and fact.type == "control.quarantined" else None
+
+    def quarantine_release_action(self, run_id: UUID, scope: str) -> str:
+        with self._connect() as db:
+            quarantine = self._quarantine_at(db, run_id, scope)
+        return f"release:{scope}:{quarantine.event_id if quarantine else 'unverified'}"
+
+    def _recover_tool_quarantine(
+        self, run_id: UUID, operation: OperationRecord
+    ) -> bool:
+        """An interrupted stop is durable authority to contain its logical operation."""
+        scope = str(operation.operation_id)
+        with self._connect(write=True) as db:
+            state = self._projection(db, run_id, for_write=True)
+            if (
+                state.operations.get(scope) != operation
+                or self._quarantine_at(db, run_id, scope) is not None
+            ):
+                return False
+            requests: dict[str, LedgerEvent] = {}
+            for fact in self._control_history(db, run_id, 0, native_only=True):
+                name = fact.data["scope"]
+                if name not in {scope, f"{scope}:{operation.attempts}"}:
+                    continue
+                if fact.type == "control.released" and name == scope:
+                    requests.clear()
+                elif (
+                    fact.type == "control.requested"
+                    and fact.data["action"] == ControlAction.INTERRUPT
+                ):
+                    requests[fact.key] = fact
+                elif (
+                    fact.type == "control.terminated"
+                    and fact.data["outcome"] != "unconfirmed"
+                ):
+                    requests.pop(fact.key, None)
+            if not requests:
+                return False
+            # A process exit during a stop establishes containment, independent of
+            # whether the adapter will later prove the effect.
+            source = next(reversed(requests.values()))
+            payload = ControlQuarantined(scope=scope, reason="incomplete stop")
+            self._append(
+                db,
+                run_id,
+                "control.quarantined",
+                f"recovered:{source.event_id}",
+                payload.model_dump(mode="json"),
+                spec_id=operation.spec_id,
+                causation_id=source.event_id,
+                typed_payload=payload,
+            )
+            return True
 
     def _record_watchdog(
         self,
@@ -1049,6 +1571,219 @@ class Ledger:
                 operation_id=operation_id,
                 typed_payload=payload,
             )
+
+    def _timer(self, run_id: UUID, owner_id: UUID) -> LedgerEvent | None:
+        with self._connect() as db:
+            return self._timer_head(db, run_id, owner_id)
+
+    def _timer_anchor(
+        self, run_id: UUID, event_type: str, owner_id: UUID
+    ) -> LedgerEvent | None:
+        """Native start facts can anchor an upgraded in-flight timer."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT event FROM event_log WHERE run_id=? AND "
+                "json_extract(event, '$.event_type')=? AND "
+                "(json_extract(event, '$.key')=? OR json_extract(event, '$.operation_id')=?) "
+                "ORDER BY sequence LIMIT 1",
+                (str(run_id), event_type, str(owner_id), str(owner_id)),
+            ).fetchone()
+        return projection_event(decode_ledger_event(row[0])) if row else None
+
+    def _timer_hold(
+        self,
+        run_id: UUID,
+        spec_id: UUID,
+        owner_id: UUID,
+        scopes: set[str],
+        observed: datetime,
+        now: datetime,
+    ) -> tuple[float, float, bool] | None:
+        """Human holds exclude active and idle time, and retry waits exclude idle time."""
+        with self._connect() as db:
+            specs = self._projection(db, run_id).specs
+            ancestors = {run_id, spec_id}
+            spec = specs.get(str(spec_id))
+            while spec is not None and spec.parent_spec_id is not None:
+                ancestors.add(spec.parent_spec_id)
+                spec = specs.get(str(spec.parent_spec_id))
+            rows = db.execute(
+                "SELECT event FROM event_log WHERE run_id=? AND "
+                "json_extract(event, '$.event_type') IN "
+                "('run.transitioned', 'spec.transitioned', 'control.quarantined', "
+                "'control.released', 'retry.scheduled') ORDER BY sequence",
+                (str(run_id),),
+            ).fetchall()
+        held: set[str] = set()
+        holds: list[tuple[datetime, datetime]] = []
+        waits: dict[str, tuple[datetime, datetime]] = {}
+        last = None
+        for row in rows:
+            event = decode_ledger_event(row[0])
+            assert isinstance(event, CommittedEvent)
+            payload = event.payload
+            if isinstance(payload, FlowTransition):
+                move = payload.transition
+                if (
+                    move.entity_id not in ancestors
+                    or move.previous_status == move.next_status
+                ):
+                    continue
+                scope = f"status:{move.entity}:{move.entity_id}"
+                opening = move.next_status in {Status.WAITING, Status.PAUSED}
+            elif isinstance(payload, ControlQuarantined | ControlReleased):
+                if payload.scope not in scopes:
+                    continue
+                scope = f"control:{payload.scope}"
+                opening = isinstance(payload, ControlQuarantined)
+            elif isinstance(payload, RetryPlanRecorded):
+                if payload.timer_owner_id != owner_id:
+                    continue
+                assert payload.next_eligible_at is not None
+                if event.timestamp > now:
+                    return None
+                waits[event.key] = (event.timestamp, payload.next_eligible_at)
+                continue
+            elif isinstance(payload, RetryWaitRecorded):
+                base = event.key.removesuffix(":waited")
+                if not payload.cancelled and base in waits:
+                    start, end = waits[base]
+                    if not start <= event.timestamp <= now:
+                        return None
+                    waits[base] = (start, min(end, event.timestamp))
+                continue
+            else:
+                raise TypeError("Unexpected timer hold fact")
+            at = event.timestamp
+            if at > now or (last is not None and at < last):
+                return None
+            if held and at > observed and last is not None:
+                holds.append((max(observed, last), at))
+            if opening:
+                held.add(scope)
+            else:
+                held.discard(scope)
+            last = at
+        if held and last is not None:
+            holds.append((max(observed, last), now))
+        excluded = sum((end - start).total_seconds() for start, end in holds)
+        idle_excluded = 0.0
+        last_end = observed
+        for start, end in sorted([*holds, *waits.values()]):
+            start, end = max(last_end, start), min(now, end)
+            if end > start:
+                idle_excluded += (end - start).total_seconds()
+                last_end = end
+        return excluded, idle_excluded, bool(held)
+
+    @staticmethod
+    def _timer_head(db: sqlite3.Connection, run_id: UUID, owner_id: UUID):
+        row = db.execute(
+            "SELECT event FROM event_log WHERE run_id=? AND "
+            "json_extract(event, '$.event_type') IN "
+            "('execution.timer_started', 'execution.timer_observed') AND "
+            "json_extract(event, '$.payload.owner_id')=? "
+            "ORDER BY sequence DESC LIMIT 1",
+            (str(run_id), str(owner_id)),
+        ).fetchone()
+        return projection_event(decode_ledger_event(row[0])) if row else None
+
+    def _record_timer(
+        self,
+        run_id: UUID,
+        payload: TimerRecorded,
+        *,
+        spec_id: UUID,
+        operation_id: UUID | None = None,
+        previous: UUID | None = None,
+        tool: ToolDefinition | None = None,
+    ) -> LedgerEvent:
+        with self._connect(write=True) as db:
+            if previous is None:
+                self._verify_timer_limits(db, run_id, payload, operation_id, tool)
+            return self._append(
+                db,
+                run_id,
+                (
+                    "execution.timer_started"
+                    if previous is None
+                    else "execution.timer_observed"
+                ),
+                (
+                    str(payload.owner_id)
+                    if previous is None
+                    else f"{payload.owner_id}:{previous}"
+                ),
+                payload.model_dump(mode="json"),
+                spec_id=spec_id,
+                operation_id=operation_id,
+                typed_payload=payload,
+            )
+
+    def _verify_timer_limits(
+        self,
+        db: sqlite3.Connection,
+        run_id: UUID,
+        timer: TimerRecorded,
+        operation_id: UUID | None,
+        tool: ToolDefinition | None,
+    ) -> None:
+        left = timer.state.active_seconds
+        if (
+            timer.hard_deadline
+            != timer.observed_at
+            + timedelta(seconds=timer.timeout.absolute_seconds - left)
+            or timer.soft_deadline > timer.hard_deadline
+        ):
+            raise ValueError("Timer deadlines must match the accounted time and limits")
+        row = self._find_row(db, run_id, "config.pinned", "config")
+        pin = decode_ledger_event(row[0]) if row else None
+        if not isinstance(pin, CommittedEvent):
+            return
+        assert isinstance(pin.payload, ConfigurationPinned)
+        policy = pin.payload.config
+        state = self._projection(db, run_id)
+        if operation_id is None:
+            execution = state.executions[str(timer.owner_id)]
+            limits = policy.limits(execution.agent_role)
+            timeout = Timeout(
+                inactivity_seconds=limits.inactivity_timeout_seconds,
+                absolute_seconds=limits.absolute_timeout_seconds,
+            )
+        elif timer.dispatch_ordinal is not None:
+            row = self._find_row(db, run_id, "model.requested", str(operation_id))
+            if row is None:
+                raise ValueError("Model timer requires its recorded operation")
+            start = projection_event(decode_ledger_event(row[0]))
+            parent = self._timer_head(db, run_id, UUID(str(start.data["execution_id"])))
+            if parent is None:
+                raise ValueError("Model timer requires its invocation timer")
+            invocation = TimerRecorded.model_validate(parent.data)
+            timeout = model_dispatch_timeout(
+                policy.tools.timeouts.model_inference,
+                invocation.timeout.absolute_seconds - invocation.state.active_seconds,
+            )
+        else:
+            operation = state.operations[str(operation_id)]
+            if (
+                tool is None
+                or operation.name != tool.name
+                or pin.payload.tools.get(tool.name) != (tool.version, tool.digest)
+            ):
+                raise ValueError("Timer requires its pinned tool definition")
+            timeout = getattr(policy.tools.timeouts, tool.timeout_class)
+        if (
+            timer.timeout != timeout
+            or timer.soft_deadline
+            != timer.observed_at
+            + timedelta(
+                seconds=soft_threshold(
+                    timeout, policy.notifications.absolute_warning_ratio
+                )
+                - left
+            )
+        ):
+            raise ValueError("Timer limits disagree with its pinned configuration")
 
     def _record_error(
         self, run_id: UUID, key: str, data: Mapping, *, spec_id: UUID
@@ -1536,6 +2271,7 @@ class Ledger:
                     | ErrorDetected
                     | WatchdogSignal
                     | WatchdogDecision
+                    | TimerRecorded
                     | ControlFact,
                 )
                 or is_delivery
@@ -1861,6 +2597,11 @@ class Ledger:
             typed_payload, ToolRequested | ToolLifecycle | OperationProgress
         ):
             committed = self._seal_tool_fact(db, state, event, typed_payload)
+        elif isinstance(typed_payload, OperationDispatchIntent | OperationSettled):
+            assert operation is not None
+            committed = self._seal_tool_effect(
+                db, state, event, operation, typed_payload
+            )
         elif model_step is not None:
             committed = self._seal_model_step(db, state, event, model_step, contents)
         elif audit_schema is not None:
@@ -1941,6 +2682,8 @@ class Ledger:
             )
         elif isinstance(typed_payload, WatchdogSignal | WatchdogDecision):
             committed = self._seal_watchdog(db, event, state, operation, typed_payload)
+        elif isinstance(typed_payload, TimerRecorded):
+            committed = self._seal_timer(db, event, state, operation, typed_payload)
         elif isinstance(typed_payload, OperationRecoveryRecorded):
             assert operation is not None
             committed = self._seal_operation_recovery(
@@ -2086,6 +2829,7 @@ class Ledger:
             if (
                 state.run is None
                 or operation is None
+                or operation_id is None
                 or operation.spec_id != spec_id
                 or operation.operation_attempt_id != payload.operation_attempt_id
                 or refs != (payload.result_ref,)
@@ -2094,6 +2838,27 @@ class Ledger:
                 raise ValueError(
                     "Verified tool result does not match the active attempt"
                 )
+            intent = self._latest_effect_fact(
+                db, run_id, operation_id, "operation.dispatch_intent"
+            )
+            proof = self._latest_effect_fact(
+                db, run_id, operation_id, "operation.settled"
+            )
+            cause = derive(run_id, "tool.requested", str(operation_id))
+            if intent is not None:
+                if (
+                    proof is None
+                    or not isinstance(proof.payload, OperationSettled)
+                    or proof.payload.dispatch_event_id != intent.event_id
+                    or proof.payload.result_ref != payload.result_ref
+                    or proof.operation_attempt_id != payload.operation_attempt_id
+                    or proof.config_ref != state.config_version
+                    or proof.spec_id != spec_id
+                ):
+                    raise ValueError(
+                        "Verified tool result requires its exact dispatch settlement"
+                    )
+                cause = proof.event_id
             committed = CommittedEvent.seal(
                 event_type=event_type,
                 sequence_number=event.sequence,
@@ -2107,7 +2872,7 @@ class Ledger:
                 spec_id=spec_id,
                 operation_id=operation_id,
                 operation_attempt_id=payload.operation_attempt_id,
-                causation_id=derive(run_id, "tool.requested", str(operation_id)),
+                causation_id=cause,
                 evidence_refs=(
                     EvidenceLink(
                         kind="tool_result",
@@ -2161,6 +2926,125 @@ class Ledger:
                 event.sequence_number,
                 str(event.event_id),
                 event.to_bytes().decode(),
+            ),
+        )
+
+    def _seal_timer(
+        self,
+        db: sqlite3.Connection,
+        event: LedgerEvent,
+        state: RunProjection,
+        operation: OperationRecord | None,
+        payload: TimerRecorded,
+    ) -> CommittedEvent:
+        assert state.run is not None
+        binding = None
+        owner = payload.owner_id
+        if event.operation_id is None:
+            source = self._find_row(db, event.run_id, "agent.started", str(owner))
+            execution = state.executions.get(str(owner))
+            if (
+                source is None
+                or execution is None
+                or execution.status != Status.RUNNING
+            ):
+                raise ValueError("Invocation timer requires a running invocation")
+            start = projection_event(decode_ledger_event(source[0]))
+            binding = InvocationBinding.model_validate(start.data["binding"])
+        elif payload.dispatch_ordinal is not None:
+            source = self._find_row(
+                db, event.run_id, "model.requested", str(event.operation_id)
+            )
+            if (
+                source is None
+                or operation is None
+                or operation.kind != "model"
+                or operation.status != ToolStatus.RUNNING
+                or owner
+                != derive(operation.operation_id, "dispatch", payload.dispatch_ordinal)
+            ):
+                raise ValueError("Model timer requires its exact dispatch")
+            start = projection_event(decode_ledger_event(source[0]))
+            execution_id = str(start.data["execution_id"])
+            invocation = self._find_row(db, event.run_id, "agent.started", execution_id)
+            if (
+                invocation is None
+                or state.executions[execution_id].status != Status.RUNNING
+            ):
+                raise ValueError("Model timer requires a running invocation")
+            binding = InvocationBinding.model_validate(
+                projection_event(decode_ledger_event(invocation[0])).data["binding"]
+            )
+            if (
+                payload.dispatch_ordinal > 1
+                and self._find_row(
+                    db,
+                    event.run_id,
+                    "retry.reserved",
+                    f"runtime:{operation.operation_id}:{payload.dispatch_ordinal - 1}",
+                )
+                is None
+            ):
+                raise ValueError("Model retry timer requires its exact reservation")
+        else:
+            source = self._find_row(db, event.run_id, "tool.requested", str(owner))
+            if (
+                source is None
+                or operation is None
+                or operation.kind != "tool"
+                or operation.operation_id != owner
+            ):
+                raise ValueError("Tool timer requires its recorded operation")
+            start = projection_event(decode_ledger_event(source[0]))
+        if (
+            start.spec_id != event.spec_id
+            or start.config_version != state.config_version
+        ):
+            raise ValueError("Timer owner does not match its specification or pin")
+        prior = self._timer_head(db, event.run_id, owner)
+        if prior is not None:
+            saved = TimerRecorded.model_validate(prior.data)
+            if (
+                payload.timeout != saved.timeout
+                or payload.dispatch_ordinal != saved.dispatch_ordinal
+                or payload.soft_deadline != saved.soft_deadline
+                or payload.hard_deadline != saved.hard_deadline
+                or payload.observed_at < saved.observed_at
+                or payload.state.active_seconds < saved.state.active_seconds
+                or payload.state.progress_events < saved.state.progress_events
+                or (
+                    saved.state.soft_decision is not None
+                    and payload.state.soft_decision != saved.state.soft_decision
+                )
+            ):
+                raise ValueError(
+                    "Timer sample cannot move its limits or accounting backwards"
+                )
+        return CommittedEvent.seal(
+            event_type=event.type,
+            sequence_number=event.sequence,
+            timestamp=event.timestamp,
+            project_id=state.run.project_id,
+            run_id=event.run_id,
+            key=event.key,
+            config_ref=state.pinned_config_ref(),
+            payload=payload,
+            previous_hash=event.previous_hash,
+            spec_id=(
+                event.spec_id
+                if binding and str(event.spec_id) in state.specs
+                else start.spec_id if binding is None else None
+            ),
+            causation_id=(prior or start).event_id,
+            agent_id=binding.identity.agent_id if binding else None,
+            execution_id=binding.identity.execution_id if binding else None,
+            task_id=binding.identity.task_id if binding else None,
+            attempt_id=binding.attempt_id if binding else None,
+            operation_id=event.operation_id,
+            operation_attempt_id=(
+                owner
+                if payload.dispatch_ordinal is not None
+                else operation.operation_attempt_id if operation else None
             ),
         )
 
@@ -2238,6 +3122,44 @@ class Ledger:
             ),
         ).fetchone()
 
+    def _legacy_dispatch(
+        self,
+        db: sqlite3.Connection,
+        run_id: UUID,
+        operation: OperationRecord,
+        *,
+        before: int | None = None,
+    ) -> LedgerEvent | None:
+        started = self._find_tool_dispatch(db, run_id, operation)
+        if started is None:
+            return None
+        start = projection_event(decode_ledger_event(started[0]))
+        redispatch = db.execute(
+            "SELECT event FROM event_log WHERE run_id=? AND sequence>? AND "
+            "sequence<COALESCE(?, sequence+1) AND "
+            "COALESCE(json_extract(event, '$.event_type'), "
+            "json_extract(event, '$.type'))='retry.recovery' AND "
+            "json_extract(event, '$.key') GLOB ? ORDER BY sequence DESC LIMIT 1",
+            (
+                str(run_id),
+                start.sequence,
+                before,
+                f"{operation.operation_id}:{operation.attempts}:redispatch:*",
+            ),
+        ).fetchone()
+        return (
+            projection_event(decode_ledger_event(redispatch[0]))
+            if redispatch
+            else start
+        )
+
+    def _legacy_dispatch_id(
+        self, run_id: UUID, operation: OperationRecord
+    ) -> UUID | None:
+        with self._connect() as db:
+            dispatch = self._legacy_dispatch(db, run_id, operation)
+        return dispatch.event_id if dispatch is not None else None
+
     def _seal_operation_recovery(
         self,
         db: sqlite3.Connection,
@@ -2263,7 +3185,16 @@ class Ledger:
         row = self._find_tool_dispatch(db, event.run_id, operation)
         if row is None:
             raise ValueError("Recovery requires its recorded dispatch")
-        cause = projection_event(decode_ledger_event(row[0]))
+        cause = (
+            self._legacy_dispatch(db, event.run_id, operation)
+            if payload.outcome == "not_executed"
+            and self._latest_effect_fact(
+                db, event.run_id, operation.operation_id, "operation.dispatch_intent"
+            )
+            is None
+            else projection_event(decode_ledger_event(row[0]))
+        )
+        assert cause is not None
         return CommittedEvent.seal(
             event_type=event.type,
             sequence_number=event.sequence,
@@ -2317,6 +3248,24 @@ class Ledger:
                 or reservation.charges[0].kind != BudgetKind.RUNTIME
             ):
                 raise ValueError("Retry plan lacks its current scoped reservation")
+            owner = operation.operation_id
+            if operation.kind == "model":
+                row = self._find_row(db, event.run_id, "model.requested", str(owner))
+                request = decode_ledger_event(row[0]) if row else None
+                owner = (
+                    request.payload.execution_id
+                    if isinstance(request, CommittedEvent)
+                    and isinstance(request.payload, ModelStepRequested)
+                    else None
+                )
+            if owner is not None:
+                payload = payload.model_copy(
+                    update={
+                        "next_eligible_at": event.timestamp
+                        + timedelta(seconds=payload.decision.selected_delay),
+                        "timer_owner_id": owner,
+                    }
+                )
         if isinstance(payload, RetryWaitRecorded | RetryDenied):
             plan = RetryPlanRecorded.model_validate(cause.data)
             if (
@@ -2326,7 +3275,14 @@ class Ledger:
                 raise ValueError("Retry outcome does not match its approved operation")
             if isinstance(payload, RetryWaitRecorded) and (
                 not plan.decision.allowed
-                or plan.decision.selected_delay != payload.requested
+                or (
+                    plan.decision.selected_delay != payload.requested
+                    if plan.next_eligible_at is None
+                    else event.timestamp < cause.timestamp
+                    or payload.requested > plan.decision.selected_delay
+                    or payload.requested + 0.0000005
+                    < (plan.next_eligible_at - event.timestamp).total_seconds()
+                )
                 or payload.elapsed_seconds < plan.elapsed_seconds
             ):
                 raise ValueError("Retry wait does not match its approved delay")
@@ -2590,6 +3546,120 @@ class Ledger:
             operation_attempt_id=attempt_id,
             causation_id=cause.event_id,
             evidence_refs=links,
+        )
+
+    def _seal_tool_effect(
+        self,
+        db: sqlite3.Connection,
+        state: RunProjection,
+        event: LedgerEvent,
+        operation: OperationRecord,
+        payload: OperationDispatchIntent | OperationSettled,
+    ) -> CommittedEvent:
+        assert state.run is not None
+        op, run_id = operation.operation_id, event.run_id
+        prior = self._latest_effect_fact(db, run_id, op, "operation.dispatch_intent")
+        settlement = self._latest_effect_fact(db, run_id, op, "operation.settled")
+        if (
+            operation.kind != "tool"
+            or operation.spec_id != event.spec_id
+            or operation.operation_attempt_id is None
+        ):
+            raise ValueError("An operation effect requires its exact tool attempt")
+        links = ()
+        if isinstance(payload, OperationDispatchIntent):
+            started = self._find_tool_dispatch(db, run_id, operation)
+            cause = decode_ledger_event(started[0]) if started else None
+            if (
+                operation.status != ToolStatus.RUNNING
+                or cause is None
+                or event.evidence_refs
+            ):
+                raise TransitionRejected("Dispatch intent requires its started attempt")
+            if prior is not None and operation.replay_policy != ReplayPolicy.SAFE_READ:
+                if not self._fresh_no_effect(state, prior, settlement, event.timestamp):
+                    raise DispatchSettlementRejected(
+                        "Mutation redispatch requires fresh settlement"
+                    )
+                cause = settlement
+        else:
+            cause = prior
+            if (
+                operation.status
+                not in {
+                    ToolStatus.RUNNING,
+                    ToolStatus.VALIDATING,
+                    ToolStatus.RECONCILING,
+                }
+                or cause is None
+                or not isinstance(cause.payload, OperationDispatchIntent)
+                or cause.event_id != payload.dispatch_event_id
+                or cause.operation_attempt_id != operation.operation_attempt_id
+                or cause.config_ref != state.config_version
+                or cause.payload.adapter_version != payload.adapter_version
+                or (
+                    settlement is not None
+                    and isinstance(settlement.payload, OperationSettled)
+                    and settlement.causation_id == cause.event_id
+                    and settlement.payload.outcome == "completed"
+                )
+                or event.evidence_refs
+                != ((payload.result_ref,) if payload.result_ref else ())
+            ):
+                raise TransitionRejected(
+                    "Settlement requires the latest unresolved tool dispatch"
+                )
+            if payload.result_ref is not None:
+                links = (
+                    EvidenceLink(
+                        kind="tool_result",
+                        ref=payload.result_ref,
+                        producer_event_id=event.event_id,
+                    ),
+                )
+        assert cause is not None
+        return CommittedEvent.seal(
+            event_type=event.type,
+            sequence_number=event.sequence,
+            timestamp=event.timestamp,
+            project_id=state.run.project_id,
+            run_id=run_id,
+            key=event.key,
+            config_ref=state.pinned_config_ref(),
+            payload=payload,
+            previous_hash=event.previous_hash,
+            spec_id=event.spec_id,
+            operation_id=op,
+            operation_attempt_id=operation.operation_attempt_id,
+            causation_id=cause.event_id,
+            evidence_refs=links,
+        )
+
+    @staticmethod
+    def _fresh_no_effect(
+        state: RunProjection,
+        intent: CommittedEvent,
+        settlement: CommittedEvent | None,
+        now: datetime,
+    ) -> bool:
+        return (
+            isinstance(intent.payload, OperationDispatchIntent)
+            and settlement is not None
+            and isinstance(settlement.payload, OperationSettled)
+            and settlement.payload.outcome == "no_effect"
+            and settlement.payload.dispatch_event_id == intent.event_id
+            and settlement.causation_id == intent.event_id
+            and settlement.payload.adapter_version == intent.payload.adapter_version
+            and settlement.config_ref == intent.config_ref == state.config_version
+            and intent.spec_id == settlement.spec_id
+            and intent.operation_attempt_id == settlement.operation_attempt_id
+            and state.config is not None
+            and intent.timestamp <= settlement.timestamp
+            and 0
+            <= (now - settlement.timestamp).total_seconds()
+            <= Policy.model_validate(
+                state.config
+            ).factory.execution_control.settlement_seconds
         )
 
     def _seal_workflow_fact(
@@ -3081,10 +4151,31 @@ class Ledger:
             proof.append(decode_ledger_event(row[0]))
         request, result = proof
         request_view, result_view = map(projection_event, proof)
+        intent = self._latest_effect_fact(
+            db, event.run_id, operation_id, "operation.dispatch_intent"
+        )
+        settlement = self._latest_effect_fact(
+            db, event.run_id, operation_id, "operation.settled"
+        )
+        settlement_id = request.event_id
+        if intent is not None:
+            if (
+                settlement is None
+                or not isinstance(settlement.payload, OperationSettled)
+                or settlement.payload.dispatch_event_id != intent.event_id
+                or settlement.payload.result_ref != operation.result_ref
+                or settlement.operation_attempt_id != operation.operation_attempt_id
+                or settlement.spec_id != event.spec_id
+                or settlement.config_ref != state.config_version
+            ):
+                raise ValueError(
+                    "Delivery evidence lacks a verified adapter settlement"
+                )
+            settlement_id = settlement.event_id
         verified_receipt = (
             isinstance(result, CommittedEvent)
             and isinstance(result.payload, ToolCompleted)
-            and result.causation_id == request.event_id
+            and result.causation_id == settlement_id
         ) or (
             isinstance(result, LedgerEvent)
             and result.schema_version == 2
@@ -3370,6 +4461,24 @@ class Ledger:
                 "SELECT event FROM event_log WHERE run_id=? AND sequence>? ORDER BY sequence",
                 (str(run_id), after),
             ).fetchall()
+        return tuple(projection_event(decode_ledger_event(row[0])) for row in rows)
+
+    def _control_updates(self, run_id: UUID, after: int) -> tuple[LedgerEvent, ...]:
+        with self._connect() as db:
+            return self._control_history(db, run_id, after)
+
+    @staticmethod
+    def _control_history(
+        db, run_id, after, *, native_only=False
+    ) -> tuple[LedgerEvent, ...]:
+        rows = db.execute(
+            "SELECT event FROM event_log WHERE run_id=? AND sequence>? AND "
+            "COALESCE(json_extract(event, '$.event_type'), json_extract(event, '$.type')) "
+            "IN ('control.quarantined', 'control.released', 'control.requested', "
+            "'control.terminated') AND (? OR json_extract(event, '$.schema_version')=3) "
+            "ORDER BY sequence",
+            (str(run_id), after, not native_only),
+        ).fetchall()
         return tuple(projection_event(decode_ledger_event(row[0])) for row in rows)
 
     def find(self, run_id: UUID, event_type: str, key: str) -> LedgerEvent | None:

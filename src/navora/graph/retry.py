@@ -3,6 +3,7 @@
 from threading import Lock
 from uuid import UUID
 
+from navora.backoff import parse_retry_after
 from navora.config import NonEmptyString
 from navora.contracts.budgets import ReworkOrigin, counter_key, rework_scopes
 from navora.contracts.committed_events import RoundRecoveryRecorded
@@ -98,9 +99,20 @@ class RetryEngine:
         decision: RetryDecision,
         *,
         execution_id: UUID | None = None,
+        retry_after: float | None = None,
+        model_error: ExecutionError | None = None,
     ) -> None:
         self.ledger._record_retry_classification(
-            run_id, key, decision, execution_id=execution_id
+            run_id,
+            key,
+            decision,
+            execution_id=execution_id,
+            retry_after=(
+                parse_retry_after(retry_after, now=self.ledger.clock())
+                if isinstance(retry_after, int | float)
+                else None
+            ),
+            model_error=model_error,
         )
 
     def reserve(

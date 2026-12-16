@@ -177,6 +177,7 @@ def retried_then_crashed(rig, build, name, *, monkeypatch=None):
         else:
             # Reproduce an unreserved dispatch from before the gate checked the ledger.
             with monkeypatch.context() as patch:
+                harness.inject_unreserved_retry(patch)
                 patch.setattr(
                     "navora.tools.engine.gate_retry",
                     lambda **_: attempts.Gate(True, "scheduled"),

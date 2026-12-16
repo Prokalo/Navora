@@ -53,10 +53,11 @@ def test_f7_a_reserved_retry_within_every_budget_may_continue(rig):
 
 @pytest.fixture
 def bypass_retry_gate(monkeypatch):
-    # Exercise the watchdog's independent budget check on an unreserved dispatch.
+    # Inject an old unreserved retry to exercise the watchdog's independent budget check.
     monkeypatch.setattr(
         "navora.tools.engine.gate_retry", lambda **_: Gate(True, "scheduled")
     )
+    harness.inject_unreserved_retry(monkeypatch)
 
 
 def test_f7_a_retry_with_no_reservation_for_its_attempt_is_denied(
@@ -117,13 +118,22 @@ def test_f7_rv12_a_retry_that_was_never_reserved_is_denied_with_budget_exhausted
     rig, bypass_retry_gate
 ):
     spy, clock = Spy(), Clock()
+    spy.fail = [TransientFailure()]
+    spy.during = lambda context: context.progress("validated_tool_result")
+
+    def delay_unreserved_retry(point):
+        if point == "before_execution" and len(rig.events("tool.started")) == 2:
+            clock.now += 100  # the soft deadline is crossed before the retry's handler
+
     engine, _ = world(
         rig,
-        read_tool(spy, handler=alive_past_the_soft_deadline(spy, clock)),
+        read_tool(spy),
         clock=clock,
         policy_=tuned(inactivity=None),
+        crash=delay_unreserved_retry,
     )
     run(engine, rig.context(), "read_thing")
+    assert len(spy.calls) == 1
     (decision,) = soft_decisions(rig)
     assert decision["continue_"] is False and decision["reason"] == "budget_exhausted"
     assert (

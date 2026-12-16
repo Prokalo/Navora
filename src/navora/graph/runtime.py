@@ -456,47 +456,55 @@ class Runtime:
         services, pause = self.run_services(run_id), moves[-1].key
         held = self._quarantined(run_id)
         key = f"resume:{pause}"
+        spec_id = state.run.root_spec_id
+        action = key
         if held:  # each answer releases one scope, so a later one is a new request
             spent = sum(
                 item.selected_action == Action.RELEASE_QUARANTINE
                 and state.bindings[str(item.decision_id)].consumed
                 for item in state.decisions.values()
             )
-            key = f"release:{pause}:{spent}"
+            scope = held[0]
+            spec_id = state.operations[scope].spec_id or state.run.root_spec_id
+            action = self.ledger.quarantine_release_action(run_id, scope)
+            key = f"{action}:{pause}:{spent}"
         decision = services.gate.request(
             run_id,
-            state.run.root_spec_id,
+            spec_id,
             key,
             decision_type=(
                 DecisionType.QUARANTINE_RELEASE
                 if held
                 else DecisionType.RUNTIME_RECOVERY
             ),
-            action=key,
+            action=action,
             reason="Every effect of the paused operation is verified; resume?",
         )
         if decision.status == DecisionStatus.PENDING:
             return False
         services.gate.consume(run_id, decision.decision_id)
         if decision.selected_action == Action.CANCEL:
-            services.cancel_run(run_id, decision.decision_id)
+            if spec_id == state.run.root_spec_id:
+                services.cancel_run(run_id, decision.decision_id)
+            else:
+                self.graph(run_id)._cancel(run_id, spec_id, str(decision.decision_id))
             return False
-        for scope in held:
-            if not services.engine.release(
-                run_id, UUID(scope), str(decision.decision_id)
-            ):
-                return False  # not shown safe: stays paused
-        if self._quarantined(run_id):
-            return False  # one answer releases one scope; the next resume asks again
-        if state.specs.get(str(state.run.root_spec_id)) is not None:
-            services.move(  # the request paused the root while it asked
+        if held and not services.engine.release(
+            run_id, UUID(held[0]), str(decision.decision_id)
+        ):
+            return False  # not shown safe: stays paused
+        spec = self.ledger.state(run_id).specs.get(str(spec_id))
+        if spec is not None and spec.status == Status.PAUSED:
+            services.move(
                 run_id,
-                state.run.root_spec_id,
+                spec_id,
                 f"verified:{decision.decision_id}",
                 status=Status.RUNNING,
                 cause=Cause.RECONCILIATION,
                 lift=str(decision.decision_id),
             )
+        if self._quarantined(run_id):
+            return False  # one answer releases one scope; the next resume asks again
         services.run_status(
             run_id,
             Status.RUNNING,

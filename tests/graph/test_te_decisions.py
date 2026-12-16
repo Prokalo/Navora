@@ -54,6 +54,10 @@ def test_an_expired_approval_is_renewed_before_the_next_effect(
 ):
     factory = Factory(tmp_path, clock=clock)
     waiting = factory.start()
+    expires = (
+        factory.state(waiting).bindings[str(waiting.pending.decision_id)].expires_at
+    )
+    clock.advance((expires - clock()).total_seconds() - 1)
     perform, expired = factory.world.perform, []
 
     def slow(name, context, arguments):
@@ -67,7 +71,7 @@ def test_an_expired_approval_is_renewed_before_the_next_effect(
             .consumed
         ):
             expired.append(name)
-            clock.advance(86401)
+            clock.advance(2)
         return result
 
     factory.world.perform = slow

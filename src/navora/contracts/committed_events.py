@@ -1,7 +1,7 @@
 """Canonical persisted execution events. Foundation publication formats stay in events."""
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Annotated, Literal, Self
 from uuid import UUID
@@ -68,9 +68,17 @@ from navora.contracts.state import (
 from navora.control import Action as ControlAction
 from navora.identifiers import derive
 from navora.ledger.redaction import redact, redact_text
-from navora.policy import Budgets, ContextPolicy, Limits, Policy, Retries, RoleBudgets
+from navora.policy import (
+    Budgets,
+    ContextPolicy,
+    Limits,
+    Policy,
+    Retries,
+    RoleBudgets,
+    Timeout,
+)
 from navora.tools.contracts import Actor, ToolVersion
-from navora.watchdog import TIMEOUTS, Signal, SoftDecision
+from navora.watchdog import TIMEOUTS, Signal, SoftDecision, WatchdogState
 
 type Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 type EvidenceRef = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
@@ -223,6 +231,23 @@ class ToolStarted(ToolLifecycle):
     operation_attempt_id: UUID4
 
 
+class OperationDispatchIntent(Record):
+    dispatch_ordinal: Budget
+    attempt_ordinal: Budget
+    adapter_version: ToolVersion
+    timer_event_id: UUID4
+    reservation_event_id: UUID4 | None
+    authorization_event_id: UUID4 | None
+
+
+class OperationSettled(Record):
+    dispatch_event_id: UUID4
+    adapter_version: ToolVersion
+    outcome: Literal["completed", "no_effect", "unknown"]
+    source: Literal["handler", "reconciler"]
+    result_ref: EvidenceRef | None
+
+
 class ToolError(ToolLifecycle):
     error: ExecutionError
 
@@ -280,6 +305,12 @@ type Elapsed = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 class RetryClassified(Record):
     decision: RetryDecision
     execution_id: UUID4 | None = None
+    retry_after: Elapsed | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    model_error: ExecutionError | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ExhaustedBudget(Record):
@@ -314,11 +345,17 @@ class RetryPlanRecorded(Record):
     ordinal: Budget
     decision: BackoffDecision
     elapsed_seconds: Elapsed
+    next_eligible_at: Timestamp | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    timer_owner_id: UUID4 | None = Field(None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_plan(self) -> Self:
         if (
             self.ordinal != self.decision.ordinal
+            or (self.next_eligible_at is None) != (self.timer_owner_id is None)
+            or (self.next_eligible_at is not None and not self.decision.allowed)
             or self.decision.allowed != (self.decision.reason == "scheduled")
             or not all(
                 0 <= value < float("inf")
@@ -476,7 +513,21 @@ class WatchdogDecision(SoftDecision):
     tool: NonEmptyString | None = None
 
 
+class TimerRecorded(Record):
+    owner_id: UUID4
+    observed_at: Timestamp
+    timeout: Timeout
+    soft_deadline: Timestamp
+    hard_deadline: Timestamp
+    state: WatchdogState
+    dispatch_ordinal: Budget | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+
+
 WATCHDOG_TYPES = {
+    "execution.timer_started": TimerRecorded,
+    "execution.timer_observed": TimerRecorded,
     "execution.warning": WatchdogSignal,
     "execution.timeout": WatchdogSignal,
     "watchdog.soft_decision": WatchdogDecision,
@@ -716,6 +767,8 @@ _PAYLOAD_TYPES = {
     "graph.checkpoint_prepared": GraphCheckpointPrepared,
     "graph.checkpoint_linked": GraphCheckpointLinked,
     "tool.completed": ToolCompleted,
+    "operation.dispatch_intent": OperationDispatchIntent,
+    "operation.settled": OperationSettled,
     "tool.access_denied": ToolAccessDenied,
     "foundation.checkpoint_accepted": FoundationCheckpointAccepted,
     "foundation.published": FoundationPublished,
@@ -824,6 +877,7 @@ class CommittedEvent(Record):
             | RetryClassified
             | WatchdogSignal
             | WatchdogDecision
+            | TimerRecorded
             | ModelStep
             | DiagnosisStarted
             | DiagnosticRoundStarted
@@ -979,6 +1033,50 @@ class CommittedEvent(Record):
                 or (requested and self.key != str(self.operation_id))
             ):
                 raise ValueError("Tool facts require their scope and operation")
+        elif isinstance(self.payload, OperationDispatchIntent | OperationSettled):
+            if (
+                self.spec_id is None
+                or self.operation_id is None
+                or self.operation_attempt_id is None
+                or self.decision_id is not None
+                or not has_predecessor
+            ):
+                raise ValueError("An effect record requires its scoped dispatch")
+            if isinstance(self.payload, OperationDispatchIntent):
+                if (
+                    self.key != f"{self.operation_id}:{self.payload.dispatch_ordinal}"
+                    or self.operation_attempt_id
+                    != derive(
+                        self.operation_id, "attempt", self.payload.attempt_ordinal
+                    )
+                    or self.evidence_refs
+                    or (self.payload.reservation_event_id is None)
+                    != (self.payload.attempt_ordinal == 1)
+                ):
+                    raise ValueError("Dispatch intent does not match its attempt")
+            else:
+                result = self.payload.result_ref
+                if (
+                    self.causation_id != self.payload.dispatch_event_id
+                    or self.key
+                    != f"{self.payload.dispatch_event_id}:{self.sequence_number}"
+                    or (result is not None) != (self.payload.outcome == "completed")
+                    or self.evidence_refs
+                    != (
+                        (
+                            EvidenceLink(
+                                kind="tool_result",
+                                ref=result,
+                                producer_event_id=self.event_id,
+                            ),
+                        )
+                        if result is not None
+                        else ()
+                    )
+                ):
+                    raise ValueError(
+                        "Settlement requires its exact dispatch and outcome evidence"
+                    )
         elif isinstance(self.payload, ToolAccessDenied):
             if (
                 self.operation_id is None
@@ -1034,6 +1132,14 @@ class CommittedEvent(Record):
                 raise ValueError(
                     "Retry step requires its operation and preceding cause"
                 )
+            if (
+                isinstance(self.payload, RetryPlanRecorded)
+                and self.payload.next_eligible_at is not None
+                and self.payload.next_eligible_at
+                != self.timestamp
+                + timedelta(seconds=self.payload.decision.selected_delay)
+            ):
+                raise ValueError("Retry eligibility does not match its committed delay")
         elif isinstance(self.payload, OperationRecoveryRecorded):
             base = f"{self.payload.operation_id}:{self.payload.ordinal}:"
             suffix = (
@@ -1164,6 +1270,62 @@ class CommittedEvent(Record):
                 )
         elif isinstance(self.payload, WatchdogSignal | WatchdogDecision):
             self._validate_watchdog()
+        elif isinstance(self.payload, TimerRecorded):
+            model = self.payload.dispatch_ordinal is not None
+            owner = (
+                self.operation_attempt_id
+                if model
+                else self.operation_id or self.execution_id
+            )
+            if (
+                owner != self.payload.owner_id
+                or not has_predecessor
+                or self.evidence_refs
+                or self.decision_id is not None
+                or self.diagnosis_id is not None
+                or (
+                    (self.operation_id is None or model)
+                    and (
+                        None in (self.agent_id, self.task_id)
+                        or (not model and self.operation_attempt_id is not None)
+                        or (
+                            model
+                            and (
+                                None in (self.execution_id, self.operation_id)
+                                or owner
+                                != derive(
+                                    self.operation_id,
+                                    "dispatch",
+                                    self.payload.dispatch_ordinal,
+                                )
+                            )
+                        )
+                    )
+                )
+                or (
+                    self.operation_id is not None
+                    and not model
+                    and (
+                        self.spec_id is None
+                        or any(
+                            scope is not None
+                            for scope in (
+                                self.agent_id,
+                                self.task_id,
+                                self.execution_id,
+                                self.attempt_id,
+                            )
+                        )
+                    )
+                )
+                or self.key
+                != (
+                    str(owner)
+                    if self.event_type == "execution.timer_started"
+                    else f"{owner}:{self.causation_id}"
+                )
+            ):
+                raise ValueError("Timer fact must match its owner and predecessor")
         elif isinstance(self.payload, ControlFact):
             released = isinstance(self.payload, ControlReleased)
             if (

@@ -1,5 +1,7 @@
 """MG4 delivery dispatch, join and checkpoint regressions."""
 
+from dataclasses import replace
+
 import pytest
 from factory import child
 from mg_support import l3
@@ -12,12 +14,58 @@ from test_mg3_master import (
     withdraw,
 )
 
-from navora.contracts.state import Status
+from navora.contracts.lifecycle import TransitionRejected
+from navora.contracts.state import DecisionType, Status
 from navora.graph.evidence_index import LedgerEvidenceIndex
 from navora.graph.services import Services
 from navora.graph.workflow_tools import TestRunReport
 from navora.ledger.store import Ledger, evidence_ref
 from navora.tools.contracts import NOT_EXECUTED, ToolStatus
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("pin", "pinned version"),
+        ("gate", "scope is held"),
+        ("approval", "consumed authorization"),
+    ],
+)
+def test_delivery_dispatch_rechecks_current_authority_in_its_transaction(
+    tmp_path, monkeypatch, change, reason
+):
+    factory, waiting, _ = at_approval(tmp_path)
+    services = graph(factory, waiting).s
+    dispatch = Ledger._record_tool_dispatch
+
+    def competing_write(self, run_id, operation, tool, **kwargs):
+        if tool.name != "merge_pull_request":
+            return dispatch(self, run_id, operation, tool, **kwargs)
+        peer = Ledger(self.path, clock=self.clock)
+        if change == "pin":
+            tool = replace(tool, description="Same version, different tool digest")
+        elif change == "gate":
+            services.gate.request(
+                run_id,
+                operation.spec_id,
+                "hold-the-merge",
+                decision_type=DecisionType.INTERVENTION,
+                action="review",
+                reason="Review the merge",
+            )
+        else:
+            peer._invalidate_human(run_id, operation.approval_id, operation.spec_id)
+        before = peer.events(run_id)
+        with pytest.raises(TransitionRejected, match=reason):
+            dispatch(self, run_id, operation, tool, **kwargs)
+        assert peer.events(run_id) == before
+        assert peer.replay(run_id) == peer.state(run_id)
+        raise Crash(reason)
+
+    monkeypatch.setattr(Ledger, "_record_tool_dispatch", competing_write)
+    with pytest.raises(Crash, match=reason):
+        factory.reply(waiting)
+    assert factory.count("merge_pull_request") == 0
 
 
 @pytest.mark.parametrize("effect", ["merge_pull_request", "deploy"])
@@ -111,7 +159,21 @@ def test_integration_entry_sends_a_ready_unfinished_child_back_to_spec(
 
 @pytest.mark.parametrize("mismatch", ["child", "producer"])
 def test_checkpoint_requires_its_own_merge_request(tmp_path, monkeypatch, mismatch):
-    factory, waiting, _ = at_approval(tmp_path)
+    foreign = []
+    operation = Services.operation
+
+    def with_foreign_merge(self, run_id, spec_id, name, key, arguments, **context):
+        result = operation(self, run_id, spec_id, name, key, arguments, **context)
+        if name == "merge_child" and not foreign:
+            foreign.append(
+                operation(self, run_id, spec_id, name, "2:other", arguments, **context)
+            )
+        return result
+
+    with monkeypatch.context() as setup:
+        if mismatch == "producer":
+            setup.setattr(Services, "operation", with_foreign_merge)
+        factory, waiting, _ = at_approval(tmp_path)
     master = graph(factory, waiting)
     run_id = waiting.run_id
     run = factory.state(waiting)
@@ -146,8 +208,7 @@ def test_checkpoint_requires_its_own_merge_request(tmp_path, monkeypatch, mismat
 
         monkeypatch.setattr(Ledger, "find", wrong_request)
     else:
-        # The same merge done under a different step key produces identical bytes.
-        other = master.s.operation(run_id, own.spec_id, "merge_child", "2:other", args)
+        (other,) = foreign
         assert (
             other.result_ref == own.result_ref
             and other.operation_id != own.operation_id

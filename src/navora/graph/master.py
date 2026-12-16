@@ -651,14 +651,19 @@ class MasterGraph:
         stopped = None
         for child in self._ordered_children(run_id):
             run = self.s.state(run_id)
+            held = self.s.engine.held_specs(run_id)
             if run.spec(child.spec_id).status == Status.CANCELLED:
+                continue
+            if child.spec_id in held:
                 continue
             if (
                 run.ready(child.spec_id)
                 and run.spec(child.spec_id).status == Status.COMPLETED
             ):
                 continue  # a ready child that never reached COMPLETED re-enters its graph
-            if not all(run.ready(item) for item in child.dependency_ids):
+            if not all(
+                run.ready(item) and item not in held for item in child.dependency_ids
+            ):
                 if run.spec(child.spec_id).status == Status.PENDING:
                     self.s.move(
                         run_id,
@@ -702,6 +707,18 @@ class MasterGraph:
                 "a child was cancelled; the parent cannot deliver incomplete work",
                 Status.PAUSED,
             )
+        if self.s.engine.held_specs(run_id) & {
+            self._root(run_id),
+            *(child.spec_id for child in self._ordered_children(run_id)),
+        }:
+            self.s.run_status(
+                run_id,
+                Status.PAUSED,
+                f"unresolved:control:{self.s.ledger.head(run_id)}",
+                "A child or prerequisite is held by execution control",
+                cause=Cause.RECONCILIATION,
+            )
+            return {"next": "resume_spec", "failure": {"resume": "children"}}
         return {"next": "integrate"}
 
     # Integration ----------------------------------------------------------
@@ -751,9 +768,11 @@ class MasterGraph:
         root = self._root(run_id)
         ordered = self._ordered_children(run_id)
         run = self.s.state(run_id)
-        if not all(
+        held = self.s.engine.held_specs(run_id)
+        if root in held or not all(
             run.ready(child.spec_id)
             and run.spec(child.spec_id).status == Status.COMPLETED
+            and child.spec_id not in held
             for child in ordered
         ):
             return {"next": "children"}
@@ -1971,7 +1990,11 @@ class MasterGraph:
                 "runtime": DecisionType.RUNTIME_RECOVERY,
                 "quarantine": DecisionType.QUARANTINE_RELEASE,
             }.get(gate["kind"], DecisionType.INTERVENTION),
-            action=f"resume:{gate['round_key']}" if recovery else gate["kind"],
+            action=(
+                self.s.ledger.quarantine_release_action(run_id, gate["operation_id"])
+                if gate["kind"] == "quarantine"
+                else f"resume:{gate['round_key']}" if recovery else gate["kind"]
+            ),
             reason=gate["reason"],
         )
         if decision is None:
@@ -2081,7 +2104,6 @@ class MasterGraph:
         if (
             gate["kind"] == "quarantine"
             # Already released since it was last quarantined: only its effects remain.
-            # A scope nobody knows (a restart) is not released and stays refused.
             and not self._released(run_id, gate["operation_id"])
             and not self.s.engine.release(
                 run_id, UUID(gate["operation_id"]), str(decision.decision_id)

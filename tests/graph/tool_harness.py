@@ -16,7 +16,7 @@ from helpers import archived_event, initialize_root
 from navora.contracts.execution import ToolStatus
 from navora.contracts.state import Record, SpecState, Stage, Status
 from navora.identifiers import derive
-from navora.ledger.store import PersistenceFailure
+from navora.ledger.store import Ledger, PersistenceFailure
 from navora.policy import Policy
 from navora.tools.contracts import (
     Actor,
@@ -152,6 +152,30 @@ def repository(path: Path, *tags: str) -> Path:
     for tag in tags:
         git(path, "tag", tag)
     return path
+
+
+def historical_tool_start(ledger, run_id, operation):
+    """Inject the lifecycle row produced before dispatch required a durable intent."""
+    op = operation.operation_id
+    return ledger._record_tool_fact(
+        run_id,
+        "tool.started",
+        f"{op}:{operation.revision}",
+        {"operation_attempt_id": derive(op, "attempt", operation.attempts + 1)},
+        spec_id=operation.spec_id,
+        operation_id=op,
+    )
+
+
+def inject_unreserved_retry(monkeypatch):
+    original = Ledger._record_tool_dispatch
+
+    def dispatch(ledger, run_id, operation, tool, **kwargs):
+        if not operation.attempts:
+            return original(ledger, run_id, operation, tool, **kwargs)
+        return historical_tool_start(ledger, run_id, operation)
+
+    monkeypatch.setattr(Ledger, "_record_tool_dispatch", dispatch)
 
 
 class Rig:

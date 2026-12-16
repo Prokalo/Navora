@@ -17,6 +17,7 @@ from navora.contracts.committed_events import (
     RetryPlanRecorded,
     RetryWaitRecorded,
     RoundRecoveryRecorded,
+    TimerRecorded,
 )
 from navora.contracts.execution import (
     BudgetKind,
@@ -53,12 +54,164 @@ def completed_demo(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def committed_demo(completed_demo):
+def committed_receipts(completed_demo):
     path, _ = completed_demo
     with closing(sqlite3.connect(path / "navora.db")) as db:
         rows = db.execute("SELECT event FROM event_log ORDER BY sequence").fetchall()
-    events = (CommittedEvent.model_validate_json(raw) for (raw,) in rows)
-    return {event.event_type: event for event in events}
+    return tuple(CommittedEvent.model_validate_json(raw) for (raw,) in rows)
+
+
+@pytest.fixture(scope="module")
+def committed_demo(committed_receipts):
+    return {event.event_type: event for event in committed_receipts}
+
+
+def test_timer_start_cannot_extend_pinned_agent_budget(completed_demo, committed_demo):
+    path, _ = completed_demo
+    ledger = Ledger(path / "navora.db")
+    run_id = committed_demo["intake.accepted"].run_id
+    start = next(
+        event
+        for event in ledger.events(run_id)
+        if event.type == "execution.timer_started" and event.operation_id is None
+    )
+    timer = TimerRecorded.model_validate(start.data)
+    timeout = timer.timeout.model_copy(
+        update={"absolute_seconds": timer.timeout.absolute_seconds + 600}
+    )
+    grant = timer.model_copy(
+        update={
+            "timeout": timeout,
+            "hard_deadline": timer.hard_deadline + timedelta(seconds=600),
+        }
+    )
+    head = ledger.head(run_id)
+    with pytest.raises(ValueError, match="pinned configuration"):
+        ledger._record_timer(
+            run_id, grant, spec_id=ledger.state(run_id).run.root_spec_id
+        )
+    assert ledger.head(run_id) == head
+
+
+@pytest.mark.parametrize(
+    ("violation", "message"),
+    [
+        ("missing model request", "recorded operation"),
+        ("wrong model dispatch", "exact dispatch"),
+        ("no model retry reservation", "exact reservation"),
+        ("wrong specification", "specification or pin"),
+        ("extended hard deadline", "accounted time and limits"),
+    ],
+)
+def test_writer_refuses_to_misbind_model_timer(
+    demo_before, committed_receipts, violation, message
+):
+    start = next(
+        event
+        for event in committed_receipts
+        if isinstance(event.payload, TimerRecorded)
+        and event.event_type == "execution.timer_started"
+        and event.payload.dispatch_ordinal == 1
+        and event.spec_id is not None
+    )
+    timer = start.payload
+    run_id, operation_id, spec_id = start.run_id, start.operation_id, start.spec_id
+    boundary = start
+    if violation == "missing model request":
+        boundary = next(
+            event
+            for event in committed_receipts
+            if event.event_type == "model.requested"
+            and event.operation_id == operation_id
+        )
+    elif violation == "wrong model dispatch":
+        timer = timer.model_copy(update={"owner_id": uuid4()})
+    elif violation == "no model retry reservation":
+        timer = timer.model_copy(
+            update={
+                "dispatch_ordinal": 2,
+                "owner_id": derive(operation_id, "dispatch", 2),
+            }
+        )
+    elif violation == "wrong specification":
+        spec_id = uuid4()
+    elif violation == "extended hard deadline":
+        timer = timer.model_copy(
+            update={"hard_deadline": timer.hard_deadline + timedelta(seconds=1)}
+        )
+    ledger = demo_before(boundary)
+    before = ledger.events(run_id)
+    with pytest.raises(ValueError, match=message):
+        ledger._record_timer(run_id, timer, spec_id=spec_id, operation_id=operation_id)
+    assert ledger.events(run_id) == before
+    assert ledger.replay(run_id) == ledger.state(run_id)
+
+
+def test_tool_timer_start_requires_a_pinned_adapter(demo_before, committed_receipts):
+    recorded = next(
+        event
+        for event in committed_receipts
+        if isinstance(event.payload, TimerRecorded)
+        and event.event_type == "execution.timer_started"
+        and event.spec_id is not None
+        and event.operation_id is not None
+        and event.payload.dispatch_ordinal is None
+    )
+    ledger = demo_before(recorded)
+    before = ledger.events(recorded.run_id)
+    with pytest.raises(ValueError, match="requires its pinned tool definition"):
+        ledger._record_timer(
+            recorded.run_id,
+            recorded.payload,
+            spec_id=recorded.spec_id,
+            operation_id=recorded.operation_id,
+        )
+    assert ledger.events(recorded.run_id) == before
+    assert ledger.replay(recorded.run_id) == ledger.state(recorded.run_id)
+
+
+def test_writer_refuses_a_late_invocation_timer_sample(demo_ledger, committed_receipts):
+    sample = next(
+        event
+        for event in reversed(committed_receipts)
+        if isinstance(event.payload, TimerRecorded)
+        and event.operation_id is None
+        and event.spec_id is not None
+    )
+    before = demo_ledger.events(sample.run_id)
+    with pytest.raises(ValueError, match="running invocation"):
+        demo_ledger._record_timer(
+            sample.run_id,
+            sample.payload,
+            spec_id=sample.spec_id,
+            previous=sample.event_id,
+        )
+    assert demo_ledger.events(sample.run_id) == before
+
+
+def test_writer_refuses_to_reset_observed_model_time(demo_before, committed_receipts):
+    index, sample = next(
+        (index, event)
+        for index, event in enumerate(committed_receipts)
+        if isinstance(event.payload, TimerRecorded)
+        and event.event_type == "execution.timer_observed"
+        and event.payload.dispatch_ordinal is not None
+        and event.spec_id is not None
+    )
+    ledger = demo_before(committed_receipts[index + 1])
+    timer = sample.payload.model_copy(
+        update={"observed_at": sample.payload.observed_at - timedelta(seconds=1)}
+    )
+    before = ledger.events(sample.run_id)
+    with pytest.raises(ValueError, match="accounting backwards"):
+        ledger._record_timer(
+            sample.run_id,
+            timer,
+            spec_id=sample.spec_id,
+            operation_id=sample.operation_id,
+            previous=sample.event_id,
+        )
+    assert ledger.events(sample.run_id) == before
 
 
 @pytest.mark.parametrize(
@@ -111,6 +264,72 @@ def committed_demo(completed_demo):
         ("attempt.started", "evidence_refs", [], "attached request"),
         ("tool.completed", "evidence_refs", [], "invocation and attached result"),
         ("tool.requested", "evidence_refs", [], "scope and operation"),
+        (
+            "operation.dispatch_intent",
+            "causation_id",
+            None,
+            "effect record requires its scoped dispatch",
+        ),
+        (
+            "operation.dispatch_intent",
+            "operation_attempt_id",
+            None,
+            "effect record requires its scoped dispatch",
+        ),
+        (
+            "operation.dispatch_intent",
+            "payload.attempt_ordinal",
+            2,
+            "Dispatch intent does not match its attempt",
+        ),
+        (
+            "operation.dispatch_intent",
+            "payload.reservation_event_id",
+            str(OTHER_ID),
+            "Dispatch intent does not match its attempt",
+        ),
+        (
+            "operation.settled",
+            "payload.dispatch_event_id",
+            str(OTHER_ID),
+            "Settlement requires its exact dispatch",
+        ),
+        (
+            "operation.settled",
+            "evidence_refs",
+            [],
+            "Settlement requires its exact dispatch",
+        ),
+        (
+            "operation.settled",
+            "payload.outcome",
+            "unknown",
+            "Settlement requires its exact dispatch",
+        ),
+        (
+            "execution.timer_started",
+            "payload.owner_id",
+            str(OTHER_ID),
+            "Timer fact must match its owner and predecessor",
+        ),
+        (
+            "graph.checkpoint_prepared",
+            "causation_id",
+            None,
+            "Checkpoint receipt must match its boundary and cause",
+        ),
+        (
+            "graph.checkpoint_prepared",
+            "payload.thread_id",
+            str(OTHER_ID),
+            "Checkpoint prepare must match its scoped snapshot",
+        ),
+        (
+            "graph.checkpoint_linked",
+            "payload.checkpoint_id",
+            str(OTHER_ID),
+            "Checkpoint link must match the saved checkpoint identity",
+        ),
         ("retry.reserved", "key", "different-round", "complete occurrence and cause"),
         (
             "diagnosis.round_started",
@@ -164,6 +383,24 @@ def test_committed_demo_event_checks_scope(committed_demo, kind, field, value, m
         body["correlation_id"] = value or body["run_id"]
     with pytest.raises(ValueError, match=message):
         CommittedEvent.model_validate_json(json.dumps(body))
+
+
+def test_checkpoint_writer_requires_an_existing_prefix_and_prepare(
+    demo_ledger, committed_demo
+):
+    event = committed_demo["graph.checkpoint_linked"]
+    run_id = event.run_id
+    before = demo_ledger.events(run_id)
+    with pytest.raises(IntegrityFailure, match="missing ledger prefix"):
+        demo_ledger._prepare_graph_checkpoint(
+            run_id, before[-1].sequence + 1, "unrecorded", None, {}, ()
+        )
+    with pytest.raises(IntegrityFailure, match="has no committed prepare"):
+        demo_ledger._link_graph_checkpoint(
+            run_id, event.payload.model_copy(update={"boundary_id": uuid4()})
+        )
+    assert demo_ledger.events(run_id) == before
+    assert demo_ledger.replay(run_id) == demo_ledger.state(run_id)
 
 
 def test_plan_and_intake_have_distinct_evidence_contracts(committed_demo):
@@ -516,6 +753,37 @@ def test_tool_request_and_completion_require_original_evidence(
     assert ledger.replay(run_id) == ledger.state(run_id)
 
 
+@pytest.mark.parametrize("proof", ["absent", "different output"])
+def test_tool_completion_needs_the_same_output_in_a_durable_dispatch_settlement(
+    demo_before, committed_demo, committed_receipts, proof
+):
+    completed = committed_demo["tool.completed"]
+    run_id, operation_id = completed.run_id, completed.operation_id
+    settlement = next(
+        event
+        for event in committed_receipts
+        if event.event_id == completed.causation_id
+    )
+    assert settlement.event_type == "operation.settled"
+    ledger = demo_before(settlement if proof == "absent" else completed)
+    original = projection_event(completed)
+    output = ledger.evidence(original.evidence_refs[0])
+    if proof == "different output":
+        output = output | {"unverified": True}
+    before = ledger.events(run_id)
+    with pytest.raises(ValueError, match="exact dispatch settlement"):
+        ledger._record_tool_result(
+            run_id,
+            original.key,
+            original.data | {"result_ref": evidence_ref(output)},
+            spec_id=original.spec_id,
+            operation_id=operation_id,
+            evidence=(output,),
+        )
+    assert ledger.events(run_id) == before
+    assert ledger.replay(run_id) == ledger.state(run_id)
+
+
 def test_model_response_requires_a_current_pinned_operation_and_attached_result(
     demo_before, committed_demo
 ):
@@ -549,6 +817,31 @@ def test_model_response_requires_a_current_pinned_operation_and_attached_result(
         append(operation_id=uuid4())
     with pytest.raises(ValueError, match="exact attached result"):
         append(evidence=())
+    with pytest.raises(
+        ValueError, match="Only a model response attaches result evidence"
+    ):
+        ledger._record_model_outcome(
+            run_id,
+            "model.failed",
+            response.key,
+            {
+                "execution_id": response.data["execution_id"],
+                "error": {
+                    "kind": "transient_failure",
+                    "code": "unavailable",
+                    "message": "model unavailable",
+                },
+            },
+            spec_id=response.spec_id,
+            operation_id=response.operation_id,
+            evidence=(result,),
+        )
+    with pytest.raises(ValueError, match="requires its exact tool attempt"):
+        ledger._record_tool_settlement(
+            run_id,
+            response.operation_id,
+            committed_demo["operation.settled"].payload,
+        )
     assert ledger.state(run_id) == before == ledger.replay(run_id)
     assert append().event_id == committed.event_id
 
@@ -779,6 +1072,24 @@ def test_retry_outcomes_require_the_pinned_plan(demo_before, committed_demo):
         ledger._record_retry_step(run_id, f"{base}:{bad_denial.reason}", bad_denial)
     with pytest.raises(ValueError, match="does not match its approved delay"):
         ledger._record_retry_step(run_id, f"{base}:waited", wait)
+    with pytest.raises(TransitionRejected, match="scope and proof come from"):
+        ledger.record(
+            run_id,
+            "spec.transitioned",
+            "foreign-operation",
+            {"cause": Cause.DISPATCH, "status": Status.RUNNING},
+            spec_id=operation.spec_id,
+            operation_id=operation_id,
+        )
+    with pytest.raises(LedgerConflict, match="Transition cause comes from"):
+        ledger.record(
+            run_id,
+            "spec.transitioned",
+            "foreign-cause",
+            {"cause": Cause.DISPATCH, "status": Status.RUNNING},
+            spec_id=operation.spec_id,
+            causation_id=uuid4(),
+        )
     assert ledger.head(run_id) == before.cursor + 1
     assert ledger.replay(run_id) == ledger.state(run_id)
 
@@ -1113,6 +1424,7 @@ def test_delivery_update_requires_a_verified_result_and_matching_candidate(
     (
         ("missing", "Delivery evidence is missing"),
         ("different-cause", "Delivery evidence lacks a verified adapter result"),
+        ("wrong-settlement", "Delivery evidence lacks a verified adapter settlement"),
     ),
 )
 def test_delivery_readmission_checks_persisted_adapter_proof(
@@ -1135,11 +1447,29 @@ def test_delivery_readmission_checks_persisted_adapter_proof(
                 (str(link.producer_event_id),),
             ).fetchone()
             event = CommittedEvent.model_validate_json(raw)
-            changed = event.model_copy(update={"causation_id": delivery.event_id})
+            if damage == "wrong-settlement":
+                (raw,) = db.execute(
+                    "SELECT event FROM event_log WHERE event_id=?",
+                    (str(event.causation_id),),
+                ).fetchone()
+                event = CommittedEvent.model_validate_json(raw)
+                other_ref = evidence_ref({})
+                proof = event.payload.model_copy(update={"result_ref": other_ref})
+                (attachment,) = event.evidence_refs
+                changed = event.model_copy(
+                    update={
+                        "payload": proof,
+                        "evidence_refs": (
+                            attachment.model_copy(update={"ref": other_ref}),
+                        ),
+                    }
+                )
+            else:
+                changed = event.model_copy(update={"causation_id": delivery.event_id})
             changed = changed.model_copy(update={"hash": changed.expected_hash()})
             db.execute(
                 "UPDATE event_log SET event=? WHERE event_id=?",
-                (changed.to_bytes().decode(), str(link.producer_event_id)),
+                (changed.to_bytes().decode(), str(event.event_id)),
             )
         tables = ("event_log", "projections", "evidence", "ledger_outbox")
         inherited = [
@@ -1407,6 +1737,11 @@ def test_attempt_cannot_be_started_again_with_another_key(demo_ledger, committed
     [
         ("retry.decided", "from the retry engine"),
         ("model.responded", "Only the invocation"),
+        (
+            "operation.dispatch_intent",
+            "Only the tool engine can commit operation effects",
+        ),
+        ("operation.settled", "Only the tool engine can commit operation effects"),
         ("reconciliation.completed", "from the recovery workflow"),
         ("tool.batch_admitted", "dispatch audit facts"),
         ("execution.progress", "Progress facts"),

@@ -2,6 +2,7 @@
 
 import sqlite3
 from contextlib import closing
+from datetime import timedelta
 
 import pytest
 import tool_harness as harness
@@ -14,6 +15,8 @@ from navora.contracts.committed_events import (
     RetryWaitRecorded,
 )
 from navora.contracts.execution import BudgetKind, ToolStatus
+from navora.graph.timing import durable_watchdog
+from navora.ledger.store import Ledger
 from navora.ledger.wire import decode_ledger_event
 from navora.tools.contracts import (
     NOT_EXECUTED,
@@ -71,6 +74,14 @@ def test_rv08_each_runtime_retry_consumes_exactly_one_reservation_at_2_4_8_secon
             rig.run_id, "retry.reserved", f"runtime:{result.operation_id}:{ordinal}"
         )
         assert plan.causation_id == reservation.event_id
+    plan = records[0]
+    payload = plan.payload.model_copy(
+        update={
+            "next_eligible_at": plan.payload.next_eligible_at - timedelta(seconds=1)
+        }
+    )
+    with pytest.raises(ValueError, match="Retry eligibility does not match"):
+        CommittedEvent.model_validate(plan.model_dump() | {"payload": payload})
     assert rig.ledger.replay(rig.run_id) == state
 
 
@@ -256,6 +267,113 @@ def test_rv08_a_recorded_wait_is_not_repeated_after_a_crash_before_dispatch(rig)
     again, clock2 = world(rig, write_tool(spy))
     assert run(again, rig.context()).status == ToolStatus.COMPLETED
     assert clock.sleeps == [2] and clock2.sleeps == [] and len(spy.calls) == 2
+
+
+@pytest.mark.parametrize(("downtime", "sleeps"), [(8, [2]), (11, [])])
+def test_restart_waits_only_until_committed_eligibility(rig, clock, downtime, sleeps):
+    spy = Spy()
+    spy.fail = [TransientFailure()]
+    policy = tuned(retries=1, hard=17, inactivity=5, initial=10, jitter=0)
+
+    def crash_after_plan(seconds):
+        assert seconds == 10
+        raise Crash
+
+    first, _ = world(rig, read_tool(spy), policy_=policy, sleep=crash_after_plan)
+    with pytest.raises(Crash):
+        run(first, rig.context(), "read_thing")
+    (scheduled,) = rig.events("retry.scheduled")
+    plan = RetryPlanRecorded.model_validate(scheduled.data)
+    assert plan.next_eligible_at == scheduled.timestamp + timedelta(seconds=10)
+    assert plan.timer_owner_id == plan.operation_id
+    assert len(spy.calls) == 1
+
+    clock.advance(downtime)
+    rig.ledger = Ledger(rig.ledger.path, clock=clock)
+    second, monotonic = world(rig, read_tool(spy), policy_=policy, clock=Clock(1000))
+    result = run(second, rig.context(), "read_thing")
+    assert result.status == ToolStatus.COMPLETED and len(spy.calls) == 2
+    assert monotonic.sleeps == sleeps and not rig.events("execution.timeout")
+    assert spent(rig.ledger, rig.run_id, plan.operation_id) == 1
+    assert len(rig.events("retry.reserved")) == 1
+    assert rig.events("retry.scheduled")[0] == scheduled
+    waited = RetryWaitRecorded.model_validate(rig.events("retry.scheduled")[1].data)
+    assert waited.requested == sum(sleeps)
+    assert rig.ledger.replay(rig.run_id) == rig.ledger.state(rig.run_id)
+
+
+def test_tool_retry_retains_provider_floor_after_reservation(rig, clock, monkeypatch):
+    spy = Spy()
+    spy.fail = [TransientFailure(retry_after=40)]
+    policy = tuned(retries=1, hard=100, inactivity=100)
+    tool = read_tool(spy)
+    first, _ = world(rig, tool, policy_=policy)
+
+    def cut_before_plan(run_id, key, payload):
+        assert isinstance(payload, RetryPlanRecorded)
+        raise Crash
+
+    monkeypatch.setattr(rig.ledger, "_record_retry_step", cut_before_plan)
+    with pytest.raises(Crash):
+        run(first, rig.context(), tool.name)
+    (reservation,) = rig.events("retry.reserved")
+    assert len(spy.calls) == 1 and not rig.events("retry.scheduled")
+
+    rig.ledger = Ledger(rig.ledger.path, clock=clock)
+    second, tick = world(rig, tool, policy_=policy)
+    result = run(second, rig.context(), tool.name)
+    assert result.status == ToolStatus.COMPLETED and len(spy.calls) == 2
+    assert tick.sleeps == [40]
+    assert rig.events("retry.reserved") == [reservation]
+    assert rig.ledger.replay(rig.run_id) == rig.ledger.state(rig.run_id)
+
+
+def test_clock_behind_a_committed_retry_plan_denies_dispatch(rig, clock, monkeypatch):
+    spy = Spy()
+    spy.fail = [TransientFailure()]
+    tool = read_tool(spy)
+
+    def cut_after_plan(_):
+        raise Crash
+
+    engine, _ = world(rig, tool, sleep=cut_after_plan)
+    record = rig.ledger._record_retry_step
+
+    def later_plan(run_id, key, payload):
+        if isinstance(payload, RetryPlanRecorded):
+            clock.advance(5)
+        return record(run_id, key, payload)
+
+    monkeypatch.setattr(rig.ledger, "_record_retry_step", later_plan)
+    with pytest.raises(Crash):
+        run(engine, rig.context(), tool.name)
+    (plan,) = rig.events("retry.scheduled")
+    (reservation,) = rig.events("retry.reserved")
+    operation = plan.operation_id
+    timer = rig.ledger._timer(rig.run_id, operation)
+    clock.advance(-1)
+    assert timer.timestamp <= clock() < plan.timestamp
+
+    rig.ledger = Ledger(rig.ledger.path, clock=clock)
+    policy = tuned()
+    reopened, monotonic = world(rig, tool, policy_=policy, clock=Clock(1000))
+    watchdog = durable_watchdog(
+        rig.ledger,
+        rig.run_id,
+        rig.spec_id,
+        operation,
+        policy.tools.timeouts.read_only,
+        clock=monotonic,
+        notifications=policy.notifications,
+        operation_id=operation,
+    )
+    assert watchdog.snapshot().latched == ("clock_uncertain",)
+    result = run(reopened, rig.context(), tool.name)
+    assert result.error.code == "deadline_exhausted"
+    assert len(spy.calls) == len(rig.events("operation.dispatch_intent")) == 1
+    assert not monotonic.sleeps
+    assert rig.events("retry.reserved") == [reservation]
+    assert rig.ledger.replay(rig.run_id) == rig.ledger.state(rig.run_id)
 
 
 def test_rv09_permanent_and_never_replay_failures_neither_wait_nor_reserve(rig):

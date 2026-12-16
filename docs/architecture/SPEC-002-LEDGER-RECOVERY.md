@@ -310,8 +310,9 @@ question is asked again rather than answered with the previous reply.
 - A hold is keyed by the number of authorizations spent so far, so a replay is one incident
   and a hold after an authorized resume is another. A question asked again after an answer
   is a new request. Both leave the first occurrence's key unchanged.
-- A clarified agent invocation keeps the active time its earlier questions used
-  (`execution.progress` now carries `task_id`); the wait for the answer costs none.
+- A clarified agent invocation keeps the cumulative active time from the last saved task
+  timers. Each earlier sample already includes prior invocations. Waiting for the answer
+  costs none.
   Limit: step and token budgets are still per invocation.
 
 ## Authorized lift of a pause (SPEC-002.8 VA-21, O-29)
@@ -342,11 +343,15 @@ a budget or interruption closed the attempt.
 
 A release is denied while any worker under the operation is alive or the adapter cannot verify
 its effect (`ToolEngine.release`), and the request is asked again. An idle quarantined operation may
-now be settled. `control.released` records the decision.
+now be settled. The release request binds the exact operation and quarantine receipt.
+`control.released` consumes that authority once in the ledger transaction. Restart restores
+quarantine from the ledger, while the current process tracks its worker handles. If a
+process exits before an interrupt finishes, recovery records a quarantine for the exact
+operation linked to its stop request. The same scoped release requires verified settlement
+and clears the related attempt hold.
 
-`ToolEngine.release` requires a consumed RELEASE_QUARANTINE decision that has released nothing.
 Limits: a diagnosis that exhausts its model retries, and a stuck model call, offer nothing and
-stay paused. Quarantine is process-local until SPEC-002.9.
+stay paused.
 
 ## Cancellation propagation (SPEC-002.8 VA-09)
 
@@ -421,6 +426,58 @@ Runtime recovery and dispatch hold a shared maintenance lock on the resolved
 database path. Recover and resume share the exclusive run lock. To roll back,
 stop the processes and restore the pre-upgrade SQLite backup, including the
 matching ledger and Saver state. Run reconciliation before effects resume.
+
+### Execution timers
+
+Agent invocations, individual model dispatches and tool operations commit
+`execution.timer_started` before dispatch and append linked observations of active time,
+inactivity, verified progress and the soft deadline decision. Model retries bind their timer to
+the retry reservation and keep the invocation's hard limit. Resume charges elapsed UTC time
+since the last observation, excluding overlapping committed quarantine and authorized human
+wait intervals once. Live execution also accounts for monotonic elapsed time. An older
+in-flight operation needs a native start fact to anchor its first timer. Missing or backwards
+clock evidence and expired deadlines block redispatch. A heartbeat establishes neither
+verified progress nor an effect's outcome.
+
+On restart, a committed containment request blocks its scope while its termination is
+unconfirmed. The run, ancestor specification and invocation scopes govern each handler.
+A held prerequisite blocks dependent dispatch and parent integration. A quarantine stays
+in force until the exact release is committed, including when a process exits during the
+stop or release.
+
+### Dispatch and retry recovery
+
+An allowed retry plan records its UTC eligibility time and the original delay.
+Recovery waits out the remaining delay and uses the reservation already recorded for
+that attempt. Backoff counts toward the hard deadline. The portion of downtime
+covered by the scheduled delay is excluded from inactivity.
+
+Tool dispatch commits `operation.dispatch_intent` with its logical attempt, timer,
+adapter version and any retry reservation or human authorization. If the intent
+transaction rolls back, a reserved retry can still claim its original attempt. Once
+the intent commits, recovery treats it as potentially executed. Each physical
+dispatch has a different identity which the tool adapter receives.
+
+At worker entry, model calls recheck the invocation and call timers and the
+invocation's current controls. Tool calls recheck their timer and current
+authority and read the claimed intent, durable controls and preceding settlement
+in one SQLite snapshot. This snapshot closes before the adapter runs. An expired
+negative proof at worker entry pauses the operation without invoking the handler.
+
+If the process exits after committing `retry.decided` while the operation is
+still running, recovery applies the recorded decision and verifies the previous
+effect where required. A classified failure that permits a retry must pass the
+reservation and backoff gate before a new attempt starts. The classification
+keeps the provider's valid Retry-After floor available even if the process exits
+after the retry reservation and before the plan commits. A classified terminal
+model error is restored without another provider call.
+
+`operation.settled` records the adapter's outcome against the exact dispatch.
+Recovery can finish a completed operation from its validated evidence even if the
+process exited before `tool.completed`. A new dispatch makes earlier negative
+settlement stale. If the current negative settlement has expired or the clock is
+uncertain, recovery rechecks the adapter or holds the operation. Unknown outcomes
+stay paused for reconciliation.
 
 ## Authorization gaps recorded at the SPEC-002.8 closeout
 
