@@ -38,6 +38,8 @@ MUTATIONS = {
     "deploy",
 }
 CHILD_TIMEOUT = 120
+# A SIGKILLed child would leave a truncated coverage data file behind.
+UNTRACED = {k: v for k, v in os.environ.items() if not k.startswith("COVERAGE_")}
 
 
 class DiskWorld(MockWorld):
@@ -147,6 +149,7 @@ def contender(directory: Path, action: str, target: str) -> None:
 def start(directory: Path, *arguments: str) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, __file__, str(directory), *arguments],
+        env=UNTRACED,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -174,6 +177,7 @@ def kill_at(directory: Path, point: str, target: str) -> None:
     """Start the child, wait for its barrier, then SIGKILL it."""
     process = subprocess.Popen(
         [sys.executable, __file__, str(directory), point, target],
+        env=UNTRACED,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

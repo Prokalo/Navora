@@ -12,6 +12,9 @@ import pytest
 
 import navora
 
+# Coverage must not trace the copied package: its report then finds no source.
+UNTRACED = {k: v for k, v in os.environ.items() if not k.startswith("COVERAGE_")}
+
 
 def demo(tmp_path, revocations: str | None):
     """The graph demo from a copy of the package, which like a wheel has no `config/`."""
@@ -34,7 +37,7 @@ def demo(tmp_path, revocations: str | None):
     return subprocess.run(
         [sys.executable, "-m", "navora.graph.demo", "--revocations", str(source)],
         cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(site)},
+        env={**UNTRACED, "PYTHONPATH": str(site)},
         capture_output=True,
         text=True,
         timeout=300,
