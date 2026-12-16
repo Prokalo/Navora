@@ -42,6 +42,18 @@ def test_transition_keys_with_numeric_components_preserve_identity(key):
     assert redact_text(f"{key} {token}") == f"{key} {REDACTED}"
 
 
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c",
+        "key=12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c",
+        '"id": "12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c"',
+    ],
+)
+def test_standalone_numeric_uuid4_credential_is_redacted(secret):
+    assert "4f8a2b3c" not in redact_text(secret)
+
+
 @pytest.fixture
 def intake():
     return SpecIntake(
