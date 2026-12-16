@@ -218,9 +218,14 @@ class SpecGraph:
             if attempt.attempt_id != latest.attempt_id:
                 authorization = latest.permit
             elif attempt.status == Status.FAILED:
-                if rework_key(attempt_id) not in run.reservations:
+                key = rework_key(attempt_id)
+                # A crash between a failed gate and its reservation still owes the charge.
+                if key not in run.reservations and (
+                    attempt.failure_stage == "technical"
+                    or self.s.retries.reserve(run_id, key, (spec_id,)) is None
+                ):
                     return {"outcome": self._failed(run_id, attempt)}
-                authorization = rework_key(attempt_id)
+                authorization = key
             elif attempt.status == Status.COMPLETED:
                 readiness = run.readiness[str(spec_id)]
                 if readiness.attempt_id != attempt_id:
