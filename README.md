@@ -17,7 +17,8 @@ make graphs                          # redraw docs/architecture/GRAPHS.md from t
 make graph-images                    # also write local PNGs to docs/architecture/graphs/ (git-ignored)
 ```
 
-Neither demo needs a provider, credentials or a network.
+Neither demo needs a provider, credentials or a network. The runtime turns LangSmith tracing
+off for its process, so `LANGSMITH_TRACING` in your environment sends nothing.
 
 ### Viewing the graphs
 
@@ -89,6 +90,10 @@ running work, which holds the affected run (`BLOCKED`, and a `run.held` notifica
 the file is missing or malformed, every tool call is denied. The file is
 the one in this source checkout, wherever the process starts; pass an absolute
 `Runtime(revocations=...)` to use another.
+
+An installed package ships no `config/` and no revocation file. Run it from a directory that
+holds your `config/`, and give the graph demo the owner's file:
+`python -m navora.graph.demo --revocations /absolute/path/revocations.yaml`.
 
 ### Answering a request
 

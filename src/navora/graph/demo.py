@@ -3,6 +3,7 @@
 Everything is mocked: no model provider, repository mutation, network or deployment.
 """
 
+from argparse import ArgumentParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -10,7 +11,7 @@ from uuid import uuid4
 from navora.contracts.monitor import project_tasks
 from navora.contracts.state import AcceptanceCriterion, Action, Requirement
 from navora.graph.mocks import MockModel, MockWorld
-from navora.graph.runtime import Runtime
+from navora.graph.runtime import OWNER_REVOCATIONS, Runtime
 from navora.human import HumanReply, MockTelegram
 from navora.policy import Policy, load_policy
 
@@ -40,7 +41,12 @@ def _demo_policy(config: Path) -> Policy:
     return Policy.model_validate(data)
 
 
-def run_demo(path: Path, *, config: Path = Path("config")) -> tuple[str, ...]:
+def run_demo(
+    path: Path,
+    *,
+    config: Path = Path("config"),
+    revocations: Path = OWNER_REVOCATIONS,
+) -> tuple[str, ...]:
     world = MockWorld(
         score=85,
         children=_CHILDREN,
@@ -66,6 +72,7 @@ def run_demo(path: Path, *, config: Path = Path("config")) -> tuple[str, ...]:
         model=MockModel(world),
         backend=world,
         transport=transport,
+        revocations=revocations,
     )
     world.bind(runtime.ledger)
     outcome = runtime.start(
@@ -87,6 +94,9 @@ def run_demo(path: Path, *, config: Path = Path("config")) -> tuple[str, ...]:
             ),
         )
     )
+    if outcome.pending is None:  # held, e.g. the revocation source denies every call
+        reason = outcome.error.message if outcome.error else "no decision to answer"
+        raise SystemExit(f"Run {outcome.status}: {reason}")
     lines = [f"Paused for a human: {outcome.pending.reason}"]
 
     state = runtime.ledger.state(outcome.run_id)
@@ -135,8 +145,16 @@ def run_demo(path: Path, *, config: Path = Path("config")) -> tuple[str, ...]:
 
 
 def main() -> None:
+    parser = ArgumentParser(description="Run the core graph demo offline.")
+    parser.add_argument(
+        "--revocations",
+        type=Path,
+        default=OWNER_REVOCATIONS,
+        help="absolute path to the owner's revocations.yaml (needed when installed)",
+    )
+    revocations = parser.parse_args().revocations
     with TemporaryDirectory(prefix="navora-graph-") as directory:
-        print("\n".join(run_demo(Path(directory))))
+        print("\n".join(run_demo(Path(directory), revocations=revocations)))
 
 
 if __name__ == "__main__":

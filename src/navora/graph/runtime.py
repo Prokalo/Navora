@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
+import langsmith
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
@@ -86,6 +87,8 @@ class Runtime:
         repository_ref: str = "repository:assigned",
         revocations: Path = OWNER_REVOCATIONS,
     ):
+        # Offline phase: an ambient LANGSMITH_TRACING would ship run state to a hosted service.
+        langsmith.configure(enabled=False)
         self.repository_ref = repository_ref
         if not Path(revocations).is_absolute():
             raise ConfigurationError("The revocation source must be an absolute path")
