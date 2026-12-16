@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID
 
+from langgraph._internal._constants import CONFIG_KEY_DURABILITY
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
@@ -437,7 +438,10 @@ class AgentGraph:
                 "output_tokens": 0,
                 "watchdog": self._watchdog(request),
             },
-            {"recursion_limit": 4 * self.policy.limits(request.role).max_steps + 10},
+            {
+                "recursion_limit": 4 * self.policy.limits(request.role).max_steps + 10,
+                "configurable": {CONFIG_KEY_DURABILITY: "async"},
+            },
         )
         accepted = self._accept(state.get("result"), request, channels["scope"])
         if isinstance(accepted, FailureIntent):

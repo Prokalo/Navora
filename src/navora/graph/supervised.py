@@ -202,16 +202,16 @@ def run_supervised[T](
 
     threading.Thread(target=work, daemon=True, name=f"supervised-{op}").start()
     try:
-        while (
-            True
-        ):  # the last pass also judges a result that arrives after a deadline or cancel
+        while True:
+            # A result arriving during these checks needs a final supervision pass.
+            worker_done = done.is_set()
             tick()
             if expired := TIMEOUTS & set(seen):
                 return enforce(Action.INTERRUPT, str(min(expired)), Outcome.TIMEOUT)
             if token.cancelled or cancelled():
                 reason = token.reason if token.cancelled else "run_cancelled"
                 return enforce(Action.CANCEL, reason, Outcome.CANCELLED)
-            if done.is_set():
+            if worker_done:
                 break
             done.wait(poll_seconds)
     finally:

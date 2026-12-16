@@ -158,6 +158,25 @@ def test_ec03_parent_token_cancellation_propagates_to_the_worker():
     assert tokens[0].cancelled and result.stopped_within_grace
 
 
+def test_ec03_cancellation_during_the_authority_check_discards_the_worker_result():
+    rig = Rig(grace=1)
+    rig.control.register("run", status=Status.RUNNING)
+
+    def work(ctx):
+        assert ctx.token.wait(WAIT)
+        return "late"
+
+    def authority_check():
+        rig.control.cancel_scope("run", "operator")
+        assert rig.control.terminator.stopped("op")
+        return False  # the separate authority check did not see the token change
+
+    result = rig.run(work, parent_scope="run", cancelled=authority_check)
+
+    assert result.outcome == Outcome.CANCELLED and result.value is None
+    assert result.reason == "operator" and result.stopped_within_grace
+
+
 def test_rv_a_base_exception_from_the_worker_is_reraised_unchanged():
     class Crash(BaseException):
         pass

@@ -135,6 +135,25 @@ class FlowTransition(StateChanged):
     lift_ref: NonEmptyString | None = None
 
 
+class GraphCheckpointPrepared(Record):
+    boundary_id: UUID4
+    thread_id: UUID4
+    namespace: Literal[""]
+    phase: Literal["preclassification", "classified"]
+    cursor: Budget
+    head_hash: Digest
+    channel_digest: Digest
+    snapshot_ref: EvidenceRef
+    parent_checkpoint_id: NonEmptyString | None
+    required_refs: tuple[EvidenceRef, ...] = ()
+    adopted: bool = False
+
+
+class GraphCheckpointLinked(Record):
+    boundary_id: UUID4
+    checkpoint_id: NonEmptyString
+
+
 class ChildInitialized(Record):
     spec: SpecState
     child: ChildSpec
@@ -564,7 +583,7 @@ class ReconciliationCompleted(Record):
 
 
 class ReconciliationBlockedFact(Record):
-    reason: Literal["checkpoint_ahead", "configuration"]
+    reason: Literal["checkpoint_ahead", "checkpoint_invalid", "configuration"]
 
 
 class ModelStep(Record):
@@ -694,6 +713,8 @@ _PAYLOAD_TYPES = {
     "human.rejected": HumanRejected,
     "human.invalidated": HumanInvalidated,
     "notification.requested": Notification,
+    "graph.checkpoint_prepared": GraphCheckpointPrepared,
+    "graph.checkpoint_linked": GraphCheckpointLinked,
     "tool.completed": ToolCompleted,
     "tool.access_denied": ToolAccessDenied,
     "foundation.checkpoint_accepted": FoundationCheckpointAccepted,
@@ -708,6 +729,7 @@ class EvidenceLink(Record):
         "agent_result",
         "attempt_input",
         "context_offload",
+        "graph_checkpoint",
         "model_result",
         "tool_arguments",
         "tool_result",
@@ -1250,6 +1272,37 @@ class CommittedEvent(Record):
                 or self.sequence_number == 1
             ):
                 raise ValueError("Notification must match its scope and trigger")
+        elif isinstance(self.payload, GraphCheckpointPrepared | GraphCheckpointLinked):
+            if (
+                self.key != str(self.payload.boundary_id)
+                or self.decision_id is not None
+                or not has_predecessor
+            ):
+                raise ValueError("Checkpoint receipt must match its boundary and cause")
+            if isinstance(self.payload, GraphCheckpointPrepared):
+                if (
+                    self.payload.thread_id != self.run_id
+                    or (self.spec_id is None)
+                    != (self.payload.phase == "preclassification")
+                    or self.payload.cursor >= self.sequence_number
+                    or self.evidence_refs
+                    != (
+                        EvidenceLink(
+                            kind="graph_checkpoint",
+                            ref=self.payload.snapshot_ref,
+                            producer_event_id=self.event_id,
+                        ),
+                    )
+                ):
+                    raise ValueError(
+                        "Checkpoint prepare must match its scoped snapshot"
+                    )
+            elif self.evidence_refs or self.payload.boundary_id != derive(
+                self.run_id, "graph_checkpoint", self.payload.checkpoint_id
+            ):
+                raise ValueError(
+                    "Checkpoint link must match the saved checkpoint identity"
+                )
         elif isinstance(self.payload, PlanAccepted | ChildInitialized):
             spec = (
                 self.payload.plan.spec_id

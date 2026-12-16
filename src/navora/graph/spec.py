@@ -7,6 +7,7 @@ graph resumes the same attempt instead of creating or paying for a new one.
 from typing import TypedDict
 from uuid import UUID
 
+from langgraph._internal._constants import CONFIG_KEY_DURABILITY
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
@@ -172,7 +173,10 @@ class SpecGraph:
                     else {}
                 ),
             },
-            {"recursion_limit": 200},
+            {
+                "recursion_limit": 200,
+                "configurable": {CONFIG_KEY_DURABILITY: "async"},
+            },
         )
         return self._handoff(run_id, spec_id, state["outcome"], state.get("request"))
 

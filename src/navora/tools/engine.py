@@ -49,6 +49,7 @@ from navora.graph.attempts import (
 from navora.graph.retry import RecoveryEvidence, RecoveryOutcome, RetryEngine
 from navora.graph.supervised import Context, Outcome, run_supervised, thread_control
 from navora.identifiers import derive
+from navora.ledger.locks import maintenance_lock
 from navora.ledger.projection import BudgetExhausted, RunProjection
 from navora.ledger.redaction import REDACTED, redact
 from navora.ledger.store import (
@@ -349,15 +350,23 @@ class ToolEngine:
         if state.run is None:
             raise PersistenceFailure("Unknown run")
         operation_id = derive(context.run_id, "tool", operation_key)
-        if state.config_version is None or (
+        denial = None
+        if state.preclassification is not None:
+            denial = _deny(
+                "classification_required",
+                "Tool dispatch requires a classified specification",
+            )
+        elif state.config_version is None or (
             self.bound and not self._matches_pin(context.run_id, state.config_version)
         ):  # decision 4: nothing recorded, nothing run
+            denial = _UNPINNED if state.config_version is None else _MISMATCHED
+        if denial is not None:
             return ToolResult(
                 operation_id=operation_id,
                 call_id=call.call_id,
                 name=call.name,
                 status=ToolStatus.DENIED,
-                error=_UNPINNED if state.config_version is None else _MISMATCHED,
+                error=denial,
             )
         with self._claim(operation_id) as held:
             if not held:
@@ -378,7 +387,7 @@ class ToolEngine:
     def _claim(self, operation_id: UUID) -> Iterator[bool]:
         """One executor per operation. The OS releases the lock if its process dies."""
         path = f"{self.ledger.path}.{operation_id}.lock"
-        with open(path, "a") as handle:
+        with maintenance_lock(self.ledger.path), open(path, "a") as handle:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 held = (

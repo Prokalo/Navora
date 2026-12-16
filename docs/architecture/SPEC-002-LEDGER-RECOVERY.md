@@ -33,9 +33,12 @@ apart: it verifies each log and does not write the state of one that fails.
 
 4. Start the host process and call `Runtime.recover()` as usual.
 
-Step 3 checks the hash chain and every committed evidence item of a run before it
-writes that run's state. Only the `projections` table changes. Events, evidence and
-LangGraph checkpoints are not modified. Running it again changes nothing.
+Step 3 checks the hash chain, committed evidence and the old projection against
+the verified prefix it claims. It records database schema version 1 and
+projection schema version 1, including the verified cursor and hashes, in one
+SQLite transaction. Events, evidence and LangGraph checkpoints retain their
+existing bytes. Running migration again preserves verified state. If a storage
+write fails, the version and all projection changes roll back.
 
 ## Projection rebuild checks
 
@@ -45,6 +48,11 @@ applying the event. Rebuild verifies the same history under the transaction that
 writes the replacement projection. If the stored projection cursor is ahead of
 the verified log, rebuild leaves it in place and reports a failure. Restore a
 trusted backup when events are missing.
+
+Recovery can rebuild a missing projection or a stale projection that matches a
+verified prefix. A divergent projection or unknown unversioned shape requires
+operator review. The migration understands the archived SPEC-002.1 format and
+the later unversioned projection format.
 
 ## If step 3 fails
 
@@ -382,6 +390,37 @@ scan logs the affected run and continues serving verified publications from
 other runs in the database.
 An adopted run's verified canonical checkpoint still reserves its identities
 when its archive is damaged. Independent checkpoints can continue to save.
+
+## SPEC-002.9 graph checkpoint recovery
+
+Runtime accepts and pins the intake before classification. An unclassified run
+has a typed preclassification projection and can record a human clarification
+or cancellation. Tool dispatch requires a classified specification.
+
+The master graph waits for each synchronous Saver write. The ledger commits
+the prepare first, the Saver commits the checkpoint, and the runtime reads
+that checkpoint back before committing the link. Prepare and link records bind
+the thread, namespace, safe state, ledger prefix and required evidence. The
+Saver persists only the validated scheduler and boundary metadata. On
+restart, an exact unlinked save is linked under the run lock. A missing linked
+save is restored from its verified snapshot evidence. Node results stored as
+pending writes are replayed through the ledger's settled receipts. Pending
+interrupts retain their scheduler identifiers and the exact recorded human
+request. The Saver discards task paths for these hints.
+
+Stop execution and back up the full SQLite database before migration. Run
+`rebuild_projections(ledger)` under its exclusive maintenance lock. For each
+still-active legacy run with a supported pending gate, call
+`runtime.adopt_legacy_checkpoint(run_id)` with the configured Runtime. Adoption
+reconstructs the pending approval or integration retry gate from verified
+ledger facts and saves a new linked checkpoint. The legacy Saver rows retain
+their original bytes. A legacy boundary without enough evidence stays blocked
+for operator review. Resume only after reconciliation verifies the checkpoint.
+
+Runtime recovery and dispatch hold a shared maintenance lock on the resolved
+database path. Recover and resume share the exclusive run lock. To roll back,
+stop the processes and restore the pre-upgrade SQLite backup, including the
+matching ledger and Saver state. Run reconciliation before effects resume.
 
 ## Authorization gaps recorded at the SPEC-002.8 closeout
 

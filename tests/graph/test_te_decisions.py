@@ -283,4 +283,6 @@ def test_repository_configuration_cannot_reshape_the_tag_list(rig, tmp_path):
 def test_no_operation_lock_outlives_its_operation(rig):
     spy = Spy()
     run(rig.engine(write_tool(spy)), rig.context())
-    assert list(rig.ledger.path.parent.glob("*.lock")) == []
+    assert {path.name for path in rig.ledger.path.parent.glob("*.lock")} == {
+        f"{rig.ledger.path.name}.maintenance.lock"
+    }

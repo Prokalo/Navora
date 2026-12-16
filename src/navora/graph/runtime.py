@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
-from langgraph.checkpoint.sqlite import SqliteSaver
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
 from navora.config import ConfigurationError
@@ -28,6 +28,7 @@ from navora.contracts.state import (
     Status,
 )
 from navora.graph.agent import AgentGraph
+from navora.graph.checkpoints import LedgerSaver
 from navora.graph.master import MasterGraph
 from navora.graph.models import ModelAdapter
 from navora.graph.recovery import ReconciliationReport, reconcile, run_lock, unsettled
@@ -35,6 +36,7 @@ from navora.graph.retry import RetryEngine
 from navora.graph.services import Services
 from navora.graph.workflow_tools import CURRENT, HISTORICAL, Backend, workflow_tools
 from navora.human import HumanGate, HumanReply, Notifier, Transport, incident
+from navora.ledger.locks import maintenance_lock
 from navora.ledger.projection import UnpinnedConfiguration
 from navora.ledger.store import Ledger, PersistenceFailure
 from navora.policy import Policy
@@ -98,7 +100,7 @@ class Runtime:
             backend,
             transport,
         )
-        self.checkpointer = self._saver(self.ledger.path)
+        self.checkpointer = self._saver(self.ledger)
         self.protected_paths, self.monotonic, self.sleep, self.crash = (
             protected_paths,
             monotonic,
@@ -107,11 +109,11 @@ class Runtime:
         )
 
     @staticmethod
-    def _saver(database: Path) -> SqliteSaver:
+    def _saver(ledger: Ledger) -> LedgerSaver:
         """Graph checkpoints live beside the ledger; they are continuation state, not truth."""
-        connection = sqlite3.connect(database, check_same_thread=False, timeout=10)
+        connection = sqlite3.connect(ledger.path, check_same_thread=False, timeout=10)
         connection.execute("PRAGMA synchronous=FULL")
-        saver = SqliteSaver(connection)
+        saver = LedgerSaver(connection, ledger)
         saver.setup()
         return saver
 
@@ -228,25 +230,29 @@ class Runtime:
         run_id = intake.identity.run_id
         # Building the registry first makes a bad tool selection fail before the run exists.
         registry = self.services(self.policy).engine.registry
-        self.ledger._accept_intake(
-            intake,
-            {
-                "version": self.policy.version,
-                "config": self.policy.model_dump(mode="json"),
-                "registry": registry.digest,
-                "tools": registry.pins,
-            },
-        )
+        with maintenance_lock(self.ledger.path):
+            self.ledger._accept_intake(
+                intake,
+                {
+                    "version": self.policy.version,
+                    "config": self.policy.model_dump(mode="json"),
+                    "registry": registry.digest,
+                    "tools": registry.pins,
+                },
+            )
         return run_id
 
     def start(self, intake: SpecIntake) -> RunOutcome:
         run_id = intake.identity.run_id
         with run_lock(self.ledger.path, run_id):
+            existing = self.ledger.head(run_id) != 0
             self.create(intake)
+            if existing:
+                return self._resume(run_id)
             return self._drive(run_id, {"run_id": str(run_id)})
 
     @staticmethod
-    def _config(run_id: UUID) -> dict:
+    def _config(run_id: UUID) -> RunnableConfig:
         return {"configurable": {"thread_id": str(run_id)}, "recursion_limit": 200}
 
     def graph(self, run_id: UUID) -> MasterGraph:
@@ -276,8 +282,12 @@ class Runtime:
     def _drive(self, run_id: UUID, value) -> RunOutcome:
         if refused := self._refused(run_id):
             return refused
+        if isinstance(value, dict):
+            value = {**value, "cursor": self.ledger.head(run_id)}
         try:
-            self.graph(run_id).graph.invoke(value, self._config(run_id))
+            self.graph(run_id).graph.invoke(
+                value, self._config(run_id), durability="sync"
+            )
         except ToolHold as held:
             self.run_services(run_id).notifier(
                 run_id=run_id,
@@ -318,6 +328,13 @@ class Runtime:
     def reconcile(self, run_id: UUID) -> ReconciliationReport:
         with run_lock(self.ledger.path, run_id):
             return self._reconcile_locked(run_id)
+
+    def adopt_legacy_checkpoint(self, run_id: UUID) -> None:
+        """Operator step after migrating a verified legacy run."""
+        with maintenance_lock(self.ledger.path, exclusive=True):
+            self.ledger.require_projection_provenance(run_id)
+            self.ledger.replay(run_id)
+            self.checkpointer.adopt_legacy(run_id)
 
     def _reconcile_locked(self, run_id: UUID) -> ReconciliationReport:
         self._require_pinned(run_id)  # reconciliation records events

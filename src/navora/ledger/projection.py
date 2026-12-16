@@ -32,7 +32,7 @@ from navora.contracts.execution import (
     Trigger,
     authorize_transition,
 )
-from navora.contracts.intake import LegacyIntake, SpecIntake
+from navora.contracts.intake import LegacyIntake, PreClassificationState, SpecIntake
 from navora.contracts.persistence import Checkpoint, CheckpointLink
 from navora.contracts.state import (
     TERMINAL,
@@ -122,6 +122,7 @@ class RunProjection(BaseModel):
     )
     run: RunState | None = None
     intake: SpecIntake | LegacyIntake | None = None
+    preclassification: PreClassificationState | None = None
     config_version: str | None = None
     config: dict[str, JsonValue] | None = None
     specs: dict[str, SpecState] = Field(default_factory=dict)
@@ -255,6 +256,29 @@ def apply(state: RunProjection, event: LedgerEvent) -> RunProjection:
     next_state.run = evolve(
         next_state.run, updated_at=max(next_state.run.updated_at, event.timestamp)
     )
+    if next_state.preclassification is not None:
+        if next_state.specs:
+            next_state.preclassification = None
+        else:
+            latest = next(
+                (
+                    decision
+                    for decision in reversed(next_state.decisions.values())
+                    if decision.decision_type == DecisionType.INPUT
+                ),
+                None,
+            )
+            next_state.preclassification = evolve(
+                next_state.preclassification,
+                run=next_state.run,
+                question=(
+                    latest.reason
+                    if latest is not None
+                    and latest.status == DecisionStatus.PENDING
+                    and next_state.run.status in {Status.PAUSED, Status.WAITING}
+                    else None
+                ),
+            )
     return next_state
 
 
@@ -280,6 +304,13 @@ def _run_created(state, event, data):
         created_at=event.timestamp,
         updated_at=event.timestamp,
     )
+    if (
+        isinstance(state.intake, SpecIntake)
+        and event.config_version == state.intake.config_ref
+    ):
+        state.preclassification = PreClassificationState(
+            intake=state.intake, run=state.run
+        )
 
 
 @on("run.transitioned")
@@ -999,6 +1030,8 @@ def _notification_outcome(state, event, data):
     "plan.accepted",
     "error.detected",
     "model.failed",
+    "graph.checkpoint_prepared",
+    "graph.checkpoint_linked",
     "human.rejected",
     "integration.started",
     "integration.failed",

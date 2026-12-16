@@ -372,13 +372,16 @@ def test_the_snapshot_store_refuses_events_it_cannot_scope(tmp_path):
     assert store.events(checkpoint.run.run_id) == ()
 
 
-def test_a_projection_from_another_schema_blocks_until_rebuilt(ledger, run_id):
-    expected = ledger.state(run_id)
+def test_an_unrecognized_projection_cannot_be_rebuilt(ledger, run_id):
+    unrecognized = json.dumps({"cursor": 1, "unknown": True})
     with sqlite3.connect(ledger.path) as db:
         db.execute(
             "UPDATE projections SET state=?",
-            (json.dumps({"cursor": 1, "unknown": True}),),
+            (unrecognized,),
         )
     with pytest.raises(IntegrityFailure, match="rebuild"):
         ledger.state(run_id)
-    assert ledger.rebuild(run_id) == expected == ledger.state(run_id)
+    with pytest.raises(IntegrityFailure, match="unsupported schema"):
+        ledger.rebuild(run_id)
+    with sqlite3.connect(ledger.path) as db:
+        assert db.execute("SELECT state FROM projections").fetchone() == (unrecognized,)

@@ -110,6 +110,81 @@ def test_rebuilding_rewrites_only_derived_state_and_is_repeatable(old):
     assert stored(old) == after
 
 
+def test_ps11_legacy_saver_needs_explicit_adoption_and_keeps_its_original_bytes(old):
+    runtime = old.runtime
+    ledger = runtime.ledger
+    run_id = RUNS["awaiting_approval"]
+    rebuild_projections(ledger)
+    with sqlite3.connect(ledger.path) as db:
+        original = db.execute(
+            "SELECT * FROM checkpoints WHERE thread_id=? ORDER BY checkpoint_id",
+            (str(run_id),),
+        ).fetchall()
+    with pytest.raises(ReconciliationBlocked, match="committed prepare"):
+        runtime.resume(run_id)
+    assert not old.world.performed
+    runtime.adopt_legacy_checkpoint(run_id)
+    with sqlite3.connect(ledger.path) as db:
+        current = db.execute(
+            "SELECT * FROM checkpoints WHERE thread_id=? ORDER BY checkpoint_id",
+            (str(run_id),),
+        ).fetchall()
+    assert current[:-1] == original
+    cursor = ledger.head(run_id)
+    runtime.adopt_legacy_checkpoint(run_id)
+    assert ledger.head(run_id) == cursor
+    waiting = runtime.resume(run_id)
+    assert waiting.status == Status.WAITING and waiting.pending.type == "APPROVAL"
+    assert not old.world.performed
+
+
+@pytest.mark.parametrize(
+    ("run", "change", "message"),
+    (
+        ("awaiting_approval", {"cursor": 99999}, "no verified ledger prefix"),
+        (
+            "awaiting_approval",
+            {"candidate": "wrong-commit"},
+            "no matching delivery approval",
+        ),
+        ("awaiting_approval", {"next": "merge"}, "no supported recovery boundary"),
+        ("exhausted_child", {"gate.kind": "unknown"}, "no supported retry gate"),
+        (
+            "exhausted_child",
+            {"gate.round_key": "integration:missing"},
+            "no recorded retry diagnosis",
+        ),
+        ("exhausted_child", {"gate.scopes": []}, "retry gate disagrees"),
+    ),
+)
+def test_ps11_legacy_adoption_refuses_a_boundary_without_ledger_proof(
+    old, run, change, message
+):
+    runtime = old.runtime
+    ledger = runtime.ledger
+    run_id = RUNS[run]
+    rebuild_projections(ledger)
+    saver = runtime.checkpointer
+    found = saver.get_tuple(runtime._config(run_id))
+    channels = found.checkpoint["channel_values"]
+    for key, value in change.items():
+        field, _, child = key.partition(".")
+        if child:
+            channels[field][child] = value
+        else:
+            channels[field] = value
+    serialization, raw = saver.serde.dumps_typed(found.checkpoint)
+    with sqlite3.connect(ledger.path) as db:
+        db.execute(
+            "UPDATE checkpoints SET type=?, checkpoint=? WHERE checkpoint_id=?",
+            (serialization, raw, found.checkpoint["id"]),
+        )
+    before = stored(old)
+    with pytest.raises(IntegrityFailure, match=message):
+        runtime.adopt_legacy_checkpoint(run_id)
+    assert stored(old) == before and not old.world.performed
+
+
 def projections(factory):
     return {row[0]: row for row in stored(factory)["projections"]}
 
@@ -154,6 +229,8 @@ def halt_codes(factory, run):
 
 def recovered(old):
     rebuild_projections(old.runtime.ledger)
+    for run_id in RUNS.values():
+        old.runtime.adopt_legacy_checkpoint(run_id)
     return {item.run_id: item for item in old.runtime.recover()}
 
 
@@ -194,6 +271,7 @@ def test_a_dependent_left_ready_by_the_old_rules_is_marked_stale(old):
     assert old.runtime.ledger.state(run_id).ready(
         spec(old, "stale_dependent", "ui").spec_id
     )  # as written
+    old.runtime.adopt_legacy_checkpoint(run_id)
     waiting = old.runtime.resume(
         run_id
     )  # the first new event applies the current rules

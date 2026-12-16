@@ -47,6 +47,8 @@ from navora.contracts.committed_events import (
     EvidenceLink,
     ExhaustedBudget,
     FlowTransition,
+    GraphCheckpointLinked,
+    GraphCheckpointPrepared,
     HumanConsumed,
     HumanDecided,
     HumanInvalidated,
@@ -128,6 +130,7 @@ from navora.contracts.state import (
 from navora.control import Action as ControlAction
 from navora.identifiers import derive
 from navora.ledger.authority import authorize, authorize_lifecycle, pending_decision
+from navora.ledger.migration import format_v1_projection
 from navora.ledger.projection import (
     RULES_VERSION,
     LedgerEvent,
@@ -153,6 +156,10 @@ CREATE TABLE IF NOT EXISTS event_log (
 );
 CREATE TABLE IF NOT EXISTS evidence (ref TEXT PRIMARY KEY, content TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projections (run_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL, state TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS projection_metadata (
+    run_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, cursor INTEGER NOT NULL,
+    head_hash TEXT NOT NULL, state_hash TEXT NOT NULL, outcome TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ledger_outbox (
     publication_id TEXT NOT NULL, destination TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0, acknowledged INTEGER NOT NULL DEFAULT 0,
@@ -165,6 +172,8 @@ CREATE TRIGGER IF NOT EXISTS event_log_no_delete BEFORE DELETE ON event_log
 CREATE TRIGGER IF NOT EXISTS evidence_no_update BEFORE UPDATE ON evidence
     BEGIN SELECT RAISE(ABORT, 'evidence is immutable'); END;
 """
+PROJECTION_SCHEMA_VERSION = 1
+DATABASE_SCHEMA_VERSION = 1
 
 
 class PersistenceFailure(RuntimeError):
@@ -208,9 +217,12 @@ class RunCreatedPayload(Record):
 
 class Ledger:
     def __init__(self, path: Path, *, clock: Clock = lambda: datetime.now(UTC)):
-        self.path = Path(path)
+        self.path = Path(path).resolve()
         self.clock = clock
         with self._connect() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version not in {0, DATABASE_SCHEMA_VERSION}:
+                raise IntegrityFailure("Database schema version is unsupported")
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
 
@@ -1145,6 +1157,101 @@ class Ledger:
                 typed_payload=payload,
             )
 
+    def _prepare_graph_checkpoint(
+        self,
+        run_id: UUID,
+        cursor: int,
+        checkpoint_id: str,
+        parent: str | None,
+        snapshot: dict,
+        required_refs: tuple[str, ...],
+        *,
+        adopted: bool = False,
+    ) -> GraphCheckpointPrepared:
+        with self._connect(write=True) as db:
+            state = self._projection(db, run_id)
+            assert state.run is not None
+            row = db.execute(
+                "SELECT event FROM event_log WHERE run_id=? AND sequence=?",
+                (str(run_id), cursor),
+            ).fetchone()
+            if row is None:
+                raise IntegrityFailure("Checkpoint represents a missing ledger prefix")
+            prefix = decode_ledger_event(row[0])
+            root = state.run.root_spec_id
+            classified = db.execute(
+                "SELECT 1 FROM event_log WHERE run_id=? AND sequence<=? "
+                "AND COALESCE(json_extract(event, '$.event_type'), "
+                "json_extract(event, '$.type')) IN ('intake.classified', 'spec.initialized') "
+                "AND COALESCE(json_extract(event, '$.spec_id'), "
+                "json_extract(event, '$.data.spec.spec_id'))=?",
+                (str(run_id), cursor, str(root)),
+            ).fetchone()
+            for ref in required_refs:
+                self._read_evidence(db, ref)
+            payload = GraphCheckpointPrepared(
+                boundary_id=derive(run_id, "graph_checkpoint", checkpoint_id),
+                thread_id=run_id,
+                namespace="",
+                phase="classified" if classified else "preclassification",
+                cursor=cursor,
+                head_hash=prefix.hash,
+                channel_digest=sha256(
+                    canonical(snapshot["checkpoint"]["channel_values"]).encode()
+                ).hexdigest(),
+                snapshot_ref=evidence_ref(snapshot),
+                parent_checkpoint_id=parent,
+                required_refs=required_refs,
+                adopted=adopted,
+            )
+            self._append(
+                db,
+                run_id,
+                "graph.checkpoint_prepared",
+                str(payload.boundary_id),
+                payload.model_dump(mode="json"),
+                spec_id=root if classified else None,
+                causation_id=prefix.event_id,
+                evidence=(snapshot,),
+                typed_payload=payload,
+            )
+        return payload
+
+    def _link_graph_checkpoint(
+        self, run_id: UUID, payload: GraphCheckpointLinked
+    ) -> None:
+        key = str(payload.boundary_id)
+        with self._connect(write=True) as db:
+            row = self._find_row(db, run_id, "graph.checkpoint_prepared", key)
+            if row is None:
+                raise IntegrityFailure("Checkpoint has no committed prepare")
+            prepared = decode_ledger_event(row[0])
+            self._append(
+                db,
+                run_id,
+                "graph.checkpoint_linked",
+                key,
+                payload.model_dump(mode="json"),
+                spec_id=prepared.spec_id,
+                causation_id=prepared.event_id,
+                typed_payload=payload,
+            )
+
+    def _last_graph_checkpoint(self, run_id: UUID) -> GraphCheckpointLinked | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT event FROM event_log WHERE run_id=? AND "
+                "json_extract(event, '$.event_type')='graph.checkpoint_linked' "
+                "ORDER BY sequence DESC LIMIT 1",
+                (str(run_id),),
+            ).fetchone()
+        if row is None:
+            return None
+        event = decode_ledger_event(row[0])
+        assert isinstance(event, CommittedEvent)
+        assert isinstance(event.payload, GraphCheckpointLinked)
+        return event.payload
+
     def _record_classification(
         self,
         run_id: UUID,
@@ -1459,7 +1566,7 @@ class Ledger:
                     f"{event_type} {key} already recorded with different content"
                 )
             return existing
-        state = self._projection(db, run_id)
+        state = self._projection(db, run_id, for_write=True)
         if event_type == "error.detected" and state.config_version is not None:
             if not isinstance(typed_payload, ErrorDetected):
                 raise ValueError("Errors require a typed workflow fact")
@@ -1842,6 +1949,18 @@ class Ledger:
         elif typed_payload is not None:
             assert state.run is not None and previous is not None
             is_pin = isinstance(typed_payload, ConfigurationPinned)
+            if isinstance(typed_payload, GraphCheckpointPrepared):
+                if refs != (typed_payload.snapshot_ref,):
+                    raise IntegrityFailure(
+                        "Checkpoint snapshot differs from its committed reference"
+                    )
+                reused_evidence = (
+                    EvidenceLink(
+                        kind="graph_checkpoint",
+                        ref=typed_payload.snapshot_ref,
+                        producer_event_id=event_id,
+                    ),
+                )
             committed = CommittedEvent.seal(
                 event_type=event_type,
                 sequence_number=event.sequence,
@@ -3149,27 +3268,82 @@ class Ledger:
         return sha256(canonical(payload).encode()).hexdigest()
 
     @staticmethod
-    def _projection(db: sqlite3.Connection, run_id: UUID) -> RunProjection:
+    def _projection(
+        db: sqlite3.Connection, run_id: UUID, *, for_write: bool = False
+    ) -> RunProjection:
         row = db.execute(
-            "SELECT state FROM projections WHERE run_id=?", (str(run_id),)
+            "SELECT cursor, state FROM projections WHERE run_id=?", (str(run_id),)
         ).fetchone()
         try:
-            return RunProjection.model_validate_json(row[0]) if row else RunProjection()
+            state = (
+                RunProjection.model_validate_json(row[1]) if row else RunProjection()
+            )
         except ValidationError:
             # Written by another schema, or damaged. The log is the truth; `rebuild` is explicit.
             raise IntegrityFailure(
                 "Stored projection does not match this schema; rebuild it from the log"
             ) from None
+        if row is not None and for_write:
+            Ledger._verify_projection_metadata(db, run_id, row[0], row[1])
+        return state
+
+    @staticmethod
+    def _verify_projection_metadata(
+        db: sqlite3.Connection, run_id: UUID, cursor: int, raw: str
+    ) -> None:
+        metadata = db.execute(
+            "SELECT schema_version, cursor, head_hash, state_hash, outcome "
+            "FROM projection_metadata WHERE run_id=?",
+            (str(run_id),),
+        ).fetchone()
+        if metadata is None:
+            raise IntegrityFailure("The unversioned projection requires migration")
+        if metadata != (
+            PROJECTION_SCHEMA_VERSION,
+            cursor,
+            Ledger._prefix_hash(db, run_id, cursor),
+            sha256(raw.encode()).hexdigest(),
+            "verified",
+        ):
+            raise IntegrityFailure("Projection provenance disagrees with the ledger")
+
+    @staticmethod
+    def _prefix_hash(db: sqlite3.Connection, run_id: UUID, cursor: int) -> str:
+        if cursor == 0:
+            return ""
+        row = db.execute(
+            "SELECT json_extract(event, '$.hash') FROM event_log WHERE run_id=? AND sequence=?",
+            (str(run_id), cursor),
+        ).fetchone()
+        if row is None:
+            raise IntegrityFailure("Projection is ahead of the event log")
+        return row[0]
 
     @staticmethod
     def _store_projection(
         db: sqlite3.Connection, run_id: UUID, state: RunProjection
     ) -> None:
+        raw = state.model_dump_json()
         db.execute(
             "INSERT INTO projections VALUES (?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET "
             "cursor=excluded.cursor, state=excluded.state",
-            (str(run_id), state.cursor, state.model_dump_json()),
+            (str(run_id), state.cursor, raw),
         )
+        db.execute(
+            "INSERT INTO projection_metadata VALUES (?, ?, ?, ?, ?, 'verified') "
+            "ON CONFLICT(run_id) DO UPDATE SET schema_version=excluded.schema_version, "
+            "cursor=excluded.cursor, head_hash=excluded.head_hash, state_hash=excluded.state_hash, "
+            "outcome=excluded.outcome",
+            (
+                str(run_id),
+                PROJECTION_SCHEMA_VERSION,
+                state.cursor,
+                Ledger._prefix_hash(db, run_id, state.cursor),
+                sha256(raw.encode()).hexdigest(),
+            ),
+        )
+        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            db.execute(f"PRAGMA user_version={DATABASE_SCHEMA_VERSION}")
 
     def state(self, run_id: UUID) -> RunProjection:
         with self._connect() as db:
@@ -3245,10 +3419,13 @@ class Ledger:
             db.execute("BEGIN")
             return self._replay(db, run_id)
 
-    def _replay(self, db: sqlite3.Connection, run_id: UUID) -> RunProjection:
+    def _replay(
+        self, db: sqlite3.Connection, run_id: UUID, *, through: int | None = None
+    ) -> RunProjection:
         rows = db.execute(
-            "SELECT sequence, event_id, event FROM event_log WHERE run_id=? ORDER BY sequence",
-            (str(run_id),),
+            "SELECT sequence, event_id, event FROM event_log WHERE run_id=? "
+            "AND sequence <= COALESCE(?, sequence) ORDER BY sequence",
+            (str(run_id), through),
         )
         state, previous_hash = RunProjection(), ""
         seen: dict[UUID, LedgerEvent] = {}
@@ -3319,23 +3496,100 @@ class Ledger:
 
     def rebuild(self, run_id: UUID) -> RunProjection:
         with self._connect(write=True) as db:
-            state = self._replay(db, run_id)
+            return self._rebuild(db, run_id)
+
+    def _migrate_projections(
+        self, run_ids: tuple[UUID, ...]
+    ) -> tuple[tuple[UUID, ...], dict[UUID, str]]:
+        migrated, failed = [], {}
+        with self._connect(write=True) as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version not in {0, DATABASE_SCHEMA_VERSION}:
+                raise IntegrityFailure("Database schema version is unsupported")
+            for run_id in run_ids:
+                try:
+                    self._rebuild(db, run_id)
+                except IntegrityFailure as error:
+                    failed[run_id] = str(error)
+                    db.execute(
+                        "INSERT INTO projection_metadata VALUES (?, ?, 0, '', '', 'blocked') "
+                        "ON CONFLICT(run_id) DO UPDATE SET outcome='blocked'",
+                        (str(run_id), PROJECTION_SCHEMA_VERSION),
+                    )
+                else:
+                    migrated.append(run_id)
+            db.execute(f"PRAGMA user_version={DATABASE_SCHEMA_VERSION}")
+        return tuple(migrated), failed
+
+    def _rebuild(self, db: sqlite3.Connection, run_id: UUID) -> RunProjection:
+        state = self._replay(db, run_id)
+        stored = db.execute(
+            "SELECT cursor, state FROM projections WHERE run_id=?", (str(run_id),)
+        ).fetchone()
+        if stored is not None:
+            cursor, raw = stored
+            if cursor > state.cursor:
+                raise IntegrityFailure("Stored projection is ahead of the event log")
+            prefix = (
+                state
+                if cursor == state.cursor
+                else self._replay(db, run_id, through=cursor)
+            )
+            version = db.execute(
+                "SELECT schema_version, outcome FROM projection_metadata WHERE run_id=?",
+                (str(run_id),),
+            ).fetchone()
+            if version is None or version[1] == "blocked":
+                self._verify_unversioned_projection(raw, prefix)
+            else:
+                try:
+                    projected = RunProjection.model_validate_json(raw)
+                except ValidationError:
+                    raise IntegrityFailure(
+                        "Stored projection has an unsupported schema"
+                    ) from None
+                if projected != prefix:
+                    raise IntegrityFailure(
+                        "Stored projection conflicts with the event log"
+                    )
+                self._verify_projection_metadata(db, run_id, cursor, raw)
+                if prefix is state:
+                    return state
+        self._store_projection(db, run_id, state)
+        return state
+
+    @staticmethod
+    def _verify_unversioned_projection(raw: str, prefix: RunProjection) -> None:
+        try:
+            original = json.loads(raw)
+        except ValueError:
+            raise IntegrityFailure("Unversioned projection is unreadable") from None
+        if not isinstance(original, dict):
+            raise IntegrityFailure("Unversioned projection has an unsupported shape")
+        if prefix.rules_version == 1 and "rules_version" not in original:
+            expected = format_v1_projection(prefix.model_dump(mode="json"))
+            if original == expected:
+                return
+        else:
+            try:
+                projected = RunProjection.model_validate(original)
+            except ValidationError:
+                raise IntegrityFailure(
+                    "Unversioned projection has an unsupported shape"
+                ) from None
+            if "preclassification" not in original:
+                projected.preclassification = prefix.preclassification
+            if projected == prefix:
+                return
+        raise IntegrityFailure(
+            "Unversioned projection conflicts with the verified prefix"
+        )
+
+    def require_projection_provenance(self, run_id: UUID) -> None:
+        with self._connect() as db:
+            db.execute("BEGIN")
             stored = db.execute(
                 "SELECT cursor, state FROM projections WHERE run_id=?", (str(run_id),)
             ).fetchone()
-            if stored is not None and stored[0] > state.cursor:
-                raise IntegrityFailure("Stored projection is ahead of the event log")
-            if stored is not None and stored[0] == state.cursor:
-                try:
-                    projected = RunProjection.model_validate_json(stored[1])
-                except ValidationError:
-                    # Explicit rebuild still supports older, unversioned projection schemas.
-                    pass
-                else:
-                    if projected != state:
-                        raise IntegrityFailure(
-                            "Stored projection conflicts with the event log"
-                        )
-                    return state
-            self._store_projection(db, run_id, state)
-        return state
+            if stored is not None:
+                self._verify_projection_metadata(db, run_id, *stored)
