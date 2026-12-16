@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 # What `Ledger.record` accepts when a recorded fact is offered again as the very next one.
-# Each of these is re-validated against history inside the writer transaction; every other
-# family needs a private writer. A new entry here widens what a direct caller can write.
+# It checks shape, scope, predecessor and budget, not who wrote it (trusted process);
+# every other family needs a private writer. A new entry here widens a direct caller.
 PUBLICLY_WRITABLE = frozenset(
     [
         "agent.completed",

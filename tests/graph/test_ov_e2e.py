@@ -5,6 +5,7 @@ import threading
 import factory as offline
 import pytest
 from factory import THREE, Factory
+from int_executor_support import Clock
 from test_rx_agent_supervision import GRACE, final
 
 from navora.contracts.state import Status
@@ -67,21 +68,22 @@ def test_ov07_a_quarantined_agent_step_stays_held_across_a_restart(
     """Recovery inside an agent step is unsupported: the run holds, it never re-runs."""
     data = offline.policy().model_dump()
     data["tools"]["timeouts"]["model_inference"] = {
-        "inactivity_seconds": 0.05,
-        "absolute_seconds": 0.1,
+        "inactivity_seconds": 0.5,
+        "absolute_seconds": 1.0,
     }
     data["factory"]["execution_control"] = {"cancellation_grace_seconds": GRACE}
     quick = Policy.model_validate(data)
     monkeypatch.setattr(offline, "policy", lambda: quick)
-    gate, calls = threading.Event(), []
+    gate, calls, clock = threading.Event(), [], Clock()
 
     def stuck(self, request):
         calls.append(request.role)
-        gate.wait(5)
+        clock.now += 10  # past the deadline, only once the call has been entered
+        gate.wait(30)
         return final()
 
     monkeypatch.setattr(offline.MockModel, "complete", stuck)
-    factory = offline.Factory(tmp_path)
+    factory = offline.Factory(tmp_path, monotonic=clock)
     held = factory.start()
     assert held.status == Status.PAUSED and len(calls) == 1
     gate.set()
