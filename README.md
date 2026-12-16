@@ -121,7 +121,8 @@ Still mocked or deferred: real models and SDK sandbox (phase 03), complexity sco
 real Telegram (07). A handler that ignores cancellation is quarantined. Terminating its
 thread requires the isolated process planned for phase 03.
 
-SPEC-002.9 restores scoped quarantine and attempt timers from the ledger after restart.
+SPEC-002.9 restores scoped quarantine and attempt timers from the ledger after restart
+([closeout](docs/architecture/SPEC-002.9-CLOSEOUT.md)).
 An authorized release requires verified settlement and stopped workers. Recovery uses
 durable dispatch intents to reconcile interrupted effects with their adapters. It reuses
 verified results and pauses when the outcome remains unknown. Retries retain their
