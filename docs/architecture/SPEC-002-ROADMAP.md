@@ -1,9 +1,10 @@
 # SPEC-002 roadmap: specification against repository
 
-The SPEC-002 documents describe implementation as pending. In fact subphases 02.2 to
-02.10 were merged (pull request #3) from the parent specification before any detailed
-sub-specification existed. This page reconciles the two. The specification documents
-live in `specs/`, which is not version controlled.
+Subphases 02.2 to 02.10 were first merged (pull request #3) from the parent specification,
+before any detailed sub-specification existed, and were then redone or audited one by one.
+This page reconciles the two. The specification documents live in `specs/`, which is not
+version controlled. Current dispositions of every open item are in the
+[SPEC-002.10 register](SPEC-002.10-ACCEPTANCE-MATRIX.md#ov05-disposition-register).
 
 ## Standing of each subphase
 
@@ -13,12 +14,12 @@ live in `specs/`, which is not version controlled.
 | 02.2 | State, intake, attempts, errors, diagnostic and event contracts | `contracts/`, `graph/channels.py`, `graph/handoffs.py` | **Closed** against SPEC-002.2, with the deferrals below |
 | 02.3 | Typed tools, registry, validated config | `tools/contracts.py`, `policy.py`, `config/` | **Audited** against SPEC-002.3 revision 1.1, with the deviations below |
 | 02.4 | Executor, permissions, reference tool, mocks | `tools/engine.py`, `tools/git_tags.py` | **Closed** against SPEC-002.4 revision 1.0 on 2026-12-09, with the deferrals below ([closeout](SPEC-002.4-CLOSEOUT.md)) |
-| 02.5 | Agent graph, context builder, budgets, alerts | `graph/agent.py`, `context/` | Implemented early; does not use the 02.2 contracts |
+| 02.5 | Agent graph, context builder, budgets, alerts | `graph/agent.py`, `context/` | Implemented against SPEC-002.5 ([closeout](SPEC-002.5-CLOSEOUT.md)) |
 | 02.6 | Master, spec and diagnostic routing; integration mocks | `graph/master.py`, `spec.py`, `diagnostic.py`, `graph/evidence_index.py` | **Complete offline** against SPEC-002.6, owner-approved 2026-12-11; frozen matrix in [SPEC-002.6-ACCEPTANCE-MATRIX.md](SPEC-002.6-ACCEPTANCE-MATRIX.md), open items below ([closeout](SPEC-002.6-CLOSEOUT.md)) |
 | 02.7 | Retries, reservations, watchdogs | `graph/retry.py`, `graph/attempts.py`, `graph/supervised.py`, `backoff.py`, `watchdog.py`, `control.py`, `tools/engine.py` | **Complete offline** against SPEC-002.7, owner-approved 2026-12-12; evidence, decision map and deferrals in the [closeout](SPEC-002.7-CLOSEOUT.md) and [decision map](SPEC-002.7-DECISION-MAP.md) |
 | 02.8 | Human gate, mock Telegram, resume | `human.py` | Implemented offline with mocks; limits in [ledger recovery](SPEC-002-LEDGER-RECOVERY.md) |
-| 02.9 | Event sourcing, projections, checkpoints, reconciliation | `ledger/`, `graph/recovery.py`, `graph/runtime.py`, `contracts/committed_events.py` | **Complete offline** against SPEC-002.9 (PS01 to PS28); owner approval pending; evidence and limits in the [closeout](SPEC-002.9-CLOSEOUT.md) |
-| 02.10 | Offline validation and regressions | `tests/`, demos | Passing, but must be repeated once 02.3–02.9 are closed |
+| 02.9 | Event sourcing, projections, checkpoints, reconciliation | `ledger/`, `graph/recovery.py`, `graph/runtime.py`, `contracts/committed_events.py` | **Complete offline** against SPEC-002.9 (PS01 to PS28), merged as PR #21; evidence and limits in the [closeout](SPEC-002.9-CLOSEOUT.md) |
+| 02.10 | Offline validation and regressions | `tests/`, demos | **Complete offline**, owner-approved 2026-12-17; limits and deferrals in the [closeout](SPEC-002.10-CLOSEOUT.md) |
 
 "Implemented early" is not a claim of compliance. Passing tests with mocks do not
 show production readiness.
@@ -84,9 +85,9 @@ requirement, not a risk accepted.
 
 | Validation | What it must show | Resolve by |
 |---|---|---|
-| Linux (case-sensitive filesystem) | Suite and demos pass; path protection, `flock` locks and the `/usr/bin/git` lookup behave | 02.10 revalidation, and before any non-macOS use |
-| Installed wheel | The package runs outside the checkout. Today `OWNER_REVOCATIONS` is absent there and every call is denied, so a supported way to point at the owner's file is needed | 02.10 revalidation, and before any packaged use |
-| Real `SIGKILL` recovery | Kill the process during a dispatch and between ledger writes; resume verifies the effect once and the operation lock is released | 02.10 revalidation, and mandatory before phase 06 |
+| Linux (case-sensitive filesystem) | Suite and demos pass; path protection, `flock` locks and the `/usr/bin/git` lookup behave | Done in 02.10 (aarch64 container) |
+| Installed wheel | The package runs outside the checkout, with the owner's revocation file passed explicitly | Done in 02.10 |
+| Real `SIGKILL` recovery | Kill the process during a dispatch and between ledger writes; resume verifies the effect once and the operation lock is released | Done in 02.10 |
 
 ### 02.5 Agent execution graph
 
@@ -103,14 +104,14 @@ Status after SPEC-002.6 (details and tests in the [closeout](SPEC-002.6-CLOSEOUT
 | ID | Status | Obligation |
 |---|---|---|
 | O-07 | Closed | `_decompose` validates the plan with `normalize_plan`; the mock planner emits coverage keys and child criteria. |
-| O-08 | Partly closed | Master status and stage moves use `validate_transition` and `validate_stage` (with `Cause.APPROVAL_RENEWAL`, `RUNTIME_RECOVERY`, `FAIL_CLOSED`). Moves made by `spec.py` and `diagnostic.py` still bypass `validate_transition`. |
+| O-08 | Closed (02.10) | Every Spec and Master move goes through `Services.move`, which requires a cause. |
 | O-09 | Closed | Test evidence comes from the runner report under the pinned test policy (`LedgerEvidenceIndex`, `run_tests` 1.1.0); review evidence only from a recorded independent Reviewer result. |
 | O-10 | Closed | Readiness is granted only through `validate_readiness`, including revalidation and crash recovery. |
 | O-11 | Closed | `IntegrationAttemptState` is a separate lineage with a pinned base commit; checkpoints record `attempt_id` and `predecessor_ref`. The parent's readiness is a gate result, not a ledger record. |
 | O-12 | Closed | Delivery is gated by `check_integration` and `check_delivery`, and re-checked before merge and deploy. |
 | O-13 | Closed | `SpecExecutionRequest` is the input of each attempt, `accept_spec_result` validates the result before Master advances, and `SpecExecutionState` and `MasterGraphState` are validated at entry and re-entry. |
 | O-14 | Closed with a limit | `DiagnosticRequest`, `DiagnosticRound`, `DiagnosticGraphState` and `accept_diagnostic_result` are in the running path, and cached reports are re-checked. Rounds are kept with the verdict, not as their own ledger events, and `RetryBudgetState` is built at conclusion (02.7, O-17). |
-| O-15 | Mostly closed | Master operation errors and spec role/runner errors route through `execution.route`. The revalidation runner-error branch only labels its route. |
+| O-15 | Closed (02.10) | Revalidation runner errors now clarify, recover or halt along their route. |
 
 ### 02.7 Retries and watchdogs
 
@@ -125,14 +126,15 @@ SPEC-002.8 (O-29), SPEC-002.9 (O-30 to O-32), Phase 03 (O-33 to O-35) and Phase 
 ### 02.8 Human gate
 
 Delivered offline by SPEC-002.8, which covers O-18, O-19, O-29, O-20 and N5 below. Still open:
-resume inside agent steps, parent-level revision, and durable quarantine (O-31).
+resume inside agent steps and parent-level revision. In the table below O-18, O-29 and the
+revision and cancellation parts of O-20 are closed.
 
 | ID | Obligation |
 |---|---|
 | O-18 | **Clarification during the initial assessment.** The run is `BLOCKED` with no pending decision, because the gate needs a classified specification. `PreClassificationState` is the contract. |
 | O-19 | Grant revocation and expiry; the record supports revocation but nothing issues it. |
 | O-29 | **From 02.7:** authorization to lift a paused or quarantined scope, and human grants of extra retries. `ExecutionControl` has no resume API on purpose. |
-| O-20 | Undecided policies that pause the run today: revise and replan; propagating one child's cancellation (a finished child stays `COMPLETED`); recovery from exhausted technical or model failures. |
+| O-20 | Undecided policies that pause the run today: revise and replan; propagating one child's cancellation (a finished child stays `COMPLETED`); recovery from exhausted technical or model failures. Model-related recovery is now O-40 (SPEC-003). |
 
 ### 02.9 Event sourcing and persistence
 
@@ -152,6 +154,11 @@ for direct lifecycle writes under PS02, PS05, and PS06.
 
 | ID | Obligation |
 |---|---|
+| O-37 | **From 02.4 (L7), assigned by the owner 2026-12-16:** results of a revoked tool stay readable through `get_tool_result` and `read_artifact`; decide and enforce per-result access. |
+| O-38 | **From 02.10, assigned by the owner 2026-12-16:** define the production tracing configuration (what is traced, where it goes, redaction, retention). The runtime never live-traces today; only the explicit export in `navora.evals` sends run data. |
+| O-39 | **From 02.10:** wire a real LLM-as-a-judge provider into `navora.evals`. |
+| O-40 | **From 02.10, required in SPEC-003 (owner, 2026-12-17):** model-related unrecoverable pauses (exhausted diagnosis retries, a stuck model call, spent corrections, a budget or interruption inside an agent step) need a way to continue or cancel. |
+| O-41 | **From 02.10, required in SPEC-003 (owner, 2026-12-17):** the cross-process clock discrepancy; a stamp written while the clock was behind lasts up to 1 s longer in another process. |
 | O-33 | **From 02.7:** real SDK and transport retries must be verified against the single retry gate (`graph/attempts.py`); no provider-level retry may stack on it (RV09). |
 | O-34 | **From 02.7:** forced termination. Threads cannot be killed, so a non-cooperative handler or model call is quarantined and abandoned (`ThreadTerminator.force` is always unsupported); isolated processes are needed to terminate it. |
 | O-35 | **From 02.7:** pass the cancel token to model adapters (`ModelAdapter.complete` receives none), so a hung call stops within the grace period instead of burning all of it. |

@@ -1,8 +1,8 @@
 # SPEC-002.9 closeout: Event Sourcing, Durable Recovery and Checkpoints
 
 Offline, mocked models, transport and delivery. Everything is in PR #21 (`spec-002.9`), published as
-M1, M2, M3 and three remediation commits. Nothing here is production evidence, and **owner approval is
-pending**. Behavior notes and operator procedures are in [ledger recovery](SPEC-002-LEDGER-RECOVERY.md).
+M1, M2, M3 and three remediation commits. Nothing here is production evidence, and owner approval was
+pending when this was written. It was since merged as PR #21 (`4996afb`). Behavior notes and operator procedures are in [ledger recovery](SPEC-002-LEDGER-RECOVERY.md).
 
 ## Commits
 
@@ -126,4 +126,4 @@ as out of scope for closing SPEC-002.
 
 ## Owner approval
 
-Pending. Merge authority stays with the owner.
+Merged by the owner as PR #21 (`4996afb`), recorded by SPEC-002.10.

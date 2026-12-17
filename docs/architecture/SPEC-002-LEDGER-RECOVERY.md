@@ -491,27 +491,36 @@ attempt's completion or readiness. These receipts link to the scoped result
 events and commit only at the cursor that authorized the outcome. Dependent
 children recheck prerequisite evidence before dispatch.
 
-## Authorization gaps recorded at the SPEC-002.8 closeout
+## Authorization limits (rechecked by SPEC-002.10)
 
-The SPEC-002.8 closeout found no route to these gaps from agent output,
-tool results or a resumed checkpoint. It recorded some as strict xfails in
-`tests/graph/test_adversarial_transitions.py`.
-
-Through `Services.move` / `run_status`, so trusted in-process code only:
+Canonical validation and append are one transaction, grants and reservations are single-use, and forged
+decisions, delivery updates and configuration changes are refused. What remains needs trusted in-process code
+or database write access; no route from agent output, tool results, replies or checkpoints was found.
 
 - Forward stage moves other than MERGE, DEPLOY and DONE need no authority.
-- A renewal may go to DEPLOY on an approval that is resolved but not yet consumed.
-- Several causes need no matching record, and `GATE_PASSED` accepts any evidence ref (test).
-- Validation and append are not one transaction; a concurrent writer can change the facts
-  in between. Runtime entry points hold the run lock, `Services.move` itself does not.
+- A renewal may move to DEPLOY on a resolved, unconsumed approval; the deploy dispatch still needs a consumed one.
+- DISPATCH, DEPENDENCY, INTERVENTION, RECONCILIATION and FAIL_CLOSED cite no record.
+- A direct `Ledger.record` can still write workflow facts such as `retry.reserved`: shape, scope, predecessor
+  and budget are checked, not who wrote them.
+- The hash chain has no key, so database write access can forge history.
 
-With direct `Ledger.record` access:
+## Clock steps, revocations and lost retry reservations (SPEC-002.10)
 
-- Reducers do not check stage, cause or `delivery.updated` ordering. A forged resolved
-  approval drives a merge and deploy through the Tool Engine.
-- One reservation permits repeated rework attempts, one decision permits several grants,
-  and `config.changed` is unchecked.
-- The hash chain has no key, so database write access can forge any history.
+The timers fail closed when the wall clock reads earlier than a recorded time, and NTP and VM clock sync do
+that by milliseconds. While the host is behind by less than one second, the default ledger and runtime clock
+keeps advancing at the monotonic rate (less 500 ppm, so the lead is given back). It never reads earlier than
+the host, and no expiry or deadline is postponed within a process. A larger jump is reported as it is and
+holds the run; no operator action lifts that hold yet. An injected clock is used as given.
+
+Across processes the lead is not shared: a stamp written while the clock was ahead lasts at most one second
+longer for a process reading the raw host, and a restart inside that lead holds the run.
+
+A revocation is read from the recorded `human.invalidated` fact, not from the expiry time, so an earlier
+clock reading cannot revive it. No new write may spend a revoked decision. History replays unchanged.
+
+A process that stops after a failed review or test and before the retry is reserved now reserves it on resume,
+under the same round key, so the retry is charged once. An integration failure recorded before a rework is
+not replayed after it.
 
 ## Agent invocation evidence (SPEC-002.6)
 

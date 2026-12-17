@@ -2,7 +2,6 @@
 
 import sqlite3
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from uuid import uuid4
@@ -70,15 +69,45 @@ def release_decision(rig, name="decision-1", *, historical=False, scope=None):
     return str(decision.decision_id)
 
 
-def make(rig, spy, release):
-    return lambda: rig.engine(
-        read_tool(spy, handler=stuck(spy, release)), policy_=limits(inactivity=0.2)
+def stalled(
+    rig, spy, release, tool=read_tool, *, finished=None, policy_=None, **options
+):
+    """An engine over a hanging handler; only entering it moves the clock past the limit.
+
+    On the real clock a loaded host could expire the deadline before the handler ran.
+    """
+    clock = MonotonicClock()
+    work = stuck(spy, release)
+
+    def blocked(context, arguments):
+        clock.now += 1
+        try:
+            return work(context, arguments)
+        finally:
+            if finished:
+                finished.set()
+
+    kwargs = {"timeout_class": "read_only"} if tool is write_tool else {}
+    engine, _ = world(
+        rig,
+        tool(spy, handler=blocked, **kwargs),
+        clock=clock,
+        policy_=policy_ or limits(inactivity=0.2),
+        **options,
     )
+    return engine
+
+
+def join_workers():
+    """A released worker still has to finish before it provably cannot act."""
+    for thread in threading.enumerate():
+        if thread.name.startswith("supervised-"):
+            thread.join(5)
 
 
 def test_a_worker_that_may_still_act_keeps_its_quarantine(rig):
     spy, release = Spy(), threading.Event()
-    engine = make(rig, spy, release)()
+    engine = stalled(rig, spy, release)
     try:
         first = run(engine, rig.context(), "read_thing")
         assert first.error.code == "quarantined"
@@ -92,7 +121,7 @@ def test_a_worker_that_may_still_act_keeps_its_quarantine(rig):
 @pytest.mark.parametrize("error", [OSError, PersistenceFailure])
 def test_notification_failure_cannot_undo_a_durable_quarantine(rig, error):
     spy, stopped = Spy(), threading.Event()
-    tool = read_tool(spy, handler=stuck(spy, stopped))
+    tool = read_tool(spy)
     policy = limits(inactivity=0.2)
     notifications = []
 
@@ -101,7 +130,7 @@ def test_notification_failure_cannot_undo_a_durable_quarantine(rig, error):
             notifications.append(notice)
             raise error("notification unavailable")
 
-    engine = rig.engine(tool, policy_=policy, alert=failed_delivery)
+    engine = stalled(rig, spy, stopped, policy_=policy, alert=failed_delivery)
     try:
         if error is PersistenceFailure:
             with pytest.raises(PersistenceFailure, match="notification unavailable"):
@@ -169,14 +198,11 @@ def test_a_stopped_and_settled_operation_is_released_once_with_its_authorization
     rig,
 ):
     spy, release = Spy(), threading.Event()
-    engine = rig.engine(
-        write_tool(spy, handler=stuck(spy, release), timeout_class="read_only"),
-        policy_=limits(inactivity=0.2),
-    )
+    engine = stalled(rig, spy, release, write_tool)
     first = run(engine, rig.context())
     release.set()  # the worker finishes: now it provably cannot act
     answer = release_decision(rig)
-    time.sleep(0.5)
+    join_workers()
     assert (
         engine.release(rig.run_id, first.operation_id, answer) is False
     )  # the adapter cannot say whether it took effect
@@ -299,7 +325,7 @@ def test_release_writer_requires_a_fresh_negative_after_the_quarantine(
 
 def test_reopened_quarantine_stays_scoped_until_verified_release(rig):
     spy, stopped = Spy(), threading.Event()
-    engine = make(rig, spy, stopped)()
+    engine = stalled(rig, spy, stopped)
     first = run(engine, rig.context(), "read_thing")
     assert first.error.code == "quarantined"
     stopped.set()
@@ -443,17 +469,7 @@ def test_incomplete_worker_stop_needs_exact_effect_proof_and_release(
 ):
     spy, release, finished = Spy(), threading.Event(), threading.Event()
     policy = limits(inactivity=0.2)
-    work = stuck(spy, release)
-
-    def blocked(context, arguments):
-        try:
-            return work(context, arguments)
-        finally:
-            finished.set()
-
-    engine = rig.engine(
-        write_tool(spy, handler=blocked, timeout_class="read_only"), policy_=policy
-    )
+    engine = stalled(rig, spy, release, write_tool, finished=finished, policy_=policy)
     with closing(sqlite3.connect(rig.ledger.path)) as db, db:
         db.execute(f"""CREATE TRIGGER cut_during_stop BEFORE INSERT ON event_log
             WHEN json_extract(NEW.event, '$.event_type') = '{boundary}'
@@ -463,7 +479,7 @@ def test_incomplete_worker_stop_needs_exact_effect_proof_and_release(
             run(engine, rig.context())
     finally:
         release.set()
-        assert finished.wait(2)
+        assert finished.wait(10)
     with closing(sqlite3.connect(rig.ledger.path)) as db, db:
         db.execute("DROP TRIGGER cut_during_stop")
     (intent,) = rig.events("operation.dispatch_intent")
@@ -531,11 +547,11 @@ def test_release_answer_only_matches_its_operation_even_within_one_spec(rig):
 
 def test_release_write_failure_keeps_the_scope_quarantined(rig):
     spy, release = Spy(), threading.Event()
-    engine = make(rig, spy, release)()
+    engine = stalled(rig, spy, release)
     first = run(engine, rig.context(), "read_thing")
     release.set()
     answer = release_decision(rig)
-    time.sleep(0.5)
+    join_workers()
     with sqlite3.connect(rig.ledger.path) as db:
         db.execute("""CREATE TRIGGER deny_release BEFORE INSERT ON event_log
             WHEN json_extract(NEW.event, '$.event_type') = 'control.released'
@@ -558,12 +574,12 @@ def test_release_write_failure_keeps_the_scope_quarantined(rig):
 
 def test_release_decision_cannot_be_spent_twice_across_ledger_connections(rig):
     spy, release = Spy(), threading.Event()
-    engine = make(rig, spy, release)()
+    engine = stalled(rig, spy, release)
     first = run(engine, rig.context(), "read_thing")
     try:
         release.set()
         answer = release_decision(rig)
-        time.sleep(0.5)
+        join_workers()
         assert engine.settle(rig.run_id, first.operation_id) == "RETRYING"
         data = {"scope": str(first.operation_id), "decision": answer}
         barrier = threading.Barrier(2)
@@ -598,13 +614,13 @@ def test_an_unknown_scope_cannot_be_shown_safe(rig):
 
 def test_releasing_one_scope_leaves_another_quarantined(rig):
     spy, release = Spy(), threading.Event()
-    engine = make(rig, spy, release)()
+    engine = stalled(rig, spy, release)
     first = run(engine, rig.context(), "read_thing")
     control = engine.control_for(rig.run_id)
     control.register("another", status=Status.RUNNING)
     control.quarantine("another", "stuck elsewhere")
     release.set()
-    time.sleep(0.5)
+    join_workers()
     spy.verdict = NOT_EXECUTED
     assert engine.release(rig.run_id, first.operation_id, release_decision(rig))
     assert control.quarantined("another")
@@ -642,17 +658,7 @@ def test_incoherent_quarantine_clock_blocks_a_restored_timer(rig, clock, timelin
 def test_quarantine_release_recovers_a_crash_before_the_pause_is_saved(rig):
     spy, release, finished = Spy(), threading.Event(), threading.Event()
     policy = limits(inactivity=0.2)
-    work = stuck(spy, release)
-
-    def blocked(context, arguments):
-        try:
-            return work(context, arguments)
-        finally:
-            finished.set()
-
-    engine = rig.engine(
-        write_tool(spy, handler=blocked, timeout_class="read_only"), policy_=policy
-    )
+    engine = stalled(rig, spy, release, write_tool, finished=finished, policy_=policy)
     with closing(sqlite3.connect(rig.ledger.path)) as db, db:
         db.execute("""
             CREATE TRIGGER cut_pause BEFORE INSERT ON event_log
@@ -678,7 +684,7 @@ def test_quarantine_release_recovers_a_crash_before_the_pause_is_saved(rig):
         assert not spy.reconciled and not rig.events("control.released")
     finally:
         release.set()
-        assert finished.wait(2)
+        assert finished.wait(10)
     with closing(sqlite3.connect(rig.ledger.path)) as db, db:
         db.execute("DROP TRIGGER cut_pause")
     clear_controls()

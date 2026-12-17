@@ -4,13 +4,15 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
+from langsmith import tracing_context
 
+from navora.clock import utc_now
 from navora.config import ConfigurationError
 from navora.contracts.identity import ProjectIdentity, RunIdentity, SpecIdentity
 from navora.contracts.intake import ContextRef, SpecIntake, authorize_intake
@@ -79,7 +81,7 @@ class Runtime:
         backend: Backend,
         transport: Transport,
         protected_paths: tuple[Path, ...] = (),
-        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        clock: Callable[[], datetime] = utc_now,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         crash: Callable[[str], None] = lambda point: None,
@@ -279,6 +281,8 @@ class Runtime:
         if self.ledger.find(run_id, "config.pinned", "config") is None:
             raise UnpinnedConfiguration
 
+    # Run execution never live-traces: LangSmith gets the ledger afterwards (navora.evals).
+    @tracing_context(enabled=False)
     def _drive(self, run_id: UUID, value) -> RunOutcome:
         if refused := self._refused(run_id):
             return refused
@@ -336,6 +340,7 @@ class Runtime:
             self.ledger.replay(run_id)
             self.checkpointer.adopt_legacy(run_id)
 
+    @tracing_context(enabled=False)
     def _reconcile_locked(self, run_id: UUID) -> ReconciliationReport:
         self._require_pinned(run_id)  # reconciliation records events
         return reconcile(

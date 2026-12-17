@@ -141,6 +141,13 @@ RPI is adaptive: L0 is outside the factory and needs no factory artifacts; L1 do
 - A dependency upgrade that changes a generated schema counts as a modification.
 - A new security rule that rejects a historical definition blocks it; security takes precedence over resuming.
 
+### 5.2 Runtime decisions and LangSmith evaluation
+
+- **ToolEngine and Runtime** own every deterministic, fail-closed check: permissions, revocations, schemas and budgets. They never read an evaluation result.
+- **LangSmith evaluation** (`src/navora/evals/`, in CI and opt-in async online) owns trajectory and regression evaluations, the rubric, efficiency and cost metrics, and LLM-as-a-judge. It never re-implements or re-decides a runtime check: it reads what the runtime recorded.
+- **The one connection** is the canonical ledger: `evals.trajectory.trajectory` projects a run's redacted events through an allowlist, and every evaluator and the export consume that projection. The runtime imports no evaluation code, so evaluation adds no latency or failure to a run.
+- Run execution never live-traces. Production tracing configuration and a real judge provider are SPEC-003 obligations.
+
 ## 6. Architecture decisions and remaining open items
 
 ### 6.1 Approved resolutions

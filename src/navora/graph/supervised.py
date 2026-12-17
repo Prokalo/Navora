@@ -36,6 +36,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 
+from langsmith import tracing_context
+
 from navora.contracts.state import Status
 from navora.control import (
     Action,
@@ -151,7 +153,9 @@ def run_supervised[T](
 
     def work() -> None:
         try:
-            outcome = (True, fn(ctx))
+            # A new thread has none of the caller's context, so tracing is switched off here too.
+            with tracing_context(enabled=False):
+                outcome = (True, fn(ctx))
         except BaseException as error:  # noqa: BLE001 - handed to the calling thread
             outcome = (False, error)
         with ctx._gate:

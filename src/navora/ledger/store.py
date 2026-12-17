@@ -13,6 +13,7 @@ from uuid import UUID
 
 from pydantic import UUID4, BaseModel, JsonValue, ValidationError
 
+from navora.clock import utc_now
 from navora.contracts.agent import AgentInput, PlannerOutput
 from navora.contracts.budgets import counter_key
 from navora.contracts.committed_events import (
@@ -232,7 +233,7 @@ class RunCreatedPayload(Record):
 
 
 class Ledger:
-    def __init__(self, path: Path, *, clock: Clock = lambda: datetime.now(UTC)):
+    def __init__(self, path: Path, *, clock: Clock = utc_now):
         self.path = Path(path).resolve()
         self.clock = clock
         with self._connect() as db:
@@ -894,6 +895,7 @@ class Ledger:
             or decision is None
             or not binding.consumed
             or now >= binding.expires_at
+            or self._revoked(db, state.run.run_id, key)
             or decision.spec_id != operation.spec_id
             or decision.selected_action != Action.APPROVE
             or binding.action != tool.approval_action
@@ -2122,6 +2124,44 @@ class Ledger:
                 ),
             )
 
+    def _revoked(self, db: sqlite3.Connection, run_id: UUID, decision_id) -> bool:
+        """The recorded fact, not `expires_at`: an earlier clock cannot undo it."""
+        key = str(decision_id)
+        return self._find_row(db, run_id, "human.invalidated", key) is not None
+
+    def _require_unrevoked(
+        self,
+        db: sqlite3.Connection,
+        state: RunProjection,
+        run_id: UUID,
+        event_type: str,
+        data: dict,
+    ) -> None:
+        """No new fact spends a revoked decision. Admission only: replay is unchanged."""
+        match event_type:
+            case "human.decided":
+                used = [data["decision"]["decision_id"]]
+            case "human.consumed":
+                used = [data["decision_id"]]
+            case "retry.granted":
+                used = [data["grant"]["decision_id"]]
+            case "retry.reserved":
+                used = [
+                    state.grants[str(item["grant_id"])].decision_id or item["grant_id"]
+                    for item in data["reservation"]["charges"]
+                    if item.get("grant_id")
+                ]
+            case "control.released":
+                used = [data["decision"]]
+            case "run.transitioned" | "spec.transitioned":
+                if data.get("stage") == Stage.HUMAN_APPROVAL:
+                    return  # going back to ask again retires an approval, not spends it
+                used = [data.get("authorization_ref"), data.get("lift_ref")]
+            case _:
+                return
+        if any(ref and self._revoked(db, run_id, ref) for ref in used):
+            raise TransitionRejected("The authorization expired or was revoked")
+
     def _append(
         self,
         db: sqlite3.Connection,
@@ -2936,6 +2976,7 @@ class Ledger:
         if committed is not None:
             event = projection_event(committed)
         next_state = apply(state, event)
+        self._require_unrevoked(db, state, run_id, event_type, data)
         if (
             committed is None
             and previous is not None
