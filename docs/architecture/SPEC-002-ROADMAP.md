@@ -154,6 +154,9 @@ for direct lifecycle writes under PS02, PS05, and PS06.
 
 | ID | Obligation |
 |---|---|
+| O-37 | **From 02.4 (L7), assigned by the owner 2026-12-16:** results of a revoked tool stay readable through `get_tool_result` and `read_artifact`; decide and enforce per-result access. |
+| O-38 | **From 02.10, assigned by the owner 2026-12-16:** define the production tracing configuration (what is traced, where it goes, redaction, retention). The runtime never live-traces today; only the explicit export in `navora.evals` sends run data. |
+| O-39 | **From 02.10:** wire a real LLM-as-a-judge provider into `navora.evals`. |
 | O-33 | **From 02.7:** real SDK and transport retries must be verified against the single retry gate (`graph/attempts.py`); no provider-level retry may stack on it (RV09). |
 | O-34 | **From 02.7:** forced termination. Threads cannot be killed, so a non-cooperative handler or model call is quarantined and abandoned (`ThreadTerminator.force` is always unsupported); isolated processes are needed to terminate it. |
 | O-35 | **From 02.7:** pass the cancel token to model adapters (`ModelAdapter.complete` receives none), so a hung call stops within the grace period instead of burning all of it. |

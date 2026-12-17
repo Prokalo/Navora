@@ -396,83 +396,67 @@ Removing the canonical-run guard alone does not (M6), because the insert step re
 
 ## OV05 disposition register
 
-CLOSED = evidence in the current code. DEFERRED = **proposed**; it needs the owner's approval. BLOCKING = must be
-resolved or evidenced before SPEC-002 closes.
+Every item still open. DEFERRED items are **proposed** until the owner approves them; O-37 and O-38 were
+assigned to SPEC-003 by the owner on 2026-12-16.
 
-### Roadmap entries
+| ID | Item | Risk | What could go wrong | Rationale | Destination |
+|---|---|---|---|---|---|
+| O-26 | Controller operations have no logical call budget | Medium | With real providers a controller loop could spend more than intended | No `execution_id` to charge; graph structure and retry budgets bound mocked calls | SPEC-003 |
+| O-33 | SDK and transport retries not verified against the single retry gate | High | Stacked retries multiply calls and cost, and could repeat an effect | Only exists with real SDKs (RV09) | SPEC-003 |
+| O-34 | Stuck threads cannot be terminated | Medium | An abandoned worker keeps running; its scope stays quarantined | Needs process isolation; late results are already refused | SPEC-003 |
+| O-35 | Model adapters receive no cancel token | Low | A hung call burns its whole grace period | Needs a real adapter | SPEC-003 |
+| O-37 (was L7) | Results of a revoked tool stay readable through `get_tool_result` and `read_artifact` | Medium | A revoked actor can still read what the tool already returned; no new effect is possible | Needs per-result scoping from the evidence index; decided by the owner 2026-12-16 | SPEC-003 |
+| O-38 | Production tracing configuration is undecided | Medium | Without one, turning tracing on for operations could send run content off the machine unreviewed | The runtime never live-traces; only an explicit export sends data; decided by the owner 2026-12-16 | SPEC-003 |
+| O-39 | No judge provider is wired | Low | LLM-as-a-judge scores nothing until a model is supplied; a missing answer is `not_scored` | Real providers are out of scope here | SPEC-003 |
+| L2 | A `revocations.yaml` in another config directory is silently ignored | Low | An owner edits the wrong file and believes a tool is revoked | README documents the one file read; the installed demo takes `--revocations` | SPEC-003 |
+| - | BAML prompt tests unexecuted; sampling unenforced; `offline_transport` marks a mock; provider mapping (02.5) | Medium | Prompt or provider behaviour is unverified | Needs credentials and real providers | SPEC-003 |
+| - | Mock collectors and runners; thin targeted-test results; L3 parent rework lacks root decomposition context (02.6) | Low | Weaker rework quality with real models | Real runners needed | SPEC-003 |
+| - | Step and token budgets per invocation after a clarification (02.8) | Low | An answered question restarts the invocation budget | Real accounting | SPEC-003 |
+| - | A crash between `attempt.finished` and `error.detected` loses cause and route (02.6) | Low | Resumes as a typed halt with less detail | Needs an atomic two-event write | SPEC-003 |
+| - | A grant revocation interrupted before `retry.grant_changed` leaves the grant selectable; the ledger then refuses the reservation with an uncaught `TransitionRejected` | Low | A crash-window error instead of a clean refusal | Fails closed; no normal path reaches a reserve before the revocation is re-run | SPEC-003 |
+| - | The LangSmith export is a command the owner runs; no automatic online evaluator runs | Low | Production runs are not scored unless exported | Automatic export belongs with the production tracing configuration (O-38) | SPEC-003 |
+| - | Cross-process clock lead: a stamp written while the clock was behind lasts at most 1 s longer in another process; a restart inside the lead holds the run | Low | An authorization or deadline is up to 1 s generous across processes | Persisting the mark is the fix; bounded and fail-closed otherwise | SPEC-003 |
+| - | Recovery is sequential: a hanging run delays others (02.3) | Low | Slower startup recovery | Stuck work is abandoned after its grace (OV18); isolation is O-34 | SPEC-003 |
+| - | Installed wheel has no BAML sources (`source_digest()` hashes nothing) and no policy | Low | A real adapter could pin an empty prompt digest | Matters when the real adapter ships; README covers the policy | SPEC-003 |
+| - | Redaction keeps `x:12345678:<uuid4>` (02.9); pattern-based secret detection; handler code not attested; handlers not preemptible (02.4) | Medium | An unusual secret format could be stored or exported | Tighten when real formats are known | SPEC-003 |
+| - | `SQLiteStore.resolve_decision`, `preview_reservation`, `reserve_for` have no production caller; checkpoint saver errors surface as raw `sqlite3`; 02.7 low-severity timing and audit items | Low | Dead code and rough errors; no authority or budget effect | Cleanup | SPEC-003 |
+| O-24 | Revalidation tests the dependent commit alone, not composed with new dependency commits | High | A broken combination could pass with real repositories | Needs real composition; mocks test the commit id only | Phase 05 |
+| O-25 | Readiness records dependency versions at grant time, not build time | High | With parallel attempts a stale build could be accepted | Not reachable while work is sequential | Phase 05 |
+| O-27 | Linked worktrees are refused | Low | Parallel worktree agents cannot read their repository | Fails closed; mandatory before worktree parallelism | Phase 05 |
+| O-36 | Independent children run sequentially | Low | Slower runs; concurrent cancellation is only simulated | Real parallel dispatch is Phase 05 | Phase 05 |
+| L5 | `.` is accepted as a path; the policy directory is not protected by default | Medium | A file-touching tool could reach the policy | No registered tool takes a path; mandatory before the first one | Phase 05 |
+| - | Symlinks inside `.git` not inspected, path checks not race-proof, no OS sandbox (02.4) | Medium | A hostile repository could escape the assigned path | The repository is trusted and real mutation disabled | Phase 05 |
+| - | Library-only control functions, WD08 pause API (02.7) | Low | Operator pause is not exposed | Runtime enforcement exists | Phase 05 |
+| O-19 | No owner action revokes a single approval | Medium | A wrong approval can only be stopped by revoking the tool or role, or cancelling | Expiry and revocation on cancel or revise exist; only needed for real delivery | Phase 06 |
+| O-28 | No operator action resolves a paused effect or cancels a held run | High | With real delivery a run could be stuck with a partly shipped change | Mandatory before any real merge or deployment; real mutating tools cannot be registered | Phase 06 |
+| O-20 (rest), N7 | Safe holds with no request: diagnosis retries, stuck model call, spent corrections, budget inside an agent step; storage failure inside an agent invocation; uncertain timer after a clock jump over 1 s | Medium | The run cannot continue or be cancelled | All fail closed and are inspectable (invariant 8); needs the O-28 actions | Phase 06 |
+| N2 | A broad revocation that holds an earlier step does not void a later approval | Medium | After the revocation is lifted an unexpired approval still authorizes the merge | Owner decision 2026-12-09 to keep this | Phase 06 |
+| OV03 residuals | Trusted in-process code can bypass some lifecycle checks, including a direct `retry.reserved` write; a hand-built `ToolEngine` is unbound; the hash chain has no key | Medium | Code or database write access can forge history or authority | No path from untrusted input or runtime entry points (`test_ov_reachability.py`); changing it is a threat-model change | Owner decision |
+| - | Runs created before tool pins bind by configuration (02.3); `git` is looked up in three directories, POSIX only (02.4) | Low | Legacy runs are unverified against tool code; no Windows | Legacy data only; exercised on Linux and macOS | Accept |
 
-| Entry | Disposition | Evidence, destination and rationale |
-|---|---|---|
-| O-08 | CLOSED | OV04; `test_every_spec_transition_records_its_cause_and_authority`, `test_an_unvalidated_move_cannot_be_written` |
-| O-15 | CLOSED | OV04; `test_a_test_that_cannot_run_during_revalidation_halts_without_spending_a_retry`, `test_missing_information_during_revalidation_asks_for_clarification` |
-| O-16 | CLOSED with limit | One event charges every scope (`test_multiple_children_charge_the_parent_once`, `test_rv03_exhausted_scope_denies_everything_with_no_partial_debit`). `RetryEngine.reserve_for` and `preview_reservation` still have no production caller: dead code, not a bypass. |
-| O-18 | CLOSED | `test_clarification.py` |
-| O-19 | DEFERRED, Phase 06 | Expiry and revocation on cancel or revise exist (`test_a_revoked_or_expired_grant_pays_for_nothing`). No owner action revokes one approval. Needed only before real delivery. |
-| O-20 | Partly CLOSED; rest DEFERRED, Phase 06 with O-28 | Revision and cancellation: `test_revision.py`, `test_cancellation.py`. Still holds with no request and cannot be cancelled: exhausted diagnosis model retries, a stuck model call, a budget or interruption inside an agent step, spent corrections. Safe holds, disclosed (invariant 8). Revising an L3 root or a merged change also holds. |
-| O-24, O-25 | DEFERRED, Phase 05 | Need real composition and parallel attempts. |
-| O-26 | DEFERRED, SPEC-003 | Controller operations have no `execution_id`, so no logical call budget (`tools/engine.py`); graph structure and retry budgets bound them. Real cost limits start with real providers. |
-| O-27 | DEFERRED, Phase 05 | Linked worktrees are refused, fail closed (`test_ac14_gitdir_pointer_to_another_repository_is_refused`). |
-| O-28 | DEFERRED, Phase 06 | Real mutating tools cannot be registered (`test_ac15_real_unsafe_tools_cannot_be_registered`). |
-| O-29 | CLOSED | `test_authorized_lift.py` |
-| O-33, O-34, O-35 | DEFERRED, SPEC-003 | Real SDK retries, process termination, model cancel token. |
-| O-36 | DEFERRED, Phase 05 | Parallel child dispatch. |
-| O-21 to O-23, O-30 to O-32 | CLOSED | PS rows; `test_ledger_event_validation.py`, `test_recovery.py`, `test_quarantine_release.py` |
-| N2 | DEFERRED, Phase 06 | Owner kept the behaviour on 2026-12-09; goes with O-19. |
-| N5 | CLOSED | `test_a_replay_of_one_hold_is_not_a_new_incident_but_a_later_hold_is` |
-| N7 | DEFERRED, Phase 06 | With O-28. A held run cannot be cancelled. |
-| T1 | CLOSED | OV04 |
-| L2 | DEFERRED, SPEC-003 | OV04. The installed demo now takes `--revocations`; a stray file in another config directory is still ignored. |
-| L5 | DEFERRED, Phase 05 | No tool registered by `Runtime` takes a path. Prerequisite for the first file-touching tool. |
-| L7 | DEFERRED, SPEC-003 (owner decision needed) | Still true: `tools/retrieval.py` has no revocation check. Its target (02.5) passed without it. Revocation stops new dispatch, not reading recorded results. |
-| W1 | CLOSED | 02.7 audited and merged (PR #15). |
-| Linux, installed wheel, real SIGKILL (02.4 validation) | CLOSED | OV12, OV19, OV20 |
+### Closed with evidence
 
-### 02.3 deviations
+| Entry | Evidence |
+|---|---|
+| O-08, O-15 | OV04; `test_every_spec_transition_records_its_cause_and_authority`, `test_missing_information_during_revalidation_asks_for_clarification` |
+| O-16 | `test_multiple_children_charge_the_parent_once`, `test_rv03_exhausted_scope_denies_everything_with_no_partial_debit` |
+| O-18, O-29 | `test_clarification.py`, `test_authorized_lift.py` |
+| O-21 to O-23, O-30 to O-32 | PS rows; `test_ledger_event_validation.py`, `test_recovery.py`, `test_quarantine_release.py` |
+| N5 | `test_a_replay_of_one_hold_is_not_a_new_incident_but_a_later_hold_is` |
+| T1 | OV04 |
+| W1 | 02.7 audited and merged (PR #15) |
+| Linux, installed wheel, real SIGKILL (02.4) | OV12, OV19, OV20 |
+| Flaky quarantine test, 85-family replay claim, unrecorded `94f5dcf` counts (02.9) | OV17, OV16, OV01 |
+| 02.2, 02.3 and 02.6 accepted deviations and fail-closed legacy halts | `test_lifecycle_invariants.py`, `test_recovery_real_engine.py`, `test_legacy_recovery.py`, `test_rv09_every_retry_is_reauthorized_before_it_dispatches`, `test_restart_after_the_third_verdict_concludes_without_a_fourth_round` |
 
-| Item | Disposition | Evidence, destination and rationale |
-|---|---|---|
-| `ReplayPolicy.NEVER`, field names, warning below quality | CLOSED, accepted deviations | 02.3 rows |
-| Runs created before tool pins bind by configuration, unverified | DEFERRED, accept | Legacy data only; unpinned configuration is refused. |
-| Recovery is sequential: a hanging run delays others | DEFERRED, SPEC-003 | Characterized (OV18): stuck work is abandoned after its grace and the run holds. Terminating it needs process isolation (O-34). |
+### Found and fixed after the first verification round
 
-### Closeout limitations not covered above
-
-| Limitation (source) | Disposition | Evidence, destination and rationale |
-|---|---|---|
-| Flaky quarantine-release test (02.9) | CLOSED | Real-clock deadline could expire before the handler ran; injected clock (OV17) |
-| 85-family replay claim has no single repo test (02.9 PS01) | CLOSED, reproduced | OV16 |
-| Pass count, coverage and hosted CI for `94f5dcf` unrecorded (02.9) | CLOSED for counts | Superseded by the baseline on `b2359ac` (OV01). CI for this branch is OV24. |
-| Redaction keeps `x:12345678:<uuid4>` (02.9) | DEFERRED, SPEC-003 | Tighten when a real adapter's formats are known. |
-| Unkeyed hash chain; trusted database and process writers (02.9, ledger recovery) | DEFERRED, owner threat-model decision | OV03 |
-| Forward stage moves and unconsumed renewal to DEPLOY (02.8) | DEFERRED, owner threat-model decision | OV03. Effects are gated at dispatch. |
-| `SQLiteStore.resolve_decision` and `preview_reservation` unconsolidated (02.8) | DEFERRED, cleanup, SPEC-003 | No production caller (`rg-unused.log`). |
-| Step and token budgets per invocation after a clarification (02.8) | DEFERRED, SPEC-003 | Real accounting. |
-| Crash between `attempt.finished` and `error.detected` loses cause and route (02.6) | DEFERRED, SPEC-003 | Resumes as a typed halt (`test_a_crash_between_a_halt_and_its_cause_resumes_as_a_typed_halt`); needs an atomic two-event write. |
-| Hand-built `ToolEngine` is unbound (02.6, target 02.10) | DEFERRED, accept (trusted caller) | `Runtime` binds it (`test_a_runtime_engine_refuses_a_policy_the_run_did_not_pin`, `test_the_engine_refuses_to_execute_for_an_unpinned_run`). |
-| Legacy attempts without a recorded request halt unverified (02.6) | CLOSED, intended fail-closed | `test_recovery_real_engine.py`, `test_legacy_recovery.py` |
-| L3 parent rework lacks root decomposition context (02.6) | DEFERRED, SPEC-003 | Output quality; not re-verified here. |
-| Retry inside one `execute` call had no eligibility hook (02.6) | CLOSED | `test_rv09_every_retry_is_reauthorized_before_it_dispatches` |
-| Diagnostic round findings stored with the verdict (02.6) | CLOSED, no separate record required | `test_restart_after_the_third_verdict_concludes_without_a_fourth_round` |
-| Mock collectors, runners; thin targeted-test results (02.6) | DEFERRED, SPEC-003 | Real runners. |
-| BAML prompt tests unexecuted, tracing unobserved, sampling unenforced, `offline_transport` marks a mock, provider mapping (02.5) | DEFERRED, SPEC-003 | Real providers. OV21 covers network denial. |
-| Library-only control functions, WD08 pause API (02.7) | DEFERRED, Phase 05 | Runtime enforcement exists (EC rows). |
-| Deadline category differs mid-call and at a cycle boundary, double quarantine audit, first engine's grace and clock, wrapped `sleep`, repeated event scans (02.7) | DEFERRED, SPEC-003, low | No authority or budget effect. |
-| Symlinks inside `.git` not inspected, path checks not race-proof, no OS sandbox (02.4) | DEFERRED, Phase 05 | Assigned repository is trusted; real mutation is disabled. |
-| Python handlers not preemptible; handler code not attested; pattern-based secret detection (02.4) | DEFERRED, SPEC-003 | O-34. |
-| `git` looked up in three directories; POSIX only (02.4) | DEFERRED, accept | Exercised by OV19. |
-| Foundation accepts one extra pending decision shape (02.2) | CLOSED, documented exception | `test_lifecycle_invariants.py` |
-
-### Found by SPEC-002.10, not fixed
-
-| Limitation | Disposition | Rationale |
-|---|---|---|
-| A storage failure inside an agent invocation leaves the run `BLOCKED` for good | DEFERRED, Phase 06 with O-28 | Deliberate fail-closed (`graph/agent.py`); no operator action lifts it. |
-| A run blocked by an uncertain timer (clock jump over 1 s) cannot be resumed | DEFERRED, Phase 06 with O-28 | Fail-closed; needs the same operator action. |
-| The clock high-water mark is per process | DEFERRED, SPEC-003 | A sub-second step between two processes can refuse a reply with a misleading message; it succeeds once the clock catches up. |
-| Tracing is disabled as a process default, not a hard off | DEFERRED, SPEC-003 | An explicit `tracing_context(enabled=True)` still traces. Real providers decide the tracing policy. |
-| An installed wheel has no BAML sources, so `source_digest()` hashes nothing (reported by review) | DEFERRED, SPEC-003 | Matters when the real adapter ships. |
-| An installed wheel ships no policy | DEFERRED, SPEC-003 | README: run from a directory holding `config/`. |
-| Checkpoint saver storage failures surface as raw `sqlite3` errors | DEFERRED, SPEC-003, low | Recovery works. |
+| Defect | Fix |
+|---|---|
+| The clock correction let an approval, grant or tool deadline last up to 1 s longer | `test_ov_clock.py` |
+| A revoked approval could be consumed or dispatched when the clock read earlier than the revocation | `test_ov_revocation.py` |
+| A diagnosis blaming a later child looped until `GraphRecursionError`, leaving the run `RUNNING` | `test_ov_attribution_loop.py` |
+| A host's tracing received the runtime's graph traces | `test_evals.py` |
 
 ## Stale documentation
 

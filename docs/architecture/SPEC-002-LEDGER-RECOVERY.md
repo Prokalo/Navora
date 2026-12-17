@@ -504,16 +504,23 @@ or database write access; no route from agent output, tool results, replies or c
   and budget are checked, not who wrote them.
 - The hash chain has no key, so database write access can forge history.
 
-## Clock steps and lost retry reservations (SPEC-002.10)
+## Clock steps, revocations and lost retry reservations (SPEC-002.10)
 
-The timers fail closed when the wall clock reads earlier than a recorded time. NTP and VM clock sync do that by
-milliseconds, so the default ledger and runtime clock holds still through a backward step under one second. A
-larger jump still holds the run, and there is no operator action to lift it yet. The hold is per process: a small
-step between two processes can refuse a reply, which succeeds once the clock catches up. An injected clock is
-used as given.
+The timers fail closed when the wall clock reads earlier than a recorded time, and NTP and VM clock sync do
+that by milliseconds. While the host is behind by less than one second, the default ledger and runtime clock
+keeps advancing at the monotonic rate (less 500 ppm, so the lead is given back). It never reads earlier than
+the host, and no expiry or deadline is postponed within a process. A larger jump is reported as it is and
+holds the run; no operator action lifts that hold yet. An injected clock is used as given.
+
+Across processes the lead is not shared: a stamp written while the clock was ahead lasts at most one second
+longer for a process reading the raw host, and a restart inside that lead holds the run.
+
+A revocation is read from the recorded `human.invalidated` fact, not from the expiry time, so an earlier
+clock reading cannot revive it. No new write may spend a revoked decision. History replays unchanged.
 
 A process that stops after a failed review or test and before the retry is reserved now reserves it on resume,
-under the same round key, so the retry is charged once.
+under the same round key, so the retry is charged once. An integration failure recorded before a rework is
+not replayed after it.
 
 ## Agent invocation evidence (SPEC-002.6)
 
