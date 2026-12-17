@@ -94,6 +94,17 @@ def test_a_managed_agent_model_takes_no_sampling_setting_or_output_cap():
     }
 
 
+PROVIDER_PACKAGES = {
+    "anthropic",
+    "claude_agent_sdk",
+    "groq",
+    "langchain_anthropic",
+    "langchain_groq",
+    "langchain_openai",
+    "openai",
+}
+
+
 def test_the_core_runtime_loads_no_provider_sdk():
     """SPEC-003 section 6: activation is gated; the SDK is a development dependency only."""
     imported = set()
@@ -104,5 +115,5 @@ def test_the_core_runtime_loads_no_provider_sdk():
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.add(node.module.split(".")[0])
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    assert "anthropic" not in imported
+    assert not imported & PROVIDER_PACKAGES
     assert not [d for d in project["dependencies"] if d.startswith("anthropic")]

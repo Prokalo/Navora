@@ -64,7 +64,7 @@ def test_pc01_an_adapter_that_was_not_activated_refuses(make):
     [TransientFailure("busy", retry_after=7), ConnectionError("unreachable")],
     ids=["transient", "unknown"],
 )
-def test_pc02_pc03_a_failure_reaches_the_retry_gate_after_one_request(make, failure):
+def test_pc02_pc03_a_failure_propagates_unchanged_after_one_request(make, failure):
     transport, sent = scripted(failure)
     with pytest.raises(type(failure)) as caught:
         make(transport).complete(request())
@@ -74,8 +74,20 @@ def test_pc02_pc03_a_failure_reaches_the_retry_gate_after_one_request(make, fail
 @pytest.mark.parametrize("make", ADAPTERS)
 @pytest.mark.parametrize(
     "raw",
-    ["not a decision", reply(), reply(needs_input="?", tool_calls=[CALL])],
-    ids=["unparsed", "empty", "two-decisions"],
+    [
+        "not a decision",
+        reply(),
+        reply(needs_input="?", tool_calls=[CALL]),
+        # Parses in BAML; only the Pydantic role contract refuses the empty text.
+        reply(
+            final={
+                "artifacts": [""],
+                "implementation_notes": ["n"],
+                "self_check_passed": True,
+            }
+        ),
+    ],
+    ids=["unparsed", "empty", "two-decisions", "breaks-the-role-contract"],
 )
 def test_pc04_an_unusable_reply_is_rejected_after_one_request(make, raw):
     transport, sent = scripted(raw)
