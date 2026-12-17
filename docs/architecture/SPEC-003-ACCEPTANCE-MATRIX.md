@@ -1,0 +1,87 @@
+# SPEC-003 acceptance matrix
+
+Baseline `64ce01c` (`spec-002.10`). Audit: [SPEC-003.1-PROVIDER-AUDIT.md](SPEC-003.1-PROVIDER-AUDIT.md). The full
+specification and plan are in `specs/003-provider-integration/` (local, git-ignored).
+
+PASS means shown offline with mocks; it is not production evidence. PLANNED means no test exists yet.
+
+## SPEC-003.1
+
+| ID | Criterion | Evidence | Status |
+|---|---|---|---|
+| AC01 | Provider audited for tool authorization, budgets, retries, cancellation, recovery, sandbox, events, data | audit | PASS, documentation only for live behaviour |
+| AC02 | SDK behaviour that affects the invariants is pinned by tests with no network | `tests/unit/test_provider_sdk.py` | PASS |
+| AC03 | A reusable provider boundary suite exists | `tests/graph/test_provider_contract.py` | PASS (PC01 to PC05) |
+| AC04 | The core runtime imports no provider SDK | `test_the_core_runtime_loads_no_provider_sdk` | PASS |
+| AC05 | Specification, plan, criteria and dependency map | spec (local), audit, this matrix | PASS |
+| AC06 | Independent review | read-only reviewer | PENDING |
+| AC07 | `make all` | gate | PENDING |
+| AC08 | Owner decides D1 to D4 and approves | owner | BLOCKED |
+
+## Provider boundary
+
+| ID | Criterion | Sub-spec | Status |
+|---|---|---|---|
+| PC01 | Refuses every call until activated | 003.1 | PASS |
+| PC02 | At most one provider request per call | 003.1 offline; 003.3 with the SDK | PASS offline |
+| PC03 | Only known-safe failures are `TransientFailure` | 003.1 propagation; 003.3 mapping | PASS propagation |
+| PC04 | BAML parses, Pydantic validates, else `InvalidDecision` | 003.1 | PASS |
+| PC05 | Tool calls are data; no provider-hosted tool | 003.1; 003.3 request shape | PASS offline |
+| PC06 | Every outcome carries tokens and cost | 003.2 | PLANNED (A-1, A-2) |
+| PC07 | Output capped, input counted, reservation before dispatch | 003.2 | PLANNED (A-3, A-4) |
+| PC08 | Cancel token and deadline reach the adapter | 003.2 | PLANNED (O-35) |
+| PC09 | Provider, model, SDK, prompt digest and request ID recorded | 003.2 | PLANNED |
+| PC10 | Resume needs no provider state | 003.3 | PLANNED |
+| PC11 | Unenforceable settings are refused | 003.3 | PLANNED |
+| PC12 | No egress beyond the provider, no telemetry | 003.3 | PLANNED |
+
+## Activation (all required before a live request)
+
+| ID | Gate | Status |
+|---|---|---|
+| G1 | SPEC-002.10 merged | BLOCKED (draft PR #25) |
+| G2 | SB01 to SB06 | PLANNED, 003.4 |
+| G3 | Contract suite passes for the activated adapter | PLANNED, 003.3 |
+| G4 | Finite token and cost budgets | PLANNED, 003.6 |
+| G5 | Eval thresholds on a recorded isolated run | PLANNED, 003.6 |
+| G6 | Owner approves provider, model, spend ceiling | BLOCKED |
+
+| ID | Sandbox criterion | Status |
+|---|---|---|
+| SB01 | The provider executes nothing | PLANNED |
+| SB02 | Every model-requested call goes through `ToolEngine` | met offline (`test_agent_acceptance.py` AC03, AC14) |
+| SB03 | No registered tool mutates real state or runs repository code | met (`test_te_authority.py` AC15) |
+| SB04 | Provider credentials appear in no context, ledger, result or log | PLANNED |
+| SB05 | A model call that ignores cancellation can be ended | PLANNED |
+| SB06 | The simulated `sandbox=True` never admits a real handler | PLANNED |
+
+## Inherited obligations
+
+Every item the [SPEC-002.10 register](SPEC-002.10-ACCEPTANCE-MATRIX.md#ov05-disposition-register) and earlier
+closeouts give to SPEC-003 or Phase 03. The register's deferrals still await the owner's approval.
+
+| Obligation | Sub-spec |
+|---|---|
+| O-26 controller operations have no logical call budget | 003.2 |
+| O-33 SDK retries against the single retry gate (SDK half shown by `test_provider_sdk.py`) | 003.2 |
+| O-34 stuck threads cannot be terminated | 003.4 |
+| O-35 no cancel token on model adapters | 003.2 |
+| O-37 revoked tool results stay readable | 003.5 |
+| O-38 production tracing configuration | 003.5 |
+| O-39 no judge provider | 003.6 |
+| L2 a `revocations.yaml` elsewhere is ignored | 003.5 |
+| BAML prompt tests never executed | 003.6 |
+| Temperature and reasoning not enforced; provider message mapping; production adapter without `offline_transport` (02.5) | 003.3 |
+| Provider token accounting and calibration; `null` budgets; context alert rearm and dedup (02.5) | 003.2, 003.6 |
+| No positive proof that BAML tracing is off (02.5) | 003.5 |
+| SDK sandbox coverage of native tools, MCP, hooks, shell, tests (SPEC-002 parent) | 003.4 |
+| Mock collectors and runners; thin targeted-test results; parent rework lacks decomposition context (02.6) | 003.4 |
+| Step and token budgets restart after a clarification (02.8) | 003.R |
+| Crash between `attempt.finished` and `error.detected` (02.6) | 003.R |
+| Interrupted grant revocation raises `TransitionRejected` | 003.R |
+| Manual LangSmith export, no automatic evaluator | 003.5 |
+| Cross-process clock lead | 003.R |
+| Sequential recovery (02.3) | 003.4 |
+| Installed wheel has no BAML sources or policy | 003.5 |
+| Redaction residual, pattern-based secret detection, unattested and non-preemptible handlers | 003.5, 003.4 |
+| Dead `SQLiteStore` methods, raw `sqlite3` errors, 02.7 low-severity items | 003.R |
