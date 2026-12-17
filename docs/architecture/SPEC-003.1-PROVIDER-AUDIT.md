@@ -6,8 +6,11 @@ provider is active in the runtime.
 **Verdict.** The existing `ModelAdapter` can serve as the provider boundary once extended. **Claude Managed
 Agents is not recommended as the first provider**: Navora already owns the loop, context, retries, budgets and
 state that Managed Agents would take over, and two of its behaviours cannot be turned off. The Claude Messages
-API fits the boundary directly. The choice is the owner's. The Claude Agent SDK, also named as a candidate by
-SPEC-002, was **not evaluated**.
+API fits the boundary directly. The Claude Agent SDK, also named as a candidate by SPEC-002, was **not evaluated**.
+
+**Owner decision, 2026-12-17:** the Messages API first (D1), and no Agent SDK or Codex evaluation for now (D5).
+The `ModelAdapter` boundary stays provider-neutral. All decisions are in the
+[acceptance matrix](SPEC-003-ACCEPTANCE-MATRIX.md#owner-decisions-2026-12-17).
 
 ## How this was checked
 

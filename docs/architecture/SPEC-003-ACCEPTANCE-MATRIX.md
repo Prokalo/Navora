@@ -16,7 +16,26 @@ PASS means shown offline with mocks; it is not production evidence. PLANNED mean
 | AC05 | Specification, plan, criteria and dependency map | spec (local), audit, this matrix | PASS |
 | AC06 | Independent review | read-only reviewer: no safety blocker; overstated rows and plan gaps corrected | PASS |
 | AC07 | `make all` | exit 0 on macOS at `279348e`; CI passed on `3b625ea`, with `main` at `44f552e` merged in | PASS |
-| AC08 | Owner decides D1 to D4 and approves | owner | BLOCKED |
+| AC08 | Owner decides D1 to D5 | [Owner decisions](#owner-decisions-2026-12-17); D3 provisional, D2 deferred to activation | PASS |
+
+## Owner decisions (2026-12-17)
+
+| ID | Decision | Status |
+|---|---|---|
+| D1 | The Claude Messages API is the first provider | approved |
+| D2 | Live spend ceiling and model | deferred until activation (G6) |
+| D3 | Starting eval thresholds: every deterministic trajectory check matches; no denied tool executes; no model outcome goes uncharged; the judge scores faithfulness and instruction adherence on every case (`not_scored` blocks) | **provisional**: the owner reviews them before activation (G5) |
+| D4 | `anthropic` becomes a runtime dependency in 003.3, as an optional extra | approved |
+| D5 | The Claude Agent SDK and Codex are not evaluated for now | approved |
+
+## Provider independence
+
+D1 picks the first adapter, not the only one.
+
+- `ModelAdapter` stays the one provider interface; a second provider is another adapter, not a core change.
+- The core runtime imports no provider SDK (AC04), and `anthropic` stays out of the required dependencies.
+- Contracts, ledger records and eval thresholds stay provider-neutral. Settings that only one provider or model
+  has are mapped inside its adapter.
 
 ## Provider boundary
 
@@ -43,8 +62,8 @@ PASS means shown offline with mocks; it is not production evidence. PLANNED mean
 | G2 | SB01 to SB06 | PLANNED, 003.4 |
 | G3 | Contract suite passes for the activated adapter | PLANNED, 003.3 |
 | G4 | Finite token and cost budgets | PLANNED, 003.6 |
-| G5 | Eval thresholds on a recorded isolated run | PLANNED, 003.6 |
-| G6 | Owner approves provider, model, spend ceiling | BLOCKED |
+| G5 | Owner has reviewed the D3 thresholds, and they are met on a recorded isolated run | PLANNED, 003.6 |
+| G6 | Owner approves provider, model, spend ceiling (D2) | BLOCKED, deferred until activation |
 
 | ID | Sandbox criterion | Status |
 |---|---|---|
