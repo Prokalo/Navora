@@ -83,6 +83,6 @@ A-1 to A-4 are new; none is reachable today, because every model is a mock.
 002.10 merged -+-> 003.2 boundary hardening -> 003.3 adapter (fake transport) -+
                +-> 003.4 isolation and sandbox --------------------------------+-> 003.6 live activation
                +-> 003.5 tracing, revoked results, packaging ------------------+
-               +-> 003.R ledger and recovery leftovers (independent)
+               +-> 003.R ledger and recovery leftovers, incl. O-40, O-41 -> 003.6
 003.3 -> 003.7 Managed Agents adapter (optional)
 ```

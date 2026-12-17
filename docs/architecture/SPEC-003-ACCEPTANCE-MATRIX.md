@@ -15,7 +15,7 @@ PASS means shown offline with mocks; it is not production evidence. PLANNED mean
 | AC04 | The core runtime imports no provider SDK | `test_the_core_runtime_loads_no_provider_sdk` | PASS |
 | AC05 | Specification, plan, criteria and dependency map | spec (local), audit, this matrix | PASS |
 | AC06 | Independent review | read-only reviewer: no safety blocker; overstated rows and plan gaps corrected | PASS |
-| AC07 | `make all` | exit 0 on macOS at `279348e`; later commits change documents only | PASS |
+| AC07 | `make all` | exit 0 on macOS at `279348e`; CI passed on `3b625ea`, with `main` at `44f552e` merged in | PASS |
 | AC08 | Owner decides D1 to D4 and approves | owner | BLOCKED |
 
 ## Provider boundary
@@ -39,7 +39,7 @@ PASS means shown offline with mocks; it is not production evidence. PLANNED mean
 
 | ID | Gate | Status |
 |---|---|---|
-| G1 | SPEC-002.10 merged | BLOCKED (draft PR #25) |
+| G1 | SPEC-002.10 merged | PASS (PR #25, `dce42bc`) |
 | G2 | SB01 to SB06 | PLANNED, 003.4 |
 | G3 | Contract suite passes for the activated adapter | PLANNED, 003.3 |
 | G4 | Finite token and cost budgets | PLANNED, 003.6 |
@@ -59,7 +59,8 @@ PASS means shown offline with mocks; it is not production evidence. PLANNED mean
 ## Inherited obligations
 
 Every item the [SPEC-002.10 register](SPEC-002.10-ACCEPTANCE-MATRIX.md#ov05-disposition-register) and earlier
-closeouts give to SPEC-003 or Phase 03. The register's deferrals still await the owner's approval.
+closeouts give to SPEC-003 or Phase 03. The owner approved the register's deferrals on 2026-12-17.
+O-40 and O-41 are required in SPEC-003 and must close before 003.6 activates a live model.
 
 | Obligation | Sub-spec |
 |---|---|
@@ -82,7 +83,8 @@ closeouts give to SPEC-003 or Phase 03. The register's deferrals still await the
 | Crash between `attempt.finished` and `error.detected` (02.6) | 003.R |
 | Interrupted grant revocation raises `TransitionRejected` | 003.R |
 | Manual LangSmith export, no automatic evaluator | 003.5 |
-| Cross-process clock lead | 003.R |
+| O-40 model-related unrecoverable pauses have no way to continue or cancel (required) | 003.R |
+| O-41 cross-process clock lead (required) | 003.R |
 | Sequential recovery (02.3) | 003.4 |
 | Installed wheel has no BAML sources or policy | 003.5 |
 | Redaction residual, pattern-based secret detection, unattested and non-preemptible handlers | 003.5, 003.4 |
