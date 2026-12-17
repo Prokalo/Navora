@@ -105,10 +105,16 @@ PROVIDER_PACKAGES = {
     "google_generativeai",
     "groq",
     "langchain_anthropic",
+    "langchain_aws",
+    "langchain_cohere",
+    "langchain_google_genai",
+    "langchain_google_vertexai",
     "langchain_groq",
+    "langchain_mistralai",
     "langchain_openai",
     "litellm",
     "mistralai",
+    "ollama",
     "openai",
 }
 # Required before SPEC-003 and imported by nothing under src/.
