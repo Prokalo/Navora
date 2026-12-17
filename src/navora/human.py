@@ -124,6 +124,11 @@ class GateStatus(StrEnum):
     REVOKED = "REVOKED"
 
 
+def _revoked(ledger: Ledger, run_id: UUID, decision_id: UUID) -> bool:
+    """A revocation is read as the recorded fact: the clock may be earlier than it."""
+    return ledger.find(run_id, "human.invalidated", str(decision_id)) is not None
+
+
 def gate_status(ledger: Ledger, run_id: UUID, decision_id: UUID) -> GateStatus:
     state = ledger.state(run_id)
     decision, binding = (
@@ -132,6 +137,7 @@ def gate_status(ledger: Ledger, run_id: UUID, decision_id: UUID) -> GateStatus:
     )
     expired = ledger.clock() >= binding.expires_at
     if decision.status == DecisionStatus.PENDING:
+        expired = expired or _revoked(ledger, run_id, decision_id)
         return GateStatus.EXPIRED if expired else GateStatus.PENDING
     if decision.selected_action == Action.REJECT:
         return GateStatus.REJECTED
@@ -139,7 +145,7 @@ def gate_status(ledger: Ledger, run_id: UUID, decision_id: UUID) -> GateStatus:
         return GateStatus.CANCELLED
     if binding.consumed:  # a terminal decision stays as it was spent
         return GateStatus.CONSUMED
-    if ledger.find(run_id, "human.invalidated", str(decision_id)) is not None:
+    if _revoked(ledger, run_id, decision_id):
         return GateStatus.REVOKED
     return GateStatus.EXPIRED if expired else GateStatus.AUTHORIZED
 
@@ -171,7 +177,9 @@ class HumanGate:
             if existing is None:
                 break
             binding = state.bindings[str(decision_id)]
-            expired = self.ledger.clock() >= binding.expires_at
+            expired = self.ledger.clock() >= binding.expires_at or _revoked(
+                self.ledger, run_id, decision_id
+            )
             # A recorded rejection is final even if recovery happens after expiry.
             refused = (
                 existing.status == DecisionStatus.RESOLVED
@@ -328,7 +336,9 @@ class HumanGate:
         binding = state.bindings[str(decision_id)]
         if binding.consumed:
             return decision
-        if self.ledger.clock() >= binding.expires_at:
+        if self.ledger.clock() >= binding.expires_at or _revoked(
+            self.ledger, run_id, decision_id
+        ):
             raise PersistenceFailure("The authorization expired or was revoked")
         self.ledger.record(
             run_id,

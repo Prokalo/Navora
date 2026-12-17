@@ -1899,13 +1899,14 @@ class ToolEngine:
                     "approval_required",
                     "No valid human authorization covers this operation",
                 )
-            if (
-                self.ledger.clock()
-                >= state.bindings[str(context.approval_id)].expires_at
+            key = str(context.approval_id)
+            # The revocation fact too: the clock may read earlier than it.
+            if self.ledger.clock() >= state.bindings[key].expires_at or (
+                self.ledger.find(context.run_id, "human.invalidated", key) is not None
             ):
                 return _deny(
                     "approval_expired",
-                    "The authorization has expired; a new one is required",
+                    "The authorization has expired or was revoked; a new one is required",
                 )
         root = (
             context.workspace if Scope.WORKSPACE in tool.scopes else context.repository
