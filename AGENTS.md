@@ -18,12 +18,12 @@ deferred work.
   behavior. Local specs live under `specs/` when present. The tracked roadmap and
   closeout notes in `docs/architecture/` describe implementation status.
 - Follow the existing typed contracts in `src/navora/contracts/`, graph routing
+  in `src/navora/graph/`, SQLite ledger in `src/navora/ledger/`, and tool authority
   checks in `src/navora/tools/`. Keep changes focused and reuse existing models,
   validators, and test fixtures.
 - Preserve event replay and compatibility with existing ledgers when changing
   persisted records. See [ledger recovery](docs/architecture/SPEC-002-LEDGER-RECOVERY.md).
 - Preserve default-deny tool authorization across dispatch, retries, resume, and
-  in `src/navora/graph/`, SQLite ledger in `src/navora/ledger/`, and tool authority
   cached results. Keep the offline demos runnable without credentials.
 
 ## Tests and validation
