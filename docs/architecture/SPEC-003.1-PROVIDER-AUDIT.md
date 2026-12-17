@@ -16,7 +16,7 @@ The `ModelAdapter` boundary stays provider-neutral. All decisions are in the
 
 | Evidence | Source |
 |---|---|
-| SDK | `anthropic` 2.22.0 on Python 3.14.7, pydantic 2.14.4; installs beside the locked dependencies. Behaviour pinned by `tests/unit/test_provider_sdk.py` against an in-memory transport |
+| SDK | `anthropic` 2.22.0 on Python 3.14.7, pydantic 2.14.4; installs beside the locked dependencies. `tests/unit/test_provider_sdk.py` pins SDK facts 1, 2 and 4 below against an in-memory transport; facts 3, 5 and 6 come from reading the SDK and are not pinned |
 | Boundary | `tests/graph/test_provider_contract.py` |
 | Managed Agents and retention behaviour | Anthropic documentation read 2026-12-16 (events, sessions, budgets, tools, environments, data retention). **Not verified against the live service** |
 
@@ -86,6 +86,6 @@ A-1 to A-4 are new; none is reachable today, because every model is a mock.
 002.10 merged -+-> 003.2 boundary hardening -> 003.3 adapter (fake transport) -+
                +-> 003.4 isolation and sandbox --------------------------------+-> 003.6 live activation
                +-> 003.5 tracing, revoked results, packaging ------------------+
-               +-> 003.R ledger and recovery leftovers, incl. O-40, O-41 -> 003.6
+               +-> 003.R ledger and recovery leftovers, incl. O-40, O-41 -> 003.6 (proposed)
 003.3 -> 003.7 Managed Agents adapter (optional)
 ```

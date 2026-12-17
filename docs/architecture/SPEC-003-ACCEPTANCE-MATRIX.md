@@ -10,12 +10,12 @@ PASS means shown offline with mocks; it is not production evidence. PLANNED mean
 | ID | Criterion | Evidence | Status |
 |---|---|---|---|
 | AC01 | Provider audited for tool authorization, budgets, retries, cancellation, recovery, sandbox, events, data | audit | PASS, documentation only for live behaviour |
-| AC02 | SDK behaviour that affects the invariants is pinned by tests with no network | `tests/unit/test_provider_sdk.py` | PASS |
+| AC02 | SDK retry behaviour is pinned by tests with no network | `tests/unit/test_provider_sdk.py` (audit SDK facts 1, 2, 4; facts 3, 5, 6 are not pinned: 003.3, for PC08 and PC12) | PASS |
 | AC03 | A reusable provider boundary suite exists | `tests/graph/test_provider_contract.py` | PASS (PC01 to PC05) |
 | AC04 | The core runtime imports no provider SDK | `test_the_core_runtime_loads_no_provider_sdk` | PASS |
 | AC05 | Specification, plan, criteria and dependency map | spec (local), audit, this matrix | PASS |
-| AC06 | Independent review | read-only reviewer: no safety blocker; overstated rows and plan gaps corrected | PASS |
-| AC07 | `make all` | exit 0 on macOS at `279348e`; CI passed on `3b625ea`, with `main` at `44f552e` merged in | PASS |
+| AC06 | Independent review | two read-only reviews, the second (2026-12-17) of the first one's corrections: no safety blocker; findings applied | PASS |
+| AC07 | `make all` | exit 0 on macOS and CI green on the final PR head, both recorded in PR #27 | PASS |
 | AC08 | Owner decides D1 to D5 | [Owner decisions](#owner-decisions-2026-12-17); D3 provisional, D2 deferred to activation | PASS |
 
 ## Owner decisions (2026-12-17)
@@ -27,6 +27,9 @@ PASS means shown offline with mocks; it is not production evidence. PLANNED mean
 | D3 | Starting eval thresholds: every deterministic trajectory check matches; no denied tool executes; no model outcome goes uncharged; the judge scores faithfulness and instruction adherence on every case (`not_scored` blocks) | **provisional**: the owner reviews them before activation (G5) |
 | D4 | `anthropic` becomes a runtime dependency in 003.3, as an optional extra | approved |
 | D5 | The Claude Agent SDK and Codex are not evaluated for now | approved |
+
+For the D3 review: `navora.evals` has no check yet for "denied tool executed" or "uncharged model outcome"
+(003.6 adds them), and the judge threshold only requires that a score exists, so a score of 0.0 would pass.
 
 ## Provider independence
 
@@ -41,18 +44,19 @@ D1 picks the first adapter, not the only one.
 
 | ID | Criterion | Sub-spec | Status |
 |---|---|---|---|
-| PC01 | Refuses every call until activated; a live adapter is `mock=False` and names provider and model | 003.1 closed path; 003.3 activation | PASS closed path only |
+| PC01 | Refuses every call until activated | 003.1 closed path; 003.3 activation | PASS closed path only |
 | PC02 | At most one provider request per call | 003.1 offline; 003.3 with the SDK | PASS offline |
 | PC03 | Only known-safe failures are `TransientFailure` | 003.1 propagation; 003.3 mapping | PASS propagation |
 | PC04 | BAML parses, Pydantic validates, else `InvalidDecision` | 003.1 | PASS |
 | PC05 | Tool calls are data; no provider-hosted tool | 003.1 data; 003.3 request shape | PASS data; request shape PLANNED |
-| PC06 | Every outcome carries tokens and cost | 003.2 | PLANNED (A-1, A-2) |
+| PC06 | Every outcome carries tokens and cost (the suite's `messages -> str` transport changes with it) | 003.2 | PLANNED (A-1, A-2) |
 | PC07 | Output capped, input counted, reservation before every dispatch including retries | 003.2 | PLANNED (A-3, A-4) |
 | PC08 | Cancel token and deadline reach the adapter | 003.2 | PLANNED (O-35) |
 | PC09 | Provider, model, SDK, prompt digest and request ID recorded | 003.2 | PLANNED |
 | PC10 | Resume needs no provider state | 003.3 | PLANNED |
 | PC11 | Unenforceable settings are refused | 003.3 | PLANNED |
 | PC12 | No egress beyond the provider, no telemetry | 003.3 | PLANNED |
+| PC13 | A live adapter is `mock=False` and names provider and model | 003.3 | PLANNED |
 
 ## Activation (all required before a live request)
 
@@ -64,6 +68,9 @@ D1 picks the first adapter, not the only one.
 | G4 | Finite token and cost budgets | PLANNED, 003.6 |
 | G5 | Owner has reviewed the D3 thresholds, and they are met on a recorded isolated run | PLANNED, 003.6 |
 | G6 | Owner approves provider, model, spend ceiling (D2) | BLOCKED, deferred until activation |
+
+One exception, or G5 could never be met: after G1 to G4, the owner may approve a single bounded eval run
+(provider, model, spend ceiling, isolated project). Only that run is live before G5 passes.
 
 | ID | Sandbox criterion | Status |
 |---|---|---|
@@ -79,7 +86,8 @@ D1 picks the first adapter, not the only one.
 
 Every item the [SPEC-002.10 register](SPEC-002.10-ACCEPTANCE-MATRIX.md#ov05-disposition-register) and earlier
 closeouts give to SPEC-003 or Phase 03. The owner approved the register's deferrals on 2026-12-17.
-O-40 and O-41 are required in SPEC-003 and must close before 003.6 activates a live model.
+O-40 and O-41 are required in SPEC-003. **Proposed, not yet approved:** they sit in 003.R, which closes before
+003.6 activates a live model.
 
 | Obligation | Sub-spec |
 |---|---|
