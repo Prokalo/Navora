@@ -6,7 +6,8 @@ from time import monotonic
 
 # NTP and VM clock sync step back by milliseconds; the timers treat any step as tampering.
 SLEW = timedelta(seconds=1)
-# A lead over the host is given back at 500 ppm, so clock drift never adds up to SLEW.
+# A lead over the host is given back at 500 ppm, so drift does not add up to SLEW
+# unless the host clock runs more than 500 ppm slow.
 BLEED = 0.0005
 _lock = threading.Lock()
 _latest, _anchor = datetime.min.replace(tzinfo=UTC), 0.0
