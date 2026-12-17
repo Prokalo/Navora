@@ -82,6 +82,9 @@ SCENARIOS = {
 }
 
 
+SLICE_COUNTS = {"l2_rework": 8, "l3_diagnosis": 24, "l3_revalidation": 64}
+
+
 FAILING = {
     "l3_diagnosis",
     "l3_revalidation",
@@ -128,8 +131,7 @@ def copy_world(world):
     return deepcopy(world, {id(world.ledger): None, id(world.scripts): scripts})
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS)
-def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario, monkeypatch):
+def capture_recovery_baseline(tmp_path, scenario):
     counter = CrashAt(0)
     factory = Factory(tmp_path, **SCENARIOS[scenario])
     runtime = factory.runtime
@@ -157,7 +159,7 @@ def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario, monkeypa
         kwargs["durability"] = "sync" if graph.checkpointer else "async"
         return invoke(graph, *args, **kwargs)
 
-    with monkeypatch.context() as capture:
+    with closing(runtime.checkpointer.conn), pytest.MonkeyPatch.context() as capture:
         capture.setattr(MasterGraph, "_node", capture_node)
         capture.setattr(CompiledStateGraph, "invoke", invoke_for_snapshot)
         done = drive(factory, factory.start())
@@ -183,29 +185,57 @@ def test_crashing_at_every_boundary_changes_nothing(tmp_path, scenario, monkeypa
     assert kinds == required
     assert max(expected["effects"].values()) >= 1
 
-    starts = [*snapshots, len(counter.seen)]
+    return factory, done, expected, snapshots, counter.seen
+
+
+@pytest.fixture(scope="module")
+def recovery_baselines():
+    return {}
+
+
+@pytest.mark.parametrize(
+    ("scenario", "slice_index"),
+    [
+        pytest.param(scenario, index, id=f"{scenario}-{index + 1:02d}")
+        for scenario in SCENARIOS
+        for index in range(SLICE_COUNTS[scenario])
+    ],
+)
+def test_crashing_at_every_boundary_changes_nothing(
+    tmp_path_factory, recovery_baselines, scenario, slice_index
+):
+    if scenario not in recovery_baselines:
+        recovery_baselines[scenario] = capture_recovery_baseline(
+            tmp_path_factory.mktemp(scenario), scenario
+        )
+    factory, done, expected, snapshots, seen = recovery_baselines[scenario]
+    database = factory.runtime.ledger.path
+    starts = [*snapshots, len(seen)]
     assert starts[0] == 0
+    slice_count = SLICE_COUNTS[scenario]
     for start, end in pairwise(starts):
         snapshot, world, transport = snapshots[start]
-        points = counter.seen[start:end]
+        points = seen[start:end]
         for offset, point in enumerate(points, start=1):
+            # Spread early boundaries, which have more work left to resume.
+            if (start + offset - 1) % slice_count != slice_index:
+                continue
             # Reuse the paths and IDs bound into the saved operations.
-            factory.runtime.checkpointer.conn.close()
             backup(snapshot, database)
             factory.world, factory.transport = copy_world(world), deepcopy(transport)
             crash = CrashAt(offset)
             runtime = factory.restart(crash=crash)
-            with pytest.raises(Crash) as caught, run_lock(database, done.run_id):
-                runtime._drive(done.run_id, None)
-            assert caught.value.args == (point,)
-            assert crash.seen == points[:offset]
-            runtime.checkpointer.conn.close()
+            with closing(runtime.checkpointer.conn):
+                with pytest.raises(Crash) as caught, run_lock(database, done.run_id):
+                    runtime._drive(done.run_id, None)
+                assert caught.value.args == (point,)
+                assert crash.seen == points[:offset]
             runtime = factory.restart()
-            outcome = drive(factory, runtime.resume(done.run_id))
-            actual = summary(factory, outcome)
-            assert actual == expected, f"crash {start + offset} at {point}"
-            runtime.ledger.replay(outcome.run_id)
-    factory.runtime.checkpointer.conn.close()
+            with closing(runtime.checkpointer.conn):
+                outcome = drive(factory, runtime.resume(done.run_id))
+                actual = summary(factory, outcome)
+                assert actual == expected, f"crash {start + offset} at {point}"
+                runtime.ledger.replay(outcome.run_id)
 
 
 def test_state_rebuilds_from_events_alone(tmp_path):
