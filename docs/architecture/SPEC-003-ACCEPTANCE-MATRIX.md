@@ -15,7 +15,7 @@ PASS means shown offline with mocks; it is not production evidence. PLANNED mean
 | AC04 | The core runtime imports no provider SDK | `test_the_core_runtime_loads_no_provider_sdk` | PASS |
 | AC05 | Specification, plan, criteria and dependency map | spec (local), audit, this matrix | PASS |
 | AC06 | Independent review | read-only reviewer: no safety blocker; overstated rows and plan gaps corrected | PASS |
-| AC07 | `make all` | gate | PENDING |
+| AC07 | `make all` | exit 0 on macOS at `279348e`; later commits change documents only | PASS |
 | AC08 | Owner decides D1 to D4 and approves | owner | BLOCKED |
 
 ## Provider boundary
