@@ -18,7 +18,8 @@ from navora.tools.contracts import UncertainEffect
 def quick(monkeypatch):
     """Tool limits short enough for a stuck worker to be quarantined."""
     data = offline.policy().model_dump()
-    short = {"inactivity_seconds": 0.2, "absolute_seconds": 0.4}
+    # Healthy read-only tools get these limits too: leave room for a loaded CI runner.
+    short = {"inactivity_seconds": 1.0, "absolute_seconds": 2.0}
     data["tools"]["timeouts"]["read_only"] = short
     data["tools"]["timeouts"]["tests"] = short
     data["factory"]["execution_control"] = {"cancellation_grace_seconds": 0.05}
