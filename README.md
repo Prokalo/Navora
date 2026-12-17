@@ -18,7 +18,8 @@ make graph-images                    # also write local PNGs to docs/architectur
 ```
 
 Neither demo needs a provider, credentials or a network. The runtime turns LangSmith tracing
-off for its process, so `LANGSMITH_TRACING` in your environment sends nothing.
+off for its process, so `LANGSMITH_TRACING` in your environment sends nothing. Sending a run to
+LangSmith is a separate, explicit step: see [Evaluation](#evaluation).
 
 ### Viewing the graphs
 
@@ -41,6 +42,40 @@ including formatting, lint, type checks, and pytest with branch coverage.
 The test suite includes the BAML generated-client drift check.
 The PR description check uses the [pull request template](.github/pull_request_template.md)
 to require a spec ID, context, summary, acceptance criteria status, and verification results.
+
+## Evaluation
+
+The runtime makes every pass or fail decision (permissions, revocations, schemas, budgets) and
+records it. `src/navora/evals/` only scores that record, after the fact: the runtime imports
+none of it and never reads a score.
+
+- **CI (offline).** `tests/graph/test_evals.py` runs four mock scenarios through
+  `langsmith.evaluate(..., upload_runs=False)` and fails when a run's final status or tool
+  sequence changes. It also reports efficiency and cost (model and tool calls, failures, retries,
+  tokens, cost, elapsed time). No API key or network is used.
+- **Online (opt-in).** Send one finished or waiting run, with those metrics as feedback:
+
+  ```sh
+  LANGSMITH_API_KEY=... uv run python -m navora.evals.export \
+    --database path/to/navora.db --run-id <uuid> --project <name>
+  ```
+
+  It reads `LANGSMITH_ENDPOINT` if set. Nothing runs it for you, and a failed export leaves the
+  ledger and run as they were.
+
+**What leaves your machine:** the run id; the specification name, objective, requirements,
+acceptance criteria and constraints; for each recorded step its type, time, spec id and, where
+present, tool name, role, status, stage, trigger and token usage; each completed agent's role,
+status and answer; and the scores. Text is as the ledger stored it, so secret-shaped values are
+already `[REDACTED]`. That redaction matches patterns only: business content and any path a model
+wrote into an answer are sent. Prompts, tool arguments and results, configuration, repository
+paths, human replies, host details and `LANGSMITH_*` variables are not sent.
+
+**LLM-as-a-judge.** `llm_judge(judge)` scores response quality, faithfulness, groundedness and
+instruction adherence from 0 to 1; pass `judge=` to `export_run`. No provider is wired and no real
+model has been called (SPEC-003): you supply the callable, and whatever it sends to a model also
+leaves your machine. A missing or malformed answer is reported as `not_scored`, never as a pass.
+The judge does not see tool results, so groundedness is judged against the task and the answers.
 
 ## Core graph
 

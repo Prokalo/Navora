@@ -1,0 +1,376 @@
+"""Runtime and LangSmith split: the runtime decides and records, evaluators only read the record."""
+
+import json
+import socket
+import subprocess
+import sys
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+import pytest
+from factory import THREE, Factory
+from langsmith import Client, evaluate
+from langsmith.schemas import Example
+from langsmith.utils import get_env_var
+
+from navora.contracts.state import AcceptanceCriterion, Requirement
+from navora.evals.evaluators import (
+    RUBRIC,
+    efficiency,
+    llm_judge,
+    status_match,
+    trajectory_match,
+)
+from navora.evals.export import export_run, main
+from navora.evals.trajectory import trajectory
+from navora.graph.mocks import MockModel
+
+
+@pytest.fixture
+def sink():
+    """A loopback stand-in for the LangSmith API that keeps every request body."""
+    seen = []
+
+    class Sink(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = self.rfile.read(int(self.headers.get("content-length") or 0))
+            seen.append((self.command, self.path, body))
+            reply = b"{}"
+            if self.path.startswith("/sessions"):
+                reply = json.dumps(
+                    [
+                        {
+                            "id": "00000000-0000-4000-8000-000000000001",
+                            "tenant_id": "00000000-0000-4000-8000-000000000002",
+                            "name": "navora-test",
+                            "start_time": "2026-01-01T00:00:00Z",
+                            "reference_dataset_id": None,
+                        }
+                    ]
+                ).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        do_POST = do_PATCH = do_GET
+
+        def log_message(self, *arguments):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", seen
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# The accepted trajectories of the offline mock scenarios: a change here is a regression to review.
+DELIVERY = [
+    "push_branch",
+    "create_pull_request",
+    "greptile_review",
+    "run_ci_checks",
+    "run_ci_checks",
+    "merge_pull_request",
+    "deploy",
+]
+MERGES = ["merge_child", "run_tests"] * 3
+INTERFACE_FAILURE = {
+    "stage": "integration",
+    "failed": ("tests/interface",),
+    "tests": ("tests/interface",),
+    "failures": [["api"]],
+}
+SCENARIOS = {
+    "l1": ({"score": 20}, ["run_tests", *DELIVERY]),
+    "l2": ({"score": 60}, ["run_tests", *DELIVERY]),
+    "l3": (
+        {"score": 90, "children": THREE},
+        ["run_tests"] * 3 + MERGES + ["run_tests", *DELIVERY],
+    ),
+    "l3-integration-failure": (
+        {
+            "score": 85,
+            "children": THREE,
+            "scripts": {"integration:ui": [False], "diagnose": [INTERFACE_FAILURE]},
+        },
+        ["run_tests"] * 3
+        + MERGES
+        + ["get_failed_tests", "get_merge_conflicts", "get_git_diff"]
+        + ["get_dependency_graph", "run_tests"]
+        + ["run_tests", "merge_child", "run_tests", "merge_child", "run_tests"]
+        + ["run_tests", *DELIVERY],
+    ),
+}
+
+
+def recorded(path, **options):
+    """Run one mock scenario to its end and project what it recorded."""
+    factory = Factory(path, **options)
+    done = factory.finish(factory.start())
+    return trajectory(factory.runtime.ledger, done.run_id)
+
+
+def test_regression_evals_run_locally_without_network_or_api_key(tmp_path, monkeypatch):
+    for name in ("LANGSMITH_API_KEY", "LANGCHAIN_API_KEY", "LANGSMITH_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    get_env_var.cache_clear()
+    reached = []
+
+    def refuse(self, address):
+        reached.append(address)
+        raise OSError("network is off")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket.socket, "connect_ex", refuse)
+
+    def target(inputs):
+        path = tmp_path / inputs["scenario"]
+        path.mkdir()
+        return recorded(path, **SCENARIOS[inputs["scenario"]][0])
+
+    try:
+        results = evaluate(
+            target,
+            data=[
+                Example(
+                    id=uuid.uuid4(),
+                    inputs={"scenario": name},
+                    outputs={"status": "COMPLETED", "tools": tools},
+                )
+                for name, (_, tools) in SCENARIOS.items()
+            ],
+            evaluators=[status_match, trajectory_match, efficiency],
+            client=Client(
+                api_url="http://127.0.0.1:1",
+                api_key="offline",
+                auto_batch_tracing=False,
+            ),
+            upload_runs=False,
+        )
+        rows = list(results)
+    finally:
+        get_env_var.cache_clear()
+
+    assert len(rows) == len(SCENARIOS)
+    for row in rows:
+        name = row["example"].inputs["scenario"]
+        assert not row["run"].error, row["run"].error
+        scores = {item.key: item.score for item in row["evaluation_results"]["results"]}
+        assert scores["status_match"] == scores["trajectory_match"] == 1, name
+        assert scores["model_calls"] > 0 and scores["tool_failures"] == 0
+        assert scores["input_tokens"] == 100 * scores["model_calls"]
+        assert scores["retries"] == (name == "l3-integration-failure")
+    assert reached == []
+
+
+def test_a_changed_trajectory_scores_zero(tmp_path):
+    run = recorded(tmp_path, score=20)
+    changed = {"status": "FAILED", "tools": ["deploy"]}
+    assert status_match(run, changed)["score"] == 0
+    assert trajectory_match(run, changed)["score"] == 0
+
+
+class FakeClient:
+    def __init__(self, fail=None):
+        self.runs, self.feedback, self.fail = [], [], fail
+
+    def create_run(self, **run):
+        if self.fail:
+            raise self.fail
+        self.runs.append(run)
+
+    def read_project(self, *, project_name):
+        return SimpleNamespace(id=uuid.uuid4())
+
+    def create_feedback(self, run_id, **feedback):
+        self.feedback.append(feedback)
+
+
+SECRET = "sk-abcdefghijklmnop1234"
+
+
+def secret_run(path, monkeypatch, prompts):
+    """A waiting run whose task and agent answer both carried a secret-shaped value."""
+    complete = MockModel.complete
+
+    def leaky(self, request):
+        prompts.extend(
+            item.content for item in request.context if item.ref == "instructions"
+        )
+        response = complete(self, request)
+        if request.role != "orchestrator":
+            return response
+        final = {**response.final, "risk_assessment": f"the key is {SECRET}"}
+        return response.model_copy(update={"final": final})
+
+    monkeypatch.setattr(MockModel, "complete", leaky)
+    factory = Factory(path)
+    waiting = factory.runtime.start(
+        factory.runtime.intake(
+            project_id=uuid.uuid4(),
+            spec_name="root",
+            objective=f"Add billing with {SECRET}",
+            requirements=(Requirement(key="R1", text="Bill customers"),),
+            acceptance_criteria=(
+                AcceptanceCriterion(
+                    key="A1", text="It works", requirement_keys=("R1",)
+                ),
+            ),
+        )
+    )
+    assert waiting.status == "WAITING"
+    return factory, waiting
+
+
+def test_the_export_command_sends_only_the_redacted_projection(
+    tmp_path, monkeypatch, sink
+):
+    url, seen = sink
+    prompts = []
+    factory, waiting = secret_run(tmp_path, monkeypatch, prompts)
+    database = factory.runtime.ledger.path
+    before = factory.runtime.ledger.events(waiting.run_id)
+    monkeypatch.setenv("LANGSMITH_ENDPOINT", url)
+    monkeypatch.setenv("LANGSMITH_API_KEY", "dummy")
+    monkeypatch.setenv("LANGSMITH_HOST_NOTE", "ambient-marker")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    get_env_var.cache_clear()
+    arguments = ["--database", str(database), "--run-id", str(waiting.run_id)]
+    try:
+        main([*arguments, "--project", "navora-test"])
+    finally:
+        get_env_var.cache_clear()
+
+    posted = [body for method, _, body in seen if method == "POST"]
+    wire = b"".join(posted).decode()
+    assert "[REDACTED]" in wire and SECRET not in wire
+    assert prompts and not any(prompt[:80] in wire for prompt in prompts)
+    for local in (str(tmp_path), "ambient-marker", "runtime_version", "mock-token"):
+        assert local not in wire
+    run, *feedback = (json.loads(body) for body in posted)
+    assert set(run["inputs"]) == {
+        "spec_name",
+        "objective",
+        "requirements",
+        "acceptance_criteria",
+        "constraints",
+    }
+    assert set(run["outputs"]) == {"status", "steps", "outputs"}
+    assert {item["key"] for item in feedback} == {
+        item["key"]
+        for item in efficiency(trajectory(factory.runtime.ledger, waiting.run_id))
+    }
+    assert factory.runtime.ledger.events(waiting.run_id) == before
+
+
+def test_the_export_is_off_without_an_api_key(tmp_path, monkeypatch, sink):
+    url, seen = sink
+    monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
+    monkeypatch.setenv("LANGSMITH_ENDPOINT", url)
+    arguments = ["--database", str(tmp_path / "x.db"), "--run-id", str(uuid.uuid4())]
+    with pytest.raises(SystemExit):
+        main([*arguments, "--project", "navora-test"])
+    assert seen == [] and not (tmp_path / "x.db").exists()
+
+
+def test_a_failed_export_leaves_the_run_as_it_was(tmp_path):
+    factory = Factory(tmp_path)
+    waiting = factory.start()
+    ledger = factory.runtime.ledger
+    before = ledger.events(waiting.run_id)
+
+    with pytest.raises(ConnectionError):
+        export_run(
+            ledger.path,
+            waiting.run_id,
+            client=FakeClient(fail=ConnectionError("down")),
+            project="p",
+        )
+
+    assert ledger.events(waiting.run_id) == before
+    assert factory.finish(waiting).status == "COMPLETED"
+
+
+def test_only_a_recorded_finished_or_waiting_run_is_exported(tmp_path, ledger, run_id):
+    client = FakeClient()
+    for database, wanted in (
+        (tmp_path / "missing.db", run_id),
+        (ledger.path, uuid.uuid4()),  # unknown
+        (ledger.path, run_id),  # accepted, not yet run
+    ):
+        with pytest.raises(ValueError):
+            export_run(database, wanted, client=client, project="p")
+    assert client.runs == [] and not (tmp_path / "missing.db").exists()
+
+
+def verdict(**change):
+    mark = {"score": 1.0, "reason": "fine"}
+    return {**dict.fromkeys(RUBRIC, mark), **change}
+
+
+def test_judge_scores_are_attached_to_the_exported_run(tmp_path):
+    factory = Factory(tmp_path)
+    done = factory.finish(factory.start())
+    asked, client = [], FakeClient()
+
+    def judge(request):
+        asked.append(request)
+        return verdict(faithfulness={"score": 0.5, "reason": f"quotes {SECRET}"})
+
+    export_run(
+        factory.runtime.ledger.path,
+        done.run_id,
+        client=client,
+        project="p",
+        judge=judge,
+    )
+
+    scores = {item["key"]: item for item in client.feedback}
+    assert scores["faithfulness"]["score"] == 0.5
+    assert scores["faithfulness"]["comment"] == "quotes [REDACTED]"
+    assert set(RUBRIC) <= set(scores)
+    assert set(asked[0]) == {"rubric", "task", "outputs"} and asked[0]["outputs"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        {},
+        "1.0",
+        verdict(extra={"score": 1.0, "reason": "x"}),
+        verdict(groundedness={"score": 1.5, "reason": "x"}),
+        verdict(groundedness={"score": True, "reason": "x"}),
+        verdict(groundedness={"score": float("nan"), "reason": "x"}),
+        verdict(groundedness={"score": 1.0}),
+        ConnectionError("no model"),
+    ],
+)
+def test_a_bad_or_missing_judge_answer_is_not_scored(answer):
+    def judge(request):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    results = llm_judge(judge)({"task": {}, "outputs": []})
+
+    assert [item["key"] for item in results] == list(RUBRIC)
+    assert all(
+        item["score"] is None and item["value"] == "not_scored" for item in results
+    )
+
+
+def test_the_runtime_imports_no_evaluation_code():
+    loaded = "import sys, navora.graph.runtime; print('navora.evals' in sys.modules)"
+    done = subprocess.run(
+        [sys.executable, "-c", loaded], capture_output=True, text=True, check=True
+    )
+    assert done.stdout.strip() == "False"
