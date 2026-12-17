@@ -156,7 +156,8 @@ def capture_recovery_baseline(tmp_path, scenario):
 
     def invoke_for_snapshot(graph, *args, **kwargs):
         # The preceding checkpoint must be committed before the next node takes a copy.
-        kwargs["durability"] = "sync" if graph.checkpointer else "async"
+        if graph.checkpointer:
+            kwargs["durability"] = "sync"
         return invoke(graph, *args, **kwargs)
 
     with closing(runtime.checkpointer.conn), pytest.MonkeyPatch.context() as capture:
