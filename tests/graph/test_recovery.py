@@ -82,7 +82,7 @@ SCENARIOS = {
 }
 
 
-SLICE_COUNTS = {"l2_rework": 8, "l3_diagnosis": 16, "l3_revalidation": 24}
+SLICE_COUNTS = {"l2_rework": 8, "l3_diagnosis": 24, "l3_revalidation": 64}
 
 
 FAILING = {
