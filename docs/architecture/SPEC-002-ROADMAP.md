@@ -19,7 +19,7 @@ version controlled. Current dispositions of every open item are in the
 | 02.7 | Retries, reservations, watchdogs | `graph/retry.py`, `graph/attempts.py`, `graph/supervised.py`, `backoff.py`, `watchdog.py`, `control.py`, `tools/engine.py` | **Complete offline** against SPEC-002.7, owner-approved 2026-12-12; evidence, decision map and deferrals in the [closeout](SPEC-002.7-CLOSEOUT.md) and [decision map](SPEC-002.7-DECISION-MAP.md) |
 | 02.8 | Human gate, mock Telegram, resume | `human.py` | Implemented offline with mocks; limits in [ledger recovery](SPEC-002-LEDGER-RECOVERY.md) |
 | 02.9 | Event sourcing, projections, checkpoints, reconciliation | `ledger/`, `graph/recovery.py`, `graph/runtime.py`, `contracts/committed_events.py` | **Complete offline** against SPEC-002.9 (PS01 to PS28), merged as PR #21; evidence and limits in the [closeout](SPEC-002.9-CLOSEOUT.md) |
-| 02.10 | Offline validation and regressions | `tests/`, demos | Verified locally, **not closed**: owner approval and CI pending ([closeout](SPEC-002.10-CLOSEOUT.md)) |
+| 02.10 | Offline validation and regressions | `tests/`, demos | Verified and CI green, **not closed**: owner approval of the deferrals and closeout pending ([closeout](SPEC-002.10-CLOSEOUT.md)) |
 
 "Implemented early" is not a claim of compliance. Passing tests with mocks do not
 show production readiness.
