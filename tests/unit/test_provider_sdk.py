@@ -5,6 +5,7 @@ SPEC-003 adapter relies on, so an SDK upgrade that changes one fails here.
 """
 
 import ast
+import re
 import tomllib
 from pathlib import Path
 
@@ -52,7 +53,7 @@ def failing(status=None, headers=(), **options):
 
 
 @pytest.mark.parametrize("call", CALLS)
-@pytest.mark.parametrize("status", [None, 429, 500])
+@pytest.mark.parametrize("status", [None, 408, 409, 429, 500])
 def test_the_default_client_repeats_a_post_without_an_idempotency_key(call, status):
     client, seen = failing(status)
     with pytest.raises(anthropic.APIError):
@@ -96,17 +97,29 @@ def test_a_managed_agent_model_takes_no_sampling_setting_or_output_cap():
 
 PROVIDER_PACKAGES = {
     "anthropic",
+    "boto3",
     "claude_agent_sdk",
+    "cohere",
+    "google",
+    "google_genai",
+    "google_generativeai",
     "groq",
     "langchain_anthropic",
     "langchain_groq",
     "langchain_openai",
+    "litellm",
+    "mistralai",
     "openai",
 }
+# Required before SPEC-003 and imported by nothing under src/.
+UNUSED_DEPENDENCIES = {"langchain_groq"}
 
 
 def test_the_core_runtime_loads_no_provider_sdk():
-    """SPEC-003 section 6: activation is gated; the SDK is a development dependency only."""
+    """SPEC-003 section 6: activation is gated, and no vendor SDK is required to run the core.
+
+    Static imports only. 003.3 exempts its adapter module here, and nothing else.
+    """
     imported = set()
     for path in (ROOT / "src" / "navora").rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
@@ -116,4 +129,8 @@ def test_the_core_runtime_loads_no_provider_sdk():
                 imported.add(node.module.split(".")[0])
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     assert not imported & PROVIDER_PACKAGES
-    assert not [d for d in project["dependencies"] if d.startswith("anthropic")]
+    required = {
+        re.match(r"[\w.-]+", d)[0].lower().replace("-", "_")
+        for d in project["dependencies"]
+    }
+    assert not required & (PROVIDER_PACKAGES - UNUSED_DEPENDENCIES)
