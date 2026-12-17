@@ -1,7 +1,8 @@
 # SPEC-002.10 acceptance matrix (M1: OV01 to OV05)
 
 One row per requirement of SPEC-002.2 to 002.9, the parent's section 9, and OV01 to OV26. Summary and
-decisions are in the [closeout](SPEC-002.10-CLOSEOUT.md). Nothing here is an owner approval.
+decisions are in the [closeout](SPEC-002.10-CLOSEOUT.md). The owner approved the deferral register, the threat
+model and the closeout on 2026-12-17.
 
 - Tested code revision: `91ea4da095702d71b7f89edbd5e61335c0339167` (branch `spec-002.10`, includes `main` through
   PR #28). Later commits change documents only.
@@ -11,6 +12,8 @@ decisions are in the [closeout](SPEC-002.10-CLOSEOUT.md). Nothing here is an own
   (1,766 passed, no failure) and accepted the earlier successful serial runs. The last complete one, 2,844
   passed, was on `4cf53ab`, before the clock, revocation, tracing, evaluation, diagnosis-loop and test-split
   changes.
+- **Verification limitation (owner-approved):** the earlier Linux failures under load were not reproduced; the
+  old code passed under the same load.
 - Evidence paths are under `specs/002-spec-core-graph/evidence-002.10/` (local, git-ignored).
 - `check_matrix.py` there fails if a row is missing or duplicated, or a cited test no longer exists.
 - Mapping for 02.6, 02.8 and 02.9 reuses the closeouts' own tables; the other rows were mapped by test name
@@ -344,7 +347,7 @@ decisions are in the [closeout](SPEC-002.10-CLOSEOUT.md). Nothing here is an own
 | OV02 | Every criterion mapped, cited tests exist | `check_matrix.py` | run | PASS | 4cf53ab | check_matrix.py |
 | OV03 | Direct lifecycle and ledger entry points (residuals need an owner decision, see "OV03 call-path review") | test_ov_contracts.py | run | PASS | 91ea4da | final2/make-all.log |
 | OV04 | Prior test quality, T1, L2, O-08, O-15 | mutation controls | run | PASS | 71c70a4 | ws1/mutations.log |
-| OV05 | Obligations reconciled; deferrals await owner approval | register below | - | BLOCKED | 91ea4da | owner approval of the deferrals |
+| OV05 | Obligations reconciled; deferral register approved by the owner | register below | owner approval | PASS | 91ea4da | owner approval 2026-12-17 |
 | OV06 | L1, L2, L3 success on the runtime | test_ov_e2e.py | run | PASS | 91ea4da | final2/make-all.log |
 | OV07 | Clarify, reject, revise, rework, cancel, recover | test_ov_e2e.py, test_clarification.py, test_revision.py, test_cancellation.py | run | PASS | 91ea4da | final2/make-all.log |
 | OV08 | L3 isolation and revalidation | test_int_l3_isolation.py, test_ig_recovery.py | run | PASS | 91ea4da | final2/make-all.log |
@@ -364,8 +367,8 @@ decisions are in the [closeout](SPEC-002.10-CLOSEOUT.md). Nothing here is an own
 | OV22 | Lockfile, BAML client, static checks, diagrams | ov22.sh | run | PASS | 91ea4da | final2/ov22-drift.log |
 | OV23 | Two independent read-only reviews; blocker re-reviewed | M5 reviewers | run | PASS | 91ea4da | closeout "Independent review" |
 | OV24 | Clean full run and CI green; final serial run waived by the owner on 2026-12-17 | `make all`, CI; serial suite (waived) | run | PASS (with owner-approved exception) | 91ea4da | final2/make-all.log, CI 49970858187 |
-| OV25 | All criteria closed and obligations classified | register below | - | BLOCKED | 91ea4da | owner approval of the deferrals |
-| OV26 | Closeout and SPEC-003 handoff, owner approval | closeout | - | BLOCKED | 91ea4da | owner approval of the closeout |
+| OV25 | All criteria closed and obligations classified | register below | owner approval | PASS | 91ea4da | owner approval 2026-12-17 |
+| OV26 | Closeout and SPEC-003 handoff, owner approval | closeout | owner approval | PASS | 91ea4da | owner approval 2026-12-17 |
 
 ## OV03 call-path review (direct lifecycle and ledger entry points)
 
@@ -381,8 +384,8 @@ decisions are in the [closeout](SPEC-002.10-CLOSEOUT.md). Nothing here is an own
 | Replay and rebuild | Hash chain, evidence and provenance checks (PS07, PS12 to PS14). Reducers do not re-authorize history. | Unkeyed chain: database write access can forge history. |
 
 No path was found by which agent output, tool results, a human reply or a resumed checkpoint reaches the residuals.
-They all need trusted in-process code, which is the current threat model. **Owner decision:** keep that model, or
-open a separate threat-model change.
+They all need trusted in-process code, which is the current threat model. **Owner decision (2026-12-17):**
+trusted in-process code and database writers remain trusted for the offline phase.
 
 ## OV04 test quality
 
@@ -401,8 +404,10 @@ Removing the canonical-run guard alone does not (M6), because the insert step re
 
 ## OV05 disposition register
 
-Every item still open. DEFERRED items are **proposed** until the owner approves them; O-37 and O-38 were
-assigned to SPEC-003 by the owner on 2026-12-16.
+Every item still open. **The owner approved these dispositions on 2026-12-17.** Trusted in-process code and
+database writers remain trusted for the offline phase. O-40 (model-related unrecoverable pauses) and O-41 (the
+cross-process clock discrepancy) must be addressed in SPEC-003. Every other deferral is approved for the phase
+named.
 
 | ID | Item | Risk | What could go wrong | Rationale | Destination |
 |---|---|---|---|---|---|
@@ -420,7 +425,7 @@ assigned to SPEC-003 by the owner on 2026-12-16.
 | - | A crash between `attempt.finished` and `error.detected` loses cause and route (02.6) | Low | Resumes as a typed halt with less detail | Needs an atomic two-event write | SPEC-003 |
 | - | A grant revocation interrupted before `retry.grant_changed` leaves the grant selectable; the ledger then refuses the reservation with an uncaught `TransitionRejected` | Low | A crash-window error instead of a clean refusal | Fails closed; no normal path reaches a reserve before the revocation is re-run | SPEC-003 |
 | - | The LangSmith export is a command the owner runs; no automatic online evaluator runs | Low | Production runs are not scored unless exported | Automatic export belongs with the production tracing configuration (O-38) | SPEC-003 |
-| - | Cross-process clock lead: a stamp written while the clock was behind lasts at most 1 s longer in another process; a restart inside the lead holds the run | Low | An authorization or deadline is up to 1 s generous across processes | Persisting the mark is the fix; bounded and fail-closed otherwise | SPEC-003 |
+| O-41 | Cross-process clock discrepancy: a stamp written while the clock was behind lasts at most 1 s longer in another process; a restart inside the lead holds the run | Low | An authorization or deadline is up to 1 s generous across processes | Bounded and fail-closed otherwise; **must be addressed in SPEC-003** | SPEC-003 |
 | - | Recovery is sequential: a hanging run delays others (02.3) | Low | Slower startup recovery | Stuck work is abandoned after its grace (OV18); isolation is O-34 | SPEC-003 |
 | - | Installed wheel has no BAML sources (`source_digest()` hashes nothing) and no policy | Low | A real adapter could pin an empty prompt digest | Matters when the real adapter ships; README covers the policy | SPEC-003 |
 | - | Redaction keeps `x:12345678:<uuid4>` (02.9); pattern-based secret detection; handler code not attested; handlers not preemptible (02.4) | Medium | An unusual secret format could be stored or exported | Tighten when real formats are known | SPEC-003 |
@@ -434,9 +439,10 @@ assigned to SPEC-003 by the owner on 2026-12-16.
 | - | Library-only control functions, WD08 pause API (02.7) | Low | Operator pause is not exposed | Runtime enforcement exists | Phase 05 |
 | O-19 | No owner action revokes a single approval | Medium | A wrong approval can only be stopped by revoking the tool or role, or cancelling | Expiry and revocation on cancel or revise exist; only needed for real delivery | Phase 06 |
 | O-28 | No operator action resolves a paused effect or cancels a held run | High | With real delivery a run could be stuck with a partly shipped change | Mandatory before any real merge or deployment; real mutating tools cannot be registered | Phase 06 |
-| O-20 (rest), N7 | Safe holds with no request: diagnosis retries, stuck model call, spent corrections, budget inside an agent step; storage failure inside an agent invocation; uncertain timer after a clock jump over 1 s | Medium | The run cannot continue or be cancelled | All fail closed and are inspectable (invariant 8); needs the O-28 actions | Phase 06 |
+| O-40 | Model-related unrecoverable pauses, with no request to answer: exhausted diagnosis model retries, a stuck model call, spent corrections, a budget or interruption inside an agent step | Medium | The run cannot continue or be cancelled | Fails closed and is inspectable (invariant 8); **must be addressed in SPEC-003** | SPEC-003 |
+| O-20 (rest), N7 | Other safe holds: a storage failure inside an agent invocation, an uncertain timer after a clock jump over 1 s, a held run that cannot be cancelled | Medium | The run cannot continue or be cancelled | Fails closed and is inspectable (invariant 8); needs the O-28 actions | Phase 06 |
 | N2 | A broad revocation that holds an earlier step does not void a later approval | Medium | After the revocation is lifted an unexpired approval still authorizes the merge | Owner decision 2026-12-09 to keep this | Phase 06 |
-| OV03 residuals | Trusted in-process code can bypass some lifecycle checks, including a direct `retry.reserved` write; a hand-built `ToolEngine` is unbound; the hash chain has no key | Medium | Code or database write access can forge history or authority | No path from untrusted input or runtime entry points (`test_ov_reachability.py`); changing it is a threat-model change | Owner decision |
+| OV03 residuals | Trusted in-process code can bypass some lifecycle checks, including a direct `retry.reserved` write; a hand-built `ToolEngine` is unbound; the hash chain has no key | Medium | Code or database write access can forge history or authority | No path from untrusted input or runtime entry points (`test_ov_reachability.py`); changing it is a threat-model change | Accepted for the offline phase |
 | - | Runs created before tool pins bind by configuration (02.3); `git` is looked up in three directories, POSIX only (02.4) | Low | Legacy runs are unverified against tool code; no Windows | Legacy data only; exercised on Linux and macOS | Accept |
 
 ### Closed with evidence

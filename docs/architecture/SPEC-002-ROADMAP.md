@@ -19,7 +19,7 @@ version controlled. Current dispositions of every open item are in the
 | 02.7 | Retries, reservations, watchdogs | `graph/retry.py`, `graph/attempts.py`, `graph/supervised.py`, `backoff.py`, `watchdog.py`, `control.py`, `tools/engine.py` | **Complete offline** against SPEC-002.7, owner-approved 2026-12-12; evidence, decision map and deferrals in the [closeout](SPEC-002.7-CLOSEOUT.md) and [decision map](SPEC-002.7-DECISION-MAP.md) |
 | 02.8 | Human gate, mock Telegram, resume | `human.py` | Implemented offline with mocks; limits in [ledger recovery](SPEC-002-LEDGER-RECOVERY.md) |
 | 02.9 | Event sourcing, projections, checkpoints, reconciliation | `ledger/`, `graph/recovery.py`, `graph/runtime.py`, `contracts/committed_events.py` | **Complete offline** against SPEC-002.9 (PS01 to PS28), merged as PR #21; evidence and limits in the [closeout](SPEC-002.9-CLOSEOUT.md) |
-| 02.10 | Offline validation and regressions | `tests/`, demos | Verified and CI green, **not closed**: owner approval of the deferrals and closeout pending ([closeout](SPEC-002.10-CLOSEOUT.md)) |
+| 02.10 | Offline validation and regressions | `tests/`, demos | **Complete offline**, owner-approved 2026-12-17; limits and deferrals in the [closeout](SPEC-002.10-CLOSEOUT.md) |
 
 "Implemented early" is not a claim of compliance. Passing tests with mocks do not
 show production readiness.
@@ -134,7 +134,7 @@ revision and cancellation parts of O-20 are closed.
 | O-18 | **Clarification during the initial assessment.** The run is `BLOCKED` with no pending decision, because the gate needs a classified specification. `PreClassificationState` is the contract. |
 | O-19 | Grant revocation and expiry; the record supports revocation but nothing issues it. |
 | O-29 | **From 02.7:** authorization to lift a paused or quarantined scope, and human grants of extra retries. `ExecutionControl` has no resume API on purpose. |
-| O-20 | Undecided policies that pause the run today: revise and replan; propagating one child's cancellation (a finished child stays `COMPLETED`); recovery from exhausted technical or model failures. |
+| O-20 | Undecided policies that pause the run today: revise and replan; propagating one child's cancellation (a finished child stays `COMPLETED`); recovery from exhausted technical or model failures. Model-related recovery is now O-40 (SPEC-003). |
 
 ### 02.9 Event sourcing and persistence
 
@@ -157,6 +157,8 @@ for direct lifecycle writes under PS02, PS05, and PS06.
 | O-37 | **From 02.4 (L7), assigned by the owner 2026-12-16:** results of a revoked tool stay readable through `get_tool_result` and `read_artifact`; decide and enforce per-result access. |
 | O-38 | **From 02.10, assigned by the owner 2026-12-16:** define the production tracing configuration (what is traced, where it goes, redaction, retention). The runtime never live-traces today; only the explicit export in `navora.evals` sends run data. |
 | O-39 | **From 02.10:** wire a real LLM-as-a-judge provider into `navora.evals`. |
+| O-40 | **From 02.10, required in SPEC-003 (owner, 2026-12-17):** model-related unrecoverable pauses (exhausted diagnosis retries, a stuck model call, spent corrections, a budget or interruption inside an agent step) need a way to continue or cancel. |
+| O-41 | **From 02.10, required in SPEC-003 (owner, 2026-12-17):** the cross-process clock discrepancy; a stamp written while the clock was behind lasts up to 1 s longer in another process. |
 | O-33 | **From 02.7:** real SDK and transport retries must be verified against the single retry gate (`graph/attempts.py`); no provider-level retry may stack on it (RV09). |
 | O-34 | **From 02.7:** forced termination. Threads cannot be killed, so a non-cooperative handler or model call is quarantined and abandoned (`ThreadTerminator.force` is always unsupported); isolated processes are needed to terminate it. |
 | O-35 | **From 02.7:** pass the cancel token to model adapters (`ModelAdapter.complete` receives none), so a hung call stops within the grace period instead of burning all of it. |

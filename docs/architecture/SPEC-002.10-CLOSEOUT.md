@@ -1,8 +1,7 @@
 # SPEC-002.10 closeout: offline validation and regressions
 
-**Status: Phase 02 is not closed.** Verification passed. Closure needs the owner's approval of the deferrals
-and of this closeout. Everything here runs on mocked models, transport and delivery; none of it is production
-evidence.
+**Status: approved by the owner on 2026-12-17.** Phase 02 closes when PR #25 merges. Everything here runs on
+mocked models, transport and delivery; none of it is production evidence.
 
 Criterion by criterion, and the full register of open items with risks and destinations:
 [acceptance matrix](SPEC-002.10-ACCEPTANCE-MATRIX.md).
@@ -103,16 +102,29 @@ Read-only reviewers that took no part in the implementation. First round, on `60
 step), fixed and re-reviewed. Second round, on `56a276a`: no blocker; the export message and a clock comment
 were corrected, and two low items are in the register.
 
-## Decisions for the owner
+## Owner approval (2026-12-17)
 
-1. Approve or change the proposed deferrals in the matrix's "OV05 disposition register". O-37 and O-38 are
-   already assigned to SPEC-003.
-2. Threat model: keep trusted in-process code and database writers as trusted.
+The owner approved the deferral register, the threat model and this closeout, on these terms:
+
+- Trusted in-process code and database writers remain trusted for the offline phase.
+- Model-related unrecoverable pauses (O-40) and the cross-process clock discrepancy (O-41) must be addressed in
+  SPEC-003.
+- All remaining deferrals are approved for their assigned phases.
+- The waiver of the final serial run stands.
+- The unreproduced Linux load failures stay documented as a verification limitation.
+
+OV05, OV25 and OV26 pass with these dispositions.
+
+## Verification limitations
+
+- The Linux failures seen under load on `b2359ac` were not reproduced: the old code passed under the same load.
+- The final serial run was waived, and the crash sweeps on the new code under load were stopped before finishing.
 
 ## SPEC-003 handoff
 
 Before real providers or a sandbox:
 
+- **Required:** resolve model-related unrecoverable pauses (O-40) and the cross-process clock discrepancy (O-41).
 - Verify that no SDK or transport retry stacks on the single retry gate (O-33).
 - Terminate non-cooperative workers with isolated processes and pass the cancel token to adapters (O-34, O-35).
 - Give controller operations logical call budgets and real accounting (O-26).
