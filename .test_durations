@@ -324,7 +324,6 @@
     "tests/graph/test_dg5_owners.py::test_an_ownerless_failure_under_the_infrastructure_signature_still_classifies": 0.00010391598334535956,
     "tests/graph/test_dg5_owners.py::test_an_unowned_failure_beside_an_owned_one_is_not_a_child_attribution": 0.00018445798195898533,
     "tests/graph/test_dg5_owners.py::test_every_failure_owned_still_attributes_the_child": 0.00014129106421023607,
-    "tests/graph/test_dg5_owners.py::tests": 0.00014129298506304622,
     "tests/graph/test_dg_assisted.py::test_a_parent_hypothesis_is_verified_the_same_way": 0.6015971249435097,
     "tests/graph/test_dg_assisted.py::test_a_reviewer_rejection_leaves_the_cause_unresolved": 0.8681102909613401,
     "tests/graph/test_dg_assisted.py::test_an_unreproduced_hypothesis_never_reaches_the_reviewer": 0.8650468318955973,
