@@ -859,7 +859,14 @@ class MasterGraph:
             found = self.s.ledger.find(
                 run_id, "integration.failed", f"integration:{first}"
             )
-            if found and found.data["attempt_id"] == str(latest.attempt_id):
+            if (
+                found
+                and found.data["attempt_id"] == str(latest.attempt_id)
+                and not any(  # rework since: the same step is a new integration
+                    item.type == "attempt.started" and item.sequence > found.sequence
+                    for item in self.s.ledger.events(run_id)
+                )
+            ):
                 if latest.status not in TERMINAL:
                     self.s.finish_integration(run_id, latest, Status.FAILED)
                 return {
