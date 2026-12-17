@@ -14,7 +14,7 @@ PASS means shown offline with mocks; it is not production evidence. PLANNED mean
 | AC03 | A reusable provider boundary suite exists | `tests/graph/test_provider_contract.py` | PASS (PC01 to PC05) |
 | AC04 | The core runtime imports no provider SDK | `test_the_core_runtime_loads_no_provider_sdk` | PASS |
 | AC05 | Specification, plan, criteria and dependency map | spec (local), audit, this matrix | PASS |
-| AC06 | Independent review | read-only reviewer | PENDING |
+| AC06 | Independent review | read-only reviewer: no safety blocker; overstated rows and plan gaps corrected | PASS |
 | AC07 | `make all` | gate | PENDING |
 | AC08 | Owner decides D1 to D4 and approves | owner | BLOCKED |
 
@@ -22,13 +22,13 @@ PASS means shown offline with mocks; it is not production evidence. PLANNED mean
 
 | ID | Criterion | Sub-spec | Status |
 |---|---|---|---|
-| PC01 | Refuses every call until activated | 003.1 | PASS |
+| PC01 | Refuses every call until activated; a live adapter is `mock=False` and names provider and model | 003.1 closed path; 003.3 activation | PASS closed path only |
 | PC02 | At most one provider request per call | 003.1 offline; 003.3 with the SDK | PASS offline |
 | PC03 | Only known-safe failures are `TransientFailure` | 003.1 propagation; 003.3 mapping | PASS propagation |
 | PC04 | BAML parses, Pydantic validates, else `InvalidDecision` | 003.1 | PASS |
-| PC05 | Tool calls are data; no provider-hosted tool | 003.1; 003.3 request shape | PASS offline |
+| PC05 | Tool calls are data; no provider-hosted tool | 003.1 data; 003.3 request shape | PASS data; request shape PLANNED |
 | PC06 | Every outcome carries tokens and cost | 003.2 | PLANNED (A-1, A-2) |
-| PC07 | Output capped, input counted, reservation before dispatch | 003.2 | PLANNED (A-3, A-4) |
+| PC07 | Output capped, input counted, reservation before every dispatch including retries | 003.2 | PLANNED (A-3, A-4) |
 | PC08 | Cancel token and deadline reach the adapter | 003.2 | PLANNED (O-35) |
 | PC09 | Provider, model, SDK, prompt digest and request ID recorded | 003.2 | PLANNED |
 | PC10 | Resume needs no provider state | 003.3 | PLANNED |
@@ -50,10 +50,11 @@ PASS means shown offline with mocks; it is not production evidence. PLANNED mean
 |---|---|---|
 | SB01 | The provider executes nothing | PLANNED |
 | SB02 | Every model-requested call goes through `ToolEngine` | met offline (`test_agent_acceptance.py` AC03, AC14) |
-| SB03 | No registered tool mutates real state or runs repository code | met (`test_te_authority.py` AC15) |
+| SB03 | No registered tool mutates real state or runs repository code | mutation met (`test_te_authority.py` AC15); a read-only real tool that runs code is not refused: PLANNED |
 | SB04 | Provider credentials appear in no context, ledger, result or log | PLANNED |
 | SB05 | A model call that ignores cancellation can be ended | PLANNED |
 | SB06 | The simulated `sandbox=True` never admits a real handler | PLANNED |
+| SB07 | Verified OS-level isolation before anything runs generated code or repository tests (SPEC-002 parent 7.3) | PLANNED |
 
 ## Inherited obligations
 
@@ -75,8 +76,9 @@ closeouts give to SPEC-003 or Phase 03. The register's deferrals still await the
 | Provider token accounting and calibration; `null` budgets; context alert rearm and dedup (02.5) | 003.2, 003.6 |
 | No positive proof that BAML tracing is off (02.5) | 003.5 |
 | SDK sandbox coverage of native tools, MCP, hooks, shell, tests (SPEC-002 parent) | 003.4 |
+| Evaluate the Claude Agent SDK or Codex as adapters (SPEC-002 parent, SPEC-000) | not evaluated, owner decision D5 |
 | Mock collectors and runners; thin targeted-test results; parent rework lacks decomposition context (02.6) | 003.4 |
-| Step and token budgets restart after a clarification (02.8) | 003.R |
+| Step and token budgets restart after a clarification (02.8) | 003.2 |
 | Crash between `attempt.finished` and `error.detected` (02.6) | 003.R |
 | Interrupted grant revocation raises `TransitionRejected` | 003.R |
 | Manual LangSmith export, no automatic evaluator | 003.5 |
