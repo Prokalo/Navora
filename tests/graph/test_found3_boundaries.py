@@ -14,7 +14,8 @@ from navora.config import ConfigurationError
 from navora.contracts.evidence import EvidenceError, check_integration
 from navora.contracts.execution import IntegrationCheckpoint, ToolStatus
 from navora.contracts.state import ErrorCategory
-from navora.graph.workflow_tools import MergeChildResult, TestReport, TestRunReport
+from navora.graph import workflow_tools
+from navora.graph.workflow_tools import MergeChildResult, TestRunReport
 from navora.ledger.projection import UnpinnedConfiguration
 from navora.tools.contracts import Actor, ToolCall, ToolContext
 
@@ -103,7 +104,7 @@ def test_a_passing_runner_report_carries_outcomes():
     with pytest.raises(ValidationError):
         TestRunReport(passed=True, **ids)
     assert not TestRunReport(passed=False, failures=("x",), **ids).passed  # still valid
-    assert TestReport(
+    assert workflow_tools.TestReport(
         passed=True
     ).passed  # run_tests 1.0.0 reports of old runs stay valid
 
