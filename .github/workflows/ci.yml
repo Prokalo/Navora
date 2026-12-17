@@ -138,5 +138,5 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         shell: bash
         run: |
-          uv run --locked coverage combine coverage-data/coverage-{1,2,3,4}
+          uv run --locked coverage combine coverage-data/coverage-*
           uv run --locked coverage report --format=markdown | tee -a "$GITHUB_STEP_SUMMARY"
