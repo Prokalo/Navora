@@ -11,9 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 from factory import THREE, Factory
-from langsmith import Client, evaluate
+from langchain_core.tracers.langchain import wait_for_all_tracers
+from langsmith import Client, evaluate, tracing_context
 from langsmith.schemas import Example
-from langsmith.utils import get_env_var
+from langsmith.utils import get_env_var, tracing_is_enabled
 
 from navora.contracts.state import AcceptanceCriterion, Requirement
 from navora.evals.evaluators import (
@@ -68,6 +69,38 @@ def sink():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_runtime_execution_does_not_trace_inside_a_tracing_host(
+    tmp_path, monkeypatch, sink
+):
+    url, seen = sink
+    workers = []
+    complete = MockModel.complete
+
+    def watched(self, request):
+        workers.append((threading.current_thread().name, tracing_is_enabled()))
+        return complete(self, request)
+
+    monkeypatch.setattr(MockModel, "complete", watched)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    get_env_var.cache_clear()
+    client = Client(api_url=url, api_key="dummy", auto_batch_tracing=False)
+    try:
+        factory = Factory(tmp_path)
+        with tracing_context(enabled=True, client=client):
+            done = factory.finish(factory.start())
+            assert tracing_is_enabled() is True  # the host's own setting is restored
+        assert tracing_is_enabled()  # and a Runtime did not switch its env tracing off
+        wait_for_all_tracers()
+    finally:
+        get_env_var.cache_clear()
+    assert done.status == "COMPLETED"
+    assert workers and all(
+        name.startswith("supervised-") and not on for name, on in workers
+    )
+    assert seen == []
 
 
 # The accepted trajectories of the offline mock scenarios: a change here is a regression to review.

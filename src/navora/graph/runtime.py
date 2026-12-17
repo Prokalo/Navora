@@ -8,9 +8,9 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
-import langsmith
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
+from langsmith import tracing_context
 
 from navora.clock import utc_now
 from navora.config import ConfigurationError
@@ -88,8 +88,6 @@ class Runtime:
         repository_ref: str = "repository:assigned",
         revocations: Path = OWNER_REVOCATIONS,
     ):
-        # Offline phase: an ambient LANGSMITH_TRACING would ship run state to a hosted service.
-        langsmith.configure(enabled=False)
         self.repository_ref = repository_ref
         if not Path(revocations).is_absolute():
             raise ConfigurationError("The revocation source must be an absolute path")
@@ -283,6 +281,8 @@ class Runtime:
         if self.ledger.find(run_id, "config.pinned", "config") is None:
             raise UnpinnedConfiguration
 
+    # Run execution never live-traces: LangSmith gets the ledger afterwards (navora.evals).
+    @tracing_context(enabled=False)
     def _drive(self, run_id: UUID, value) -> RunOutcome:
         if refused := self._refused(run_id):
             return refused
@@ -340,6 +340,7 @@ class Runtime:
             self.ledger.replay(run_id)
             self.checkpointer.adopt_legacy(run_id)
 
+    @tracing_context(enabled=False)
     def _reconcile_locked(self, run_id: UUID) -> ReconciliationReport:
         self._require_pinned(run_id)  # reconciliation records events
         return reconcile(

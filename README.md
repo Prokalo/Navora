@@ -17,8 +17,8 @@ make graphs                          # redraw docs/architecture/GRAPHS.md from t
 make graph-images                    # also write local PNGs to docs/architecture/graphs/ (git-ignored)
 ```
 
-Neither demo needs a provider, credentials or a network. The runtime turns LangSmith tracing
-off for its process, so `LANGSMITH_TRACING` in your environment sends nothing. Sending a run to
+Neither demo needs a provider, credentials or a network. The runtime never live-traces a run,
+whatever `LANGSMITH_TRACING` says, and leaves a host application's own tracing alone. Sending a run to
 LangSmith is a separate, explicit step: see [Evaluation](#evaluation).
 
 ### Viewing the graphs
