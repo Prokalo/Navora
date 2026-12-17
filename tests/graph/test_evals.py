@@ -332,6 +332,26 @@ def test_a_failed_export_leaves_the_run_as_it_was(tmp_path):
     assert factory.finish(waiting).status == "COMPLETED"
 
 
+def test_a_failure_after_the_run_left_says_the_data_was_sent(tmp_path):
+    factory = Factory(tmp_path)
+    waiting = factory.start()
+
+    class ScoresFail(FakeClient):
+        def create_feedback(self, run_id, **feedback):
+            raise ConnectionError("down")
+
+    client = ScoresFail()
+    with pytest.raises(RuntimeError, match="was sent.*scores failed"):
+        export_run(
+            factory.runtime.ledger.path,
+            waiting.run_id,
+            client=client,
+            project="p",
+        )
+
+    assert len(client.runs) == 1
+
+
 def test_only_a_recorded_finished_or_waiting_run_is_exported(tmp_path, ledger, run_id):
     client = FakeClient()
     for database, wanted in (

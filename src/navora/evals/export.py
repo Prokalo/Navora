@@ -52,11 +52,17 @@ def export_run(
         outputs={key: run[key] for key in ("status", "steps", "outputs")},
         extra={"metadata": {"navora_run_id": str(run_id)}},
     )
-    session_id = client.read_project(project_name=project).id
-    for score in scores:
-        client.create_feedback(
-            export_id, trace_id=export_id, session_id=session_id, **score
-        )
+    try:
+        session_id = client.read_project(project_name=project).id
+        for score in scores:
+            client.create_feedback(
+                export_id, trace_id=export_id, session_id=session_id, **score
+            )
+    except Exception as error:  # the data has left: do not report that nothing did
+        raise RuntimeError(
+            f"Run {run_id} was sent to LangSmith, but attaching scores failed "
+            f"({type(error).__name__}); exporting again creates a second copy"
+        ) from error
     return scores
 
 
