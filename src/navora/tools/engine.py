@@ -12,7 +12,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from fnmatch import fnmatch
@@ -587,12 +587,13 @@ class ToolEngine:
             if denial := self._authorize(context, tool, arguments, operation_id):
                 return self._reject(context, tool, call, operation_id, denial)
             try:
-                self._advance(
-                    context,
-                    operation_id,
-                    "tool.authorized",
-                    {"budget_limit": self._budget(context, tool)},
-                )
+                with self._controller_slot(context):
+                    self._advance(
+                        context,
+                        operation_id,
+                        "tool.authorized",
+                        {"budget_limit": self._budget(context, tool)},
+                    )
             except BudgetExhausted as exhausted:
                 return self._finish(
                     context,
@@ -1923,8 +1924,38 @@ class ToolEngine:
                 )
         return None
 
+    @contextmanager
+    def _controller_slot(self, context: ToolContext) -> Generator[None]:
+        """O-26: logical Controller operations per specification. Held across count and authorization.
+
+        shortcut: counted from the log (a tool.authorized of a Controller tool.requested), because the
+        projection only counts per execution; the OS lock makes check and authorization one step across
+        processes. Revisit if controller runs get long enough for the scan to matter.
+        """
+        cap = self.policy.factory.budgets.max_controller_calls
+        if cap is None or context.actor != Actor.CONTROLLER:
+            yield
+            return
+        with open(f"{self.ledger.path}.controller-budget.lock", "a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            events = self.ledger.events(context.run_id)
+            mine = {
+                event.operation_id
+                for event in events
+                if event.type == "tool.requested"
+                and event.spec_id == context.spec_id
+                and event.data.get("actor") == Actor.CONTROLLER
+            }
+            used = sum(
+                event.type == "tool.authorized" and event.operation_id in mine
+                for event in events
+            )
+            if used >= cap:
+                raise BudgetExhausted("Controller call budget is exhausted")
+            yield
+
     def _budget(self, context: ToolContext, tool: ToolDefinition) -> int | None:
-        """Logical tool calls per agent execution. Workflow budgets belong to a later controller."""
+        """Logical tool calls per agent execution. Controller operations are capped in _controller_slot."""
         if (
             tool.budget_ref != "agent_tool_calls"
             or context.execution_id is None
