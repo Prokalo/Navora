@@ -534,3 +534,28 @@ Historical Agent events still replay. A cached or unfinished invocation with no
 recorded binding produces an `invocation_unverifiable` failure on the existing
 reconciliation route. Projection rebuild preserves the original evidence and
 cannot recover a missing invocation binding.
+
+## SPEC-003.2 model reservations
+
+Two additive committed events record what a model dispatch may cost, so a ceiling holds across threads, processes
+and restarts. An old history contains neither and replays unchanged; their reducers are audit-only, so the projection
+gains no field and a stored projection from older code stays valid.
+
+| Event | Key | Cause | Accepted while |
+|---|---|---|---|
+| `model.reserved` | `{operation_id}:{dispatch}` | `model.requested` | the invocation runs, the operation is running and has no `model.failed` |
+| `model.settled` | `{operation_id}:{dispatch}` | its `model.reserved` | same; a settlement of a dispatch that was never reserved is refused |
+
+- `Ledger.reserve_model_call` reads the totals and appends `model.reserved` in one `BEGIN IMMEDIATE` transaction.
+  A refusal (`Refused`) writes nothing. The same dispatch with the same facts returns the stored reservation, even
+  if a ceiling has since been crossed; different facts raise `LedgerConflict`. `settle_model_call` follows the same
+  rule. The generic `Ledger.record` refuses both types.
+- Totals (`Ledger.model_charges`, `projection.model_charges`) are computed from the log, not a projected tally: for
+  an operation with a `model.reserved`, each dispatch counts its settlement's usage, else its reservation's worst
+  case; an operation without one counts `model.responded` and `agent.correction` usage exactly as before. The
+  `agent.correction` of a reserved operation is not counted again. Task totals span every execution of the task, so a
+  clarified invocation continues its predecessor's totals.
+- `Ledger.unsettled_dispatches` lists the reservations with no settlement: the crash window of a dispatch that may have
+  reached the provider (recovery policy is milestone 3).
+- Cost: each reservation or total scans the run's model and correction events (a filtered read of `event_log`), not the
+  whole log. A per-run tally in the projection would be O(1) but would not cover a projection stored before it existed.

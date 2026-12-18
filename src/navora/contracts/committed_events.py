@@ -1,6 +1,7 @@
 """Canonical persisted execution events. Foundation publication formats stay in events."""
 
 import json
+import re
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Annotated, Literal, Self
@@ -49,7 +50,7 @@ from navora.contracts.foundation_events import (
 )
 from navora.contracts.handoffs import InvocationBinding
 from navora.contracts.lifecycle import Entity
-from navora.contracts.model import Usage
+from navora.contracts.model import Reservation, Settlement, Usage
 from navora.contracts.notifications import Notification
 from navora.contracts.state import (
     Budget,
@@ -661,10 +662,26 @@ class ModelStepFailed(ModelStep):
     error: ExecutionError
 
 
+class ModelStepReserved(ModelStep):
+    """The worst case of one dispatch, committed before the request leaves (SPEC-003.2); key `{operation}:{dispatch}`."""
+
+    task_id: UUID4
+    reservation: Reservation
+
+
+class ModelStepSettled(ModelStep):
+    """What the dispatch is charged; its dispatch number is in the key."""
+
+    task_id: UUID4
+    settlement: Settlement
+
+
 MODEL_STEP_TYPES = {
     "model.requested": ModelStepRequested,
     "model.responded": ModelStepResponded,
     "model.failed": ModelStepFailed,
+    "model.reserved": ModelStepReserved,
+    "model.settled": ModelStepSettled,
 }
 
 
@@ -947,13 +964,22 @@ class CommittedEvent(Record):
                 if isinstance(self.payload, ModelStepResponded)
                 else ()
             )
+            dispatched = isinstance(self.payload, ModelStepReserved | ModelStepSettled)
+            key = str(self.operation_id)
+            if isinstance(self.payload, ModelStepReserved):
+                key = f"{key}:{self.payload.reservation.dispatch}"
             if (
                 self.execution_id != self.payload.execution_id
                 or self.spec_id not in (None, self.payload.invocation_spec_id)
                 or self.agent_id is None
                 or self.task_id is None
                 or self.operation_id is None
-                or self.key != str(self.operation_id)
+                or (dispatched and self.task_id != self.payload.task_id)
+                or not (
+                    re.fullmatch(f"{key}:[1-9][0-9]*", self.key)
+                    if isinstance(self.payload, ModelStepSettled)
+                    else self.key == key
+                )
                 or self.operation_attempt_id is not None
                 or self.diagnosis_id is not None
                 or self.decision_id is not None

@@ -190,8 +190,8 @@ def test_ov13_a_lost_rework_reservation_is_charged_on_resume_not_escalated(
     assert len(factory.state(done).reservations) == 1
 
 
-def test_ov16_there_are_85_committed_event_families():
-    assert len(_PAYLOAD_TYPES) == 85
+def test_ov16_there_are_87_committed_event_families():
+    assert len(_PAYLOAD_TYPES) == 87
 
 
 def test_ov16_rebuilding_a_current_ledger_keeps_every_historical_byte(tmp_path):

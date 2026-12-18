@@ -339,6 +339,7 @@ CALLERS = {
         Ledger._record_operation_recovery>_append Ledger._record_plan>_append
         Ledger._record_reconciliation>_append
         Ledger._record_retry_classification>_append
+        Ledger.reserve_model_call>_append Ledger.settle_model_call>_append
         Ledger._record_retry_exhaustion>_append Ledger._record_retry_step>_append
         Ledger._record_round_recovery>_append Ledger._record_timer>_append
         Ledger._record_tool_access_denial>_append

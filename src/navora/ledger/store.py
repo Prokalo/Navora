@@ -5,6 +5,7 @@ import logging
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -66,7 +67,9 @@ from navora.contracts.committed_events import (
     InvocationStarted,
     ModelStep,
     ModelStepRequested,
+    ModelStepReserved,
     ModelStepResponded,
+    ModelStepSettled,
     OperationDispatchIntent,
     OperationProgress,
     OperationRecoveryRecorded,
@@ -121,7 +124,14 @@ from navora.contracts.lifecycle import (
     Entity,
     TransitionRejected,
 )
-from navora.contracts.model import ModelResponse
+from navora.contracts.model import (
+    ChargeLimits,
+    ChargeTotals,
+    ModelResponse,
+    Reservation,
+    Settlement,
+    Usage,
+)
 from navora.contracts.notifications import Notification, categorize
 from navora.contracts.planning import NormalizedPlan, normalize_plan
 from navora.contracts.state import (
@@ -141,11 +151,13 @@ from navora.identifiers import derive
 from navora.ledger.authority import authorize, authorize_lifecycle, pending_decision
 from navora.ledger.migration import format_v1_projection
 from navora.ledger.projection import (
+    MODEL_CHARGE_EVENTS,
     RULES_VERSION,
     LedgerEvent,
     RunProjection,
     StaleCounter,
     apply,
+    model_charges,
 )
 from navora.ledger.redaction import canonical, redact, redact_text
 from navora.ledger.wire import decode_ledger_event, projection_event
@@ -203,6 +215,42 @@ class IntegrityFailure(PersistenceFailure):
 
 class DispatchSettlementRejected(TransitionRejected):
     """The effect is no longer proven absent at the dispatch boundary."""
+
+
+@dataclass(frozen=True)
+class Reserved:
+    """The dispatch is charged its worst case; `totals` include it."""
+
+    reservation: Reservation
+    totals: ChargeTotals
+
+
+@dataclass(frozen=True)
+class Refused:
+    """No event was written. `reason` is the ChargeLimits field whose ceiling the dispatch crosses."""
+
+    reason: str
+    totals: ChargeTotals
+
+
+def _ceiling_crossed(
+    limits: ChargeLimits, totals: ChargeTotals, extra: Usage
+) -> str | None:
+    """The first ceiling this dispatch crosses: ahead, with its worst case added; otherwise once already reached."""
+    tokens = extra.input_tokens + extra.output_tokens
+    for name, used, added in (
+        ("task_tokens", totals.task_tokens, tokens),
+        ("task_cost_usd", totals.task_cost_usd, extra.cost_usd),
+        ("spec_tokens", totals.spec_tokens, tokens),
+        ("spec_cost_usd", totals.spec_cost_usd, extra.cost_usd),
+        ("run_cost_usd", totals.run_cost_usd, extra.cost_usd),
+    ):
+        ceiling = getattr(limits, name)
+        if ceiling is not None and (
+            used + added > ceiling if limits.ahead else used >= ceiling
+        ):
+            return name
+    return None
 
 
 def plain(value) -> JsonValue:
@@ -294,7 +342,12 @@ class Ledger:
             raise ValueError("Only the retry gate can record schedules and waits")
         if event_type in {"operation.dispatch_intent", "operation.settled"}:
             raise ValueError("Only the tool engine can commit operation effects")
-        if event_type in {"model.failed", "model.responded"}:
+        if event_type in {
+            "model.failed",
+            "model.responded",
+            "model.reserved",
+            "model.settled",
+        }:
             raise ValueError("Only the invocation can commit a model outcome")
         if event_type in {"reconciliation.completed", "reconciliation.blocked"}:
             raise ValueError("Reconciliation facts come from the recovery workflow")
@@ -1072,6 +1125,122 @@ class Ledger:
                 operation_id=operation_id,
                 evidence=evidence,
             )
+
+    def reserve_model_call(
+        self,
+        run_id: UUID,
+        *,
+        operation_id: UUID,
+        dispatch: int,
+        spec_id: UUID,
+        task_id: UUID,
+        execution_id: UUID,
+        reservation: Reservation,
+        limits: ChargeLimits,
+    ) -> Reserved | Refused:
+        """Charge a dispatch its worst case, or refuse it, in one write transaction (SPEC-003.2).
+
+        The totals are read and the `model.reserved` appended under the same lock, so two writers cannot both
+        pass a ceiling only one fits under. Repeating a reservation returns it without charging again.
+        """
+        if reservation.dispatch != dispatch:
+            raise ValueError("Reservation does not match its dispatch")
+        key = f"{operation_id}:{dispatch}"
+        with self._connect(write=True) as db:
+            if self._find_row(db, run_id, "model.requested", str(operation_id)) is None:
+                raise ValueError("Model reservation requires its recorded request")
+            if self._find_row(db, run_id, "model.reserved", key) is None:
+                totals = self._model_totals(db, run_id, spec_id, task_id)
+                if reason := _ceiling_crossed(limits, totals, reservation.worst_case):
+                    return Refused(reason, totals)
+            event = self._append(
+                db,
+                run_id,
+                "model.reserved",
+                key,
+                {
+                    "execution_id": execution_id,
+                    "task_id": task_id,
+                    "reservation": reservation,
+                },
+                spec_id=spec_id,
+                operation_id=operation_id,
+            )
+            return Reserved(
+                Reservation.model_validate(event.data["reservation"]),
+                self._model_totals(db, run_id, spec_id, task_id),
+            )
+
+    def settle_model_call(
+        self,
+        run_id: UUID,
+        *,
+        operation_id: UUID,
+        dispatch: int,
+        settlement: Settlement,
+    ) -> None:
+        """Replace a dispatch's reservation with what it is charged; the same settlement again is a no-op."""
+        key = f"{operation_id}:{dispatch}"
+        with self._connect(write=True) as db:
+            row = self._find_row(db, run_id, "model.reserved", key)
+            if row is None:
+                raise ValueError("Settlement requires a recorded reservation")
+            reserved = projection_event(decode_ledger_event(row[0]))
+            self._append(
+                db,
+                run_id,
+                "model.settled",
+                key,
+                {
+                    "execution_id": reserved.data["execution_id"],
+                    "task_id": reserved.data["task_id"],
+                    "settlement": settlement,
+                },
+                spec_id=reserved.spec_id,
+                operation_id=operation_id,
+            )
+
+    def model_charges(
+        self, run_id: UUID, *, spec_id: UUID, task_id: UUID
+    ) -> ChargeTotals:
+        with self._connect() as db:
+            return self._model_totals(db, run_id, spec_id, task_id)
+
+    def unsettled_dispatches(
+        self, run_id: UUID, operation_id: UUID
+    ) -> tuple[Reservation, ...]:
+        """Reservations with no settlement: after a restart each may have reached the provider."""
+        with self._connect() as db:
+            facts = [
+                event
+                for event in self._model_facts(db, run_id)
+                if event.operation_id == operation_id
+            ]
+        settled = {event.key for event in facts if event.type == "model.settled"}
+        return tuple(
+            Reservation.model_validate(event.data["reservation"])
+            for event in facts
+            if event.type == "model.reserved" and event.key not in settled
+        )
+
+    def _model_facts(self, db: sqlite3.Connection, run_id: UUID):
+        rows = db.execute(
+            "SELECT event FROM event_log WHERE run_id=? AND "
+            "COALESCE(json_extract(event, '$.event_type'), json_extract(event, '$.type')) "
+            f"IN ({','.join('?' * len(MODEL_CHARGE_EVENTS))}) ORDER BY sequence",
+            (str(run_id), *MODEL_CHARGE_EVENTS),
+        ).fetchall()
+        return tuple(projection_event(decode_ledger_event(row[0])) for row in rows)
+
+    def _model_totals(
+        self, db: sqlite3.Connection, run_id: UUID, spec_id: UUID, task_id: UUID
+    ) -> ChargeTotals:
+        return model_charges(
+            self._projection(db, run_id),
+            self._model_facts(db, run_id),
+            spec_id=spec_id,
+            task_id=task_id,
+        )
 
     def _record_retry_classification(
         self,
@@ -3461,21 +3630,20 @@ class Ledger:
         execution = state.executions.get(execution_key)
         operation = state.operations.get(str(event.operation_id))
         requested = isinstance(payload, ModelStepRequested)
-        cause = (
-            source("context.built", f"{execution_key}:{payload.step}")
-            if isinstance(payload, ModelStepRequested)
-            else source("model.requested", event.key)
+        settled = isinstance(payload, ModelStepSettled)
+        # a reservation's key is longer than the operation it belongs to
+        owner = (
+            str(event.operation_id)
+            if settled or isinstance(payload, ModelStepReserved)
+            else event.key
         )
-        step = (
-            payload.step
-            if isinstance(payload, ModelStepRequested)
-            else cause.data["step"]
-        )
-        role = (
-            payload.role
-            if isinstance(payload, ModelStepRequested)
-            else cause.data["role"]
-        )
+        if isinstance(payload, ModelStepRequested):
+            cause = source("context.built", f"{execution_key}:{payload.step}")
+            step, role = payload.step, payload.role
+        else:
+            asked = source("model.requested", owner)
+            step, role = asked.data["step"], asked.data["role"]
+            cause = source("model.reserved", event.key) if settled else asked
         if (
             state.run is None
             or execution is None
@@ -3500,7 +3668,7 @@ class Ledger:
                     operation is None
                     or operation.kind != "model"
                     or operation.status != ToolStatus.RUNNING
-                    or self._find_row(db, event.run_id, "model.failed", event.key)
+                    or self._find_row(db, event.run_id, "model.failed", owner)
                     is not None
                 )
             )
