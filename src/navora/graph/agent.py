@@ -29,6 +29,16 @@ from navora.contracts.budgets import counter_key
 from navora.contracts.committed_events import RetryClassified, TimerRecorded
 from navora.contracts.execution import BudgetKind, Route, ToolStatus, route
 from navora.contracts.handoffs import InvocationBinding
+from navora.contracts.model import (
+    ChargeLimits,
+    DispatchOutcome,
+    ModelPrice,
+    Reservation,
+    Settlement,
+    charge,
+    price_key,
+    reserve,
+)
 from navora.contracts.state import (
     TERMINAL,
     AgentExecutionState,
@@ -48,10 +58,14 @@ from navora.graph.channels import (
 )
 from navora.graph.handoffs import FailureIntent, accept_agent_result
 from navora.graph.models import (
+    DeadlineExceeded,
     InvalidDecision,
     ModelAdapter,
     ModelRequest,
     ModelResponse,
+    ModelTransientFailure,
+    ProviderCancelled,
+    ProviderFailure,
     Usage,
     problems,
 )
@@ -64,6 +78,7 @@ from navora.ledger.store import (
     Ledger,
     LedgerConflict,
     PersistenceFailure,
+    Refused,
     canonical,
     evidence_ref,
     plain,
@@ -127,6 +142,18 @@ class AgentState(AgentExecutionGraphState, total=False):
 
 def _failure(category: ErrorCategory, code: str, message: str) -> ExecutionError:
     return ExecutionError(code=code, message=message, kind=category)
+
+
+def _transient() -> ExecutionError:
+    return _failure(
+        ErrorCategory.TRANSIENT_FAILURE,
+        "transient",
+        "Model inference failed transiently",
+    )
+
+
+class _Stopped(ModelTransientFailure):
+    """Our own supervisor ended the dispatch at its deadline; `unbilled` when the adapter was never entered."""
 
 
 class AgentGraph:
@@ -811,7 +838,16 @@ class AgentGraph:
         request = state["request"]
         identity = request.identity
         limits = self.policy.limits(request.role)
-        if state["steps"] >= limits.max_steps:
+        # Task totals span every execution of the task, so a clarified invocation keeps its predecessors' use.
+        totals = self.ledger.model_charges(
+            identity.run_id, spec_id=identity.spec_id, task_id=identity.task_id
+        )
+        in_flight = derive(
+            identity.run_id, "model", identity.execution_id, state["steps"] + 1
+        )
+        requested = self.ledger.find(identity.run_id, "model.requested", str(in_flight))
+        # A replayed step already has its model.requested: it is not a further step.
+        if totals.task_steps - (requested is not None) >= limits.max_steps:
             return "Step budget is exhausted"
         role = self.policy.role_budgets(request.role)
         factory = self.policy.factory.budgets
@@ -821,44 +857,101 @@ class AgentGraph:
             or factory.max_run_cost_usd is None
         ):
             return "Real inference requires explicit token and cost budgets"
-        used = state["input_tokens"] + state["output_tokens"]
-        if role.max_total_tokens is not None and used >= role.max_total_tokens:
-            return "Agent token budget is exhausted"
-        if any(
-            (
-                factory.max_spec_tokens,
-                factory.max_spec_cost_usd,
-                factory.max_run_cost_usd,
-                role.max_cost_usd,
-            )
+        if (
+            role.max_total_tokens is not None
+            and totals.task_tokens >= role.max_total_tokens
         ):
-            totals = {
-                "spec_tokens": 0,
-                "spec_cost": 0.0,
-                "run_cost": 0.0,
-                "agent_cost": 0.0,
-            }
-            for event in self.ledger.events(identity.run_id):
-                if event.type not in {"model.responded", "agent.correction"}:
-                    continue
-                usage = event.data["usage"]
-                totals["run_cost"] += usage["cost_usd"]
-                if event.spec_id == identity.spec_id:
-                    totals["spec_tokens"] += (
-                        usage["input_tokens"] + usage["output_tokens"]
-                    )
-                    totals["spec_cost"] += usage["cost_usd"]
-                if event.data["execution_id"] == str(identity.execution_id):
-                    totals["agent_cost"] += usage["cost_usd"]
-            for limit, total in (
-                (factory.max_spec_tokens, totals["spec_tokens"]),
-                (factory.max_spec_cost_usd, totals["spec_cost"]),
-                (factory.max_run_cost_usd, totals["run_cost"]),
-                (role.max_cost_usd, totals["agent_cost"]),
-            ):
-                if limit is not None and total >= limit:
-                    return "Cumulative resource budget is exhausted"
+            return "Agent token budget is exhausted"
+        for limit, total in (
+            (factory.max_spec_tokens, totals.spec_tokens),
+            (factory.max_spec_cost_usd, totals.spec_cost_usd),
+            (factory.max_run_cost_usd, totals.run_cost_usd),
+            (role.max_cost_usd, totals.task_cost_usd),
+        ):
+            if limit is not None and total >= limit:
+                return "Cumulative resource budget is exhausted"
         return None
+
+    def _price(self) -> ModelPrice | None:
+        provider = getattr(self.model, "provider", None)
+        name = getattr(self.model, "model_name", None)
+        if not (provider and name):
+            return None
+        return self.policy.factory.prices.get(price_key(provider, name))
+
+    def _reserve(
+        self, state: AgentState, operation_id: UUID, dispatch: int
+    ) -> Reservation | ExecutionError:
+        """Reserve the worst case of one dispatch before it is sent, or refuse it (I6)."""
+        request = state["request"]
+        identity = request.identity
+        role = self.policy.role_budgets(request.role)
+        factory = self.policy.factory.budgets
+        manifest = state["built"].manifest
+        reservation = reserve(
+            dispatch=dispatch,
+            counted_input=max(0, manifest.tokens_after - manifest.output_reserve),
+            output_cap=self.model.output_reserve,
+            margin=factory.reservation_margin,
+            price=self._price(),
+        )
+        taken = self.ledger.reserve_model_call(
+            identity.run_id,
+            operation_id=operation_id,
+            dispatch=dispatch,
+            spec_id=identity.spec_id,
+            task_id=identity.task_id,
+            execution_id=identity.execution_id,
+            reservation=reservation,
+            limits=ChargeLimits(
+                ahead=not self.model.mock,
+                task_tokens=role.max_total_tokens,
+                task_cost_usd=role.max_cost_usd,
+                spec_tokens=factory.max_spec_tokens,
+                spec_cost_usd=factory.max_spec_cost_usd,
+                run_cost_usd=factory.max_run_cost_usd,
+            ),
+        )
+        if isinstance(taken, Refused):
+            return _failure(
+                ErrorCategory.BUDGET_EXCEEDED,
+                "budget",
+                (
+                    "Agent token budget is exhausted"
+                    if taken.reason == "task_tokens"
+                    else "Cumulative resource budget is exhausted"
+                ),
+            )
+        return taken.reservation
+
+    def _settle(
+        self,
+        state: AgentState,
+        operation_id: UUID,
+        reservation: Reservation,
+        outcome: DispatchOutcome,
+        reported: Usage | None = None,
+        *,
+        unbilled: bool = False,
+        provider=None,
+    ) -> Usage:
+        """Charge a dispatch what it cost, never zero for what is unknown. Returns the charge."""
+        usage, basis = charge(
+            reservation,
+            reported,
+            unbilled=unbilled,
+            price=self._price(),
+            trust_zero=self.model.mock,
+        )
+        self.ledger.settle_model_call(
+            state["request"].identity.run_id,
+            operation_id=operation_id,
+            dispatch=reservation.dispatch,
+            settlement=Settlement(
+                outcome=outcome, basis=basis, usage=usage, provider=provider
+            ),
+        )
+        return usage
 
     def _context(self, state: AgentState) -> dict:
         if expired := self._supervise(state, "context"):
@@ -1036,6 +1129,32 @@ class AgentGraph:
         """Run the model call, retrying transient failures through the shared gate (RA04, RP01-RP09)."""
         identity = state["request"].identity
         retry, agent = self.engine.retry, state["watchdog"]
+
+        def audited(
+            error: ExecutionError, ordinal: int, retry_after: float | None = None
+        ):
+            """Classified by the retry engine; whatever it does not cover fails closed."""
+            decision = retry.decide(error)
+            retry.audit(
+                identity.run_id,
+                f"{operation_id}:{ordinal}",
+                decision,
+                retry_after=retry_after,
+                model_error=error if decision.route != Route.RUNTIME_RETRY else None,
+            )
+            return None, error
+
+        # A dispatch reserved but never settled may have reached the provider: after a restart its outcome
+        # is unknown (A-4). Audit it as a transient failure first, then keep it charged at its reservation.
+        for lost in self.ledger.unsettled_dispatches(identity.run_id, operation_id):
+            if (
+                self.ledger.find(
+                    identity.run_id, "retry.decided", f"{operation_id}:{lost.dispatch}"
+                )
+                is None
+            ):
+                audited(_transient(), lost.dispatch)
+            self._settle(state, operation_id, lost, DispatchOutcome.ABANDONED)
         # Retries already reserved survive a restart, so a replay reuses them instead of charging again.
         failures = self.ledger.state(identity.run_id).retry_counters.get(
             counter_key(BudgetKind.RUNTIME, operation_id), 0
@@ -1051,24 +1170,19 @@ class AgentGraph:
                     receipt.decision.category, "model_error", receipt.decision.reason
                 )
             failures += 1
+        if (
+            self.ledger.find(
+                identity.run_id, "model.reserved", f"{operation_id}:{failures + 1}"
+            )
+            is not None
+        ):
+            # Settled, but its result was never recorded: it was sent and is lost, so it is a retry too.
+            failures += 1
+            audited(_transient(), failures)
         control = self.engine.control_for(identity.run_id)
         parent = self.engine._dispatch_scope(
             control, identity.run_id, identity.spec_id, identity.execution_id
         )
-
-        def audited(
-            error: ExecutionError, ordinal: int, retry_after: float | None = None
-        ):
-            """Classified by the retry engine; whatever it does not cover fails closed."""
-            decision = retry.decide(error)
-            retry.audit(
-                identity.run_id,
-                f"{operation_id}:{ordinal}",
-                decision,
-                retry_after=retry_after,
-                model_error=error if decision.route != Route.RUNTIME_RETRY else None,
-            )
-            return None, error
 
         def stopped(reason: str):
             return None, _failure(
@@ -1172,7 +1286,7 @@ class AgentGraph:
                                 "Stopped during a model call",
                             )
                         if TIMEOUTS & set(watchdog.poll()):
-                            raise TransientFailure
+                            raise _Stopped(unbilled=True)
                         signals = agent.poll(admission=True)
                         if not signals:
                             ctx.enter()
@@ -1188,13 +1302,35 @@ class AgentGraph:
                     None,
                 )
 
+            held: list[Reservation] = []  # empty until the dispatch is reserved
+
+            def settle(
+                outcome, reported=None, *, unbilled=False, provider=None, held=held
+            ):
+                """Settle this dispatch once its outcome is known; nothing was reserved before the checks."""
+                if not held:
+                    return Usage()
+                return self._settle(
+                    state,
+                    operation_id,
+                    held[0],
+                    outcome,
+                    reported,
+                    unbilled=unbilled,
+                    provider=provider,
+                )
+
             try:
                 signals = watchdog.poll()
                 if Signal.CLOCK_UNCERTAIN in signals:
                     return None, self._timed_out()
                 if TIMEOUTS & set(signals):
                     self._record_signals(state, signals, f"{scope}:restored")
-                    raise TransientFailure
+                    raise _Stopped(unbilled=True)
+                taken = self._reserve(state, operation_id, failures + 1)
+                if isinstance(taken, ExecutionError):
+                    return None, taken  # refused: nothing is sent
+                held.append(taken)
                 done = run_supervised(
                     work,
                     control=control,
@@ -1206,8 +1342,11 @@ class AgentGraph:
                     cancelled=self._throttled(lambda: self._stopped(state)),
                 )
                 if done.outcome == Outcome.TIMEOUT:
-                    raise TransientFailure  # the stopped call's late result was dropped
+                    raise _Stopped(
+                        unbilled=not done.entered
+                    )  # a late result was dropped
                 if done.outcome == Outcome.CANCELLED:
+                    settle(DispatchOutcome.CANCELLED, unbilled=not done.entered)
                     return None, _failure(
                         ErrorCategory.INTERRUPTED,
                         "cancelled",
@@ -1222,24 +1361,51 @@ class AgentGraph:
                         dedup_key=f"quarantine:{identity.execution_id}",
                         message="Agent model call could not be stopped",
                     )
-                    return audited(stopped_by_quarantine()[1], failures + 1)
+                    result = audited(stopped_by_quarantine()[1], failures + 1)
+                    settle(DispatchOutcome.FAILED, unbilled=not done.entered)
+                    return result
                 assert done.value is not None
-                return done.value
-            except TransientFailure as failure:
-                failures += 1
-                audited(
-                    _failure(
-                        ErrorCategory.TRANSIENT_FAILURE,
-                        "transient",
-                        "Model inference failed transiently",
-                    ),
-                    failures,
-                    failure.retry_after,
+                response, error = done.value
+                if (
+                    error is not None
+                ):  # stopped before the adapter was entered: nothing was sent
+                    settle(
+                        {
+                            "cancelled": DispatchOutcome.CANCELLED,
+                            "agent_timeout": DispatchOutcome.TIMED_OUT,
+                        }.get(error.code, DispatchOutcome.FAILED),
+                        unbilled=True,
+                    )
+                    return None, error
+                assert response is not None
+                charged = settle(
+                    DispatchOutcome.RESPONDED,
+                    response.usage,
+                    provider=response.provider,
                 )
-            except PersistenceFailure, InvalidDecision:
+                return response.model_copy(update={"usage": charged}), None
+            except (TransientFailure, DeadlineExceeded) as failure:
+                failures += 1
+                audited(_transient(), failures, getattr(failure, "retry_after", None))
+                settle(
+                    (
+                        DispatchOutcome.TIMED_OUT
+                        if isinstance(failure, _Stopped | DeadlineExceeded)
+                        else DispatchOutcome.TRANSIENT
+                    ),
+                    getattr(failure, "usage", None),
+                    unbilled=getattr(failure, "unbilled", False),
+                    provider=getattr(failure, "provider", None),
+                )
+            except InvalidDecision as invalid:
+                invalid.usage = settle(
+                    DispatchOutcome.REJECTED, invalid.usage, provider=invalid.provider
+                )
+                raise
+            except PersistenceFailure:
                 raise
             except ValidationError:
-                return audited(
+                result = audited(
                     _failure(
                         ErrorCategory.UNEXPECTED_FAILURE,
                         "adapter_contract",
@@ -1247,9 +1413,23 @@ class AgentGraph:
                     ),
                     failures + 1,
                 )
+                settle(DispatchOutcome.FAILED)  # a malformed reply is still billed
+                return result
+            except ProviderCancelled as cancelled:
+                settle(
+                    DispatchOutcome.CANCELLED,
+                    cancelled.usage,
+                    unbilled=cancelled.unbilled,
+                    provider=cancelled.provider,
+                )
+                return None, _failure(
+                    ErrorCategory.INTERRUPTED,
+                    "cancelled",
+                    "Stopped during a model call",
+                )
             # Provider failures become a typed model failure.
             except Exception as error:  # noqa: BLE001
-                return audited(
+                result = audited(
                     _failure(
                         ErrorCategory.UNEXPECTED_FAILURE,
                         "model_error",
@@ -1257,6 +1437,14 @@ class AgentGraph:
                     ),
                     failures + 1,
                 )
+                known = error if isinstance(error, ProviderFailure) else None
+                settle(
+                    DispatchOutcome.FAILED,
+                    known.usage if known else None,
+                    unbilled=bool(known and known.unbilled),
+                    provider=known.provider if known else None,
+                )
+                return result
             finally:
                 watchdog.checkpoint()
         return stopped("retries_exhausted")

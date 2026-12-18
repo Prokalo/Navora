@@ -189,9 +189,9 @@ def test_restored_model_dispatch_expires_before_the_invocation(rig):
     assert result.error.code == "retries_exhausted"
     assert model.requests == []
     assert rig.ledger._timer(rig.run_id, owner).data["hard_deadline"] == key
-    assert [e.data["signal"] for e in rig.events("execution.timeout")] == [
-        "absolute_timeout"
-    ]
+    # The crashed dispatch is ambiguous: it is settled at its reservation and spends the only retry,
+    # so the expired timer is never reached again.
+    assert rig.ledger.unsettled_dispatches(rig.run_id, rig.operation) == ()
     assert rig.ledger.replay(rig.run_id) == rig.ledger.state(rig.run_id)
 
 
@@ -473,9 +473,10 @@ def test_rv08_a_restart_reuses_the_reserved_retry_and_its_wait(rig):
     result = rig.run(model)
 
     assert result.status == Status.COMPLETED
-    # The reservation and its completed wait are reused: no second charge, no second sleep.
-    assert rig.clock.sleeps == [2]
-    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 1
+    # The first retry and its wait are reused. The dispatch that crashed may have reached the provider, so
+    # it is settled at its reservation and costs one more retry, with its own backoff (A-4).
+    assert rig.clock.sleeps == [2, 4]
+    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 2
 
 
 @pytest.mark.parametrize(

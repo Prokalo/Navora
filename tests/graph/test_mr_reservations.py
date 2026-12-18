@@ -66,6 +66,22 @@ class Hold:
         return ModelResponse(final=DONE, usage=Usage(input_tokens=10, output_tokens=5))
 
 
+class Unreserved:
+    """The agent's own accounting is off, so these tests drive the ledger's reservations by hand."""
+
+    def __init__(self, ledger):
+        self._ledger = ledger
+
+    def __getattr__(self, name):
+        return getattr(self._ledger, name)
+
+    def reserve_model_call(self, run_id, *, reservation, **_):
+        return Reserved(reservation, ChargeTotals())
+
+    def settle_model_call(self, *args, **kwargs):
+        return None
+
+
 @dataclass
 class Call:
     run_id: UUID
@@ -122,7 +138,7 @@ def start(ledger, run_id, intake, tmp_path):
         policy = Policy()
         model = Hold(**options)
         graph = AgentGraph(
-            ledger,
+            Unreserved(ledger),
             ToolEngine(ledger, ToolRegistry(retrieval_tools(ledger)), policy),
             model,
             policy,

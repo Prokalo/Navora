@@ -42,7 +42,9 @@ FAMILIES = (
     "intake.accepted",
     "intake.classified",
     "model.requested",
+    "model.reserved",
     "model.responded",
+    "model.settled",
     "notification.requested",
     "operation.dispatch_intent",
     "operation.settled",
@@ -68,7 +70,9 @@ HELD = (
     "execution.timer_observed",
     "execution.timer_started",
     "model.requested",
+    "model.reserved",
     "model.responded",
+    "model.settled",
 )
 
 
