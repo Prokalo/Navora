@@ -16,6 +16,7 @@ from pydantic import (
 )
 
 from navora.config import ConfigModel, ConfigurationError, NonEmptyString, read_yaml
+from navora.contracts.model import ModelPrice
 from navora.contracts.state import Role
 from navora.ledger.redaction import canonical, redact
 from navora.tools.contracts import ToolIdentity, ToolName
@@ -83,6 +84,14 @@ class Budgets(ConfigModel):
     max_spec_tokens: Positive | None = None
     max_spec_cost_usd: Money | None = None
     max_run_cost_usd: Money | None = None
+    # Logical Controller operations per specification (O-26); None is unlimited.
+    max_controller_calls: Positive | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    # Added to a counted input, which may be an estimate, before it is reserved. Left out while default.
+    reservation_margin: Annotated[float, Field(strict=True, ge=0, le=1)] = Field(
+        0.1, exclude_if=lambda value: value == 0.1
+    )
 
 
 class PersistencePolicy(ConfigModel):
@@ -128,6 +137,10 @@ class FactoryPolicy(ConfigModel):
     # None only in configurations pinned before the test policy existed; left out of the
     # dump then, so their pinned digests still match. `load_policy` requires it.
     tests: TestPolicy | None = Field(None, exclude_if=lambda value: value is None)
+    # USD per million tokens, keyed `provider/model`. A live adapter without an entry is refused. Left out when empty.
+    prices: Mapping[str, ModelPrice] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
 
 
 class ContextPolicy(ConfigModel):

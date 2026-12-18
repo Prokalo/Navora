@@ -35,12 +35,12 @@ def model_always_fails(monkeypatch, role, label=None):
     calls: list[str] = []
     real = MockModel.complete
 
-    def complete(self, request):
+    def complete(self, request, **kw):
         name = self.world.name(request.run_id, request.spec_id)
         if request.role == role and label in (None, name):
             calls.append(f"{request.execution_id}:{request.step}")
             raise TransientFailure("down")
-        return real(self, request)
+        return real(self, request, **kw)
 
     monkeypatch.setattr(MockModel, "complete", complete)
     return calls

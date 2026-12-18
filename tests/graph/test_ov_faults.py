@@ -42,7 +42,9 @@ FAMILIES = (
     "intake.accepted",
     "intake.classified",
     "model.requested",
+    "model.reserved",
     "model.responded",
+    "model.settled",
     "notification.requested",
     "operation.dispatch_intent",
     "operation.settled",
@@ -68,7 +70,9 @@ HELD = (
     "execution.timer_observed",
     "execution.timer_started",
     "model.requested",
+    "model.reserved",
     "model.responded",
+    "model.settled",
 )
 
 
@@ -190,8 +194,8 @@ def test_ov13_a_lost_rework_reservation_is_charged_on_resume_not_escalated(
     assert len(factory.state(done).reservations) == 1
 
 
-def test_ov16_there_are_85_committed_event_families():
-    assert len(_PAYLOAD_TYPES) == 85
+def test_ov16_there_are_87_committed_event_families():
+    assert len(_PAYLOAD_TYPES) == 87
 
 
 def test_ov16_rebuilding_a_current_ledger_keeps_every_historical_byte(tmp_path):
@@ -238,7 +242,7 @@ def test_ov18_a_quarantined_model_call_stays_held_with_no_recovery_action(
     monkeypatch.setattr(offline, "policy", lambda: quick)
     gate, calls, clock = threading.Event(), [], Clock()
 
-    def stuck(self, request):
+    def stuck(self, request, **kw):
         calls.append(request)
         clock.now += 10  # past the deadline, only once the call has been entered
         gate.wait(30)  # ignores its token

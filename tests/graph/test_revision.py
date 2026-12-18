@@ -17,10 +17,10 @@ def seen_by(factory, role):
     """Everything the role's model calls were given."""
     seen, real = [], factory.runtime.model.complete
 
-    def spy(request):
+    def spy(request, **kw):
         if request.role == role:
             seen.append(str(request))
-        return real(request)
+        return real(request, **kw)
 
     factory.runtime.model.complete = spy
     return seen

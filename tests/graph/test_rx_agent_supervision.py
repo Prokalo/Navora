@@ -43,7 +43,7 @@ class Hung:
         self.gate, self.requests, self.engine = threading.Event(), [], None
         self.returned = threading.Event()
 
-    def complete(self, request):
+    def complete(self, request, **kw):
         self.requests.append(request)
         if len(self.requests) > 1 and self.later is not None:
             return self.later
@@ -198,7 +198,7 @@ def test_rx_ec_a_quarantined_model_call_pauses_the_run_through_the_real_graph(
     monkeypatch.setattr(offline, "policy", lambda: quick)
     gate, started = threading.Event(), threading.Event()
 
-    def stuck(self, request):
+    def stuck(self, request, **kw):
         started.set()
         gate.wait(5)  # does not look at its token: the call cannot be stopped
         return final()

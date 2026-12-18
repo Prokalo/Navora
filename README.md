@@ -113,6 +113,13 @@ never returns is interrupted, and quarantined if it ignores cancellation; its la
 Tune `retry_backoff`, `execution_control.cancellation_grace_seconds` and `execution_control.settlement_seconds` (how long
 a recovery verdict that an interrupted operation took no effect is trusted before the adapter is asked again) in `config/factory.yaml` and
 `soft_seconds` per timeout in `config/tools.yaml`; the defaults leave existing policy digests unchanged.
+SPEC-003.2 hardens the provider boundary, still offline ([interface contract](docs/architecture/SPEC-003.2-PROVIDER-INTERFACE.md)).
+Every model dispatch, retries included, reserves its worst case (counted input plus margin, and the output cap) in the
+ledger before it is sent, and is settled afterwards; unknown usage stays charged at the reservation, never zero, and a
+crash leaves the dispatch charged and counts as one retry (repeated crashes can exhaust the retries). Adapters receive a cancel token and the time left.
+Token and cost ceilings are per task, so a clarified invocation continues its predecessor's totals. Optional policy:
+`factory.prices` (USD per million tokens, per `provider/model`; a live adapter without one is refused),
+`factory.budgets.reservation_margin` and `factory.budgets.max_controller_calls`; unset, policy digests are unchanged.
 See [the roadmap](docs/architecture/SPEC-002-ROADMAP.md) for remaining work, the [02.2 closeout](docs/architecture/SPEC-002.2-CLOSEOUT.md) for
 compatibility changes, and [ledger recovery](docs/architecture/SPEC-002-LEDGER-RECOVERY.md)
 before opening a database written by an earlier version.
@@ -186,4 +193,4 @@ checked in and never hand-edited. `baml-py` is pinned to the generator version.
 - List the prompt tests: `uv run baml-cli test --list`. Do not run them without
   `--list`: they would call a live model.
 - `navora.graph.baml_adapter` renders prompts and decodes replies locally; its
-  `complete()` always raises `LiveInferenceDisabled` until SPEC-003.
+  `complete()` always raises `LiveInferenceDisabled` until SPEC-003.3 and activation (SPEC-003.6).

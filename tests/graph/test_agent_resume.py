@@ -12,11 +12,11 @@ def flaky(factory, role, times=4):
     """The first `times` calls of a role fail transiently: the automatic budget is spent."""
     real, calls = factory.runtime.model.complete, []
 
-    def complete(request):
+    def complete(request, **kw):
         if request.role == role and len(calls) < times:
             calls.append(request)
             raise TransientFailure("the provider is unavailable")
-        return real(request)
+        return real(request, **kw)
 
     factory.runtime.model.complete = complete
     return calls

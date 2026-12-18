@@ -261,7 +261,7 @@ def agent(ledger, run_id, intake, tmp_path):
 def test_rv09_the_offline_sdk_adapter_makes_one_call_and_never_retries(agent):
     sent = []
 
-    def broken(messages):
+    def broken(messages, **kw):
         sent.append(messages)
         raise ConnectionError("provider unreachable")
 

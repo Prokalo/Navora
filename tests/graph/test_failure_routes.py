@@ -450,11 +450,11 @@ def test_rejection_instructions_reach_the_builder(tmp_path):
     seen = []
     original = factory.runtime.model.complete
 
-    def spy(request):
+    def spy(request, **kw):
         seen.extend(
             item.content for item in request.context if request.role == Role.BUILDER
         )
-        return original(request)
+        return original(request, **kw)
 
     factory.runtime.model.complete = spy
     paused = factory.reply(

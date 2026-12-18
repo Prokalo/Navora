@@ -313,7 +313,7 @@ def baml(*raws, **options):
     """A real BAML adapter whose only transport is a scripted offline fixture."""
     seen, queue = [], list(raws)
 
-    def transport(messages):
+    def transport(messages, **kw):
         seen.append(messages)
         return queue.pop(0) if len(queue) > 1 else queue[0]
 
@@ -410,7 +410,7 @@ def test_wp1_a_negative_reviewer_verdict_and_a_denial_are_not_corrections(world)
 def test_wp1_a_failing_transport_is_called_once_with_no_hidden_retry(world):
     calls = []
 
-    def broken(messages):
+    def broken(messages, **kw):
         calls.append(messages)
         raise RuntimeError("boom")
 
@@ -754,8 +754,16 @@ def test_ac10_unenforceable_sampling_settings_are_never_silently_accepted_for_in
     )  # offline fixture
     declared = Script(final())
     declared.mock, declared.enforces_sampling = False, True
+    declared.provider, declared.model_name = "acme", "m1"
+    priced = Policy.model_validate(
+        {
+            "factory": {
+                "prices": {"acme/m1": {"input_per_mtok": 1, "output_per_mtok": 2}}
+            }
+        }
+    )
     # An adapter that declares enforcement passes config and reaches the real-inference budget gate.
-    assert world.run(declared, call=call()).error.code == "budget"
+    assert world.run(declared, priced, call=call()).error.code == "budget"
 
 
 def test_ac16_an_uncertain_effect_keeps_its_correlation_and_is_never_replayed(world):

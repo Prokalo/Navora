@@ -19,11 +19,11 @@ def crash_at_model(r, role):
     model, armed = r.factory.runtime.model, [True]
     complete = model.complete
 
-    def stop(request):
+    def stop(request, **kw):
         if request.role == role and armed[0]:
             armed[0] = False
             raise Crash
-        return complete(request)
+        return complete(request, **kw)
 
     model.complete = stop
 

@@ -7,6 +7,7 @@ against the role's real output contract. Nothing here sends a request.
 
 import hashlib
 import json
+import math
 from collections.abc import Callable
 from importlib.metadata import version
 from pathlib import Path
@@ -17,11 +18,17 @@ from navora.baml_client.sync_client import b as _generated
 from navora.baml_client.types import ContextTurn
 from navora.context.builder import Kind
 from navora.contracts.agent import ROLE_SCHEMAS
-from navora.contracts.state import Role
+from navora.contracts.model import ProviderRecord, Usage
+from navora.contracts.state import Record, Role
 from navora.graph.models import (
+    NEVER,
+    Cancellation,
+    DeadlineExceeded,
     InvalidDecision,
+    LiveInferenceDisabled,
     ModelRequest,
     ModelResponse,
+    ProviderCancelled,
     problems,
 )
 from navora.tools.contracts import ToolCall
@@ -36,8 +43,24 @@ FUNCTIONS = {
 }
 
 
-class LiveInferenceDisabled(RuntimeError):
-    """SPEC-002.5 is offline; SPEC-003 activates inference behind its own gates."""
+class TransportReply(Record):
+    """What a provider transport returns: the raw reply and what the provider said it cost."""
+
+    text: str
+    usage: Usage | None = (
+        None  # None: not reported, so the dispatch is charged at its reservation
+    )
+    provider: ProviderRecord | None = None
+
+
+# A transport is called with the rendered messages and must honour `cancel` and `seconds` itself (PC08).
+type Transport = Callable[..., TransportReply | str]
+
+
+def prompt_digest(messages: list[dict[str, str]]) -> str:
+    return hashlib.sha256(
+        json.dumps(messages, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def source_digest() -> str:
@@ -117,7 +140,7 @@ class BamlModelAdapter:
     """A `ModelAdapter` whose live path is closed.
 
     Without `offline_transport` it refuses every call. A transport is trusted test
-    or fixture code that maps rendered messages to a raw reply, and it marks the
+    or fixture code that maps rendered messages to a reply, and it marks the
     adapter as a mock so the graph's real-inference budget gates still apply.
     """
 
@@ -126,7 +149,7 @@ class BamlModelAdapter:
         capacity: int,
         output_reserve: int,
         *,
-        offline_transport: Callable[[list[dict[str, str]]], str] | None = None,
+        offline_transport: Transport | None = None,
         provider: str | None = None,
         model_name: str | None = None,
     ):
@@ -138,7 +161,37 @@ class BamlModelAdapter:
     def identity(self, role: Role) -> dict[str, str]:
         return identity(role)
 
-    def complete(self, request: ModelRequest) -> ModelResponse:
+    def complete(
+        self,
+        request: ModelRequest,
+        *,
+        cancel: Cancellation = NEVER,
+        seconds: float = math.inf,
+    ) -> ModelResponse:
         if self.transport is None:
             raise LiveInferenceDisabled
-        return decode(request.role, self.transport(render(request)))
+        # Nothing has been sent yet, so stopping here is free.
+        if cancel.cancelled:
+            raise ProviderCancelled("Cancelled before the request", unbilled=True)
+        if seconds <= 0:
+            raise DeadlineExceeded("No time left for the request", unbilled=True)
+        messages = render(request)
+        reply = self.transport(messages, cancel=cancel, seconds=seconds)
+        if isinstance(reply, str):
+            reply = TransportReply(text=reply)
+        provider = reply.provider
+        if provider is None and self.provider and self.model_name:
+            provider = ProviderRecord(
+                provider=self.provider,
+                model=self.model_name,
+                prompt_digest=prompt_digest(messages),
+            )
+        try:
+            response = decode(request.role, reply.text)
+        except InvalidDecision as invalid:  # billed, so it keeps what the reply cost
+            raise InvalidDecision(
+                str(invalid), usage=reply.usage, provider=provider
+            ) from invalid.__cause__
+        return response.model_copy(
+            update={"usage": reply.usage or Usage(), "provider": provider}
+        )

@@ -534,3 +534,48 @@ Historical Agent events still replay. A cached or unfinished invocation with no
 recorded binding produces an `invocation_unverifiable` failure on the existing
 reconciliation route. Projection rebuild preserves the original evidence and
 cannot recover a missing invocation binding.
+
+## SPEC-003.2 model reservations
+
+Two additive committed events record what a model dispatch may cost, so a ceiling holds across threads, processes
+and restarts. An old history contains neither and replays unchanged; their reducers are audit-only, so the projection
+gains no field and a stored projection from older code stays valid.
+
+| Event | Key | Cause | Accepted while |
+|---|---|---|---|
+| `model.reserved` | `{operation_id}:{dispatch}` | `model.requested` | the invocation runs, the operation is running and has no `model.failed` |
+| `model.settled` | `{operation_id}:{dispatch}` | its `model.reserved` | same; a settlement of a dispatch that was never reserved is refused |
+
+- `Ledger.reserve_model_call` reads the totals and appends `model.reserved` in one `BEGIN IMMEDIATE` transaction.
+  A refusal (`Refused`) writes nothing. The same dispatch with the same facts returns the stored reservation, even
+  if a ceiling has since been crossed; different facts raise `LedgerConflict`. `settle_model_call` follows the same
+  rule. The generic `Ledger.record` refuses both types.
+- Totals (`Ledger.model_charges`, `projection.model_charges`) are computed from the log, not a projected tally: for
+  an operation with a `model.reserved`, each dispatch counts its settlement's usage, else its reservation's worst
+  case; an operation without one counts `model.responded` and `agent.correction` usage exactly as before. The
+  `agent.correction` of a reserved operation is not counted again. Task totals span every execution of the task, so a
+  clarified invocation continues its predecessor's totals.
+- `Ledger.unsettled_dispatches` lists the reservations with no settlement: the crash window of a dispatch that may have
+  reached the provider (recovery policy is milestone 3).
+- Cost: each reservation or total scans the run's model and correction events (a filtered read of `event_log`), not the
+  whole log. A per-run tally in the projection would be O(1) but would not cover a projection stored before it existed.
+
+### Review hardening (SPEC-003.2)
+
+- A lost dispatch is swept at the start of `AgentGraph.run`, before the scope, configuration, deadline or budget
+  checks: `Ledger.lost_dispatches` lists the unsettled reservations of the execution, each is audited once as a
+  transient failure (one runtime retry through the gate) and settled `ABANDONED` at its reservation. Only the recorded
+  binding sweeps. A crash between audit and settlement resumes without a second audit.
+- `settle_model_call` refuses a `RESERVED` charge below its reservation (tokens equal, cost not lower), and a
+  `Settlement` of outcome `ABANDONED` must have basis `RESERVED`, so a caller cannot settle an ambiguous dispatch at zero.
+- Cost ceilings and cost totals compare at nano-dollar precision (a cost that exactly fits is admitted); model
+  prices are computed on the printed decimal and rounded up.
+- A history written before the cutover has `model.requested` events that name no execution: their step is attributed
+  to the task whose execution derives the operation id, so `task_steps` counts them.
+- Limitations. An orphaned reservation whose execution has ended can no longer be settled (the ledger accepts model
+  facts only for a running invocation): it stays charged, conservatively, and is listed by `unsettled_dispatches`.
+  The reserve and settle API trusts its caller: limits are supplied by the caller and the ledger checks only that a
+  reserved charge is not below its reservation. Totals scan the run's model facts under the write lock, so the cost
+  of a reservation grows with the run's model events. `mock` is a flag the adapter declares about itself (a mock may
+  report zero usage and is checked by the offline ceiling rule). A crash between settling a rejected reply and
+  recording its correction counts the reply as a lost dispatch and spends a runtime retry.

@@ -9,6 +9,7 @@ See docs/architecture/SPEC-002-LEDGER-RECOVERY.md.
 
 from collections.abc import Callable
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import UUID4, BaseModel, ConfigDict, Field, JsonValue
 
@@ -33,6 +34,7 @@ from navora.contracts.execution import (
     authorize_transition,
 )
 from navora.contracts.intake import LegacyIntake, PreClassificationState, SpecIntake
+from navora.contracts.model import ChargeTotals, Reservation, Settlement, Usage
 from navora.contracts.persistence import Checkpoint, CheckpointLink
 from navora.contracts.state import (
     TERMINAL,
@@ -50,6 +52,7 @@ from navora.contracts.state import (
     TaskState,
     Timestamp,
 )
+from navora.identifiers import derive
 
 RULES_VERSION = 2
 
@@ -1030,6 +1033,8 @@ def _notification_outcome(state, event, data):
     "plan.accepted",
     "error.detected",
     "model.failed",
+    "model.reserved",
+    "model.settled",
     "graph.checkpoint_prepared",
     "graph.checkpoint_linked",
     "human.rejected",
@@ -1072,3 +1077,84 @@ def _notification_outcome(state, event, data):
 )
 def _audit_only(state, event, data):
     """Facts retained for audit that change no projected state."""
+
+
+MODEL_CHARGE_EVENTS = (
+    "model.requested",
+    "model.reserved",
+    "model.settled",
+    "model.responded",
+    "agent.correction",
+)
+
+
+def model_charges(state: RunProjection, events, *, spec_id, task_id) -> ChargeTotals:
+    """What the model calls of a run have cost so far (SPEC-003.2), from the MODEL_CHARGE_EVENTS of its log.
+
+    An operation with a `model.reserved` is charged per dispatch: the settlement's usage, else the reservation's
+    worst case. An operation without one (a pre-003.2 history) is charged from its `model.responded` and
+    `agent.correction` usage, as the invocation's budget check always did. Scanning the log, not a projected
+    tally, keeps a projection stored by older code correct.
+    """
+    task_of = {
+        str(execution_id): task_key
+        for task_key, task in state.tasks.items()
+        for execution_id in task.execution_ids
+    }
+    reserved = {str(e.operation_id) for e in events if e.type == "model.reserved"}
+    # charge key -> (spec, task, usage); a dispatch's key is its event key, shared by reserved and settled
+    charges: dict[str, tuple[str, str | None, Usage]] = {}
+    steps: set[str] = set()
+    for event in events:
+        data, scope = event.data, str(event.spec_id)
+        execution = str(data.get("execution_id"))
+        if event.type == "model.requested":
+            # A pre-cutover request does not name its execution: the operation id is derived from it.
+            execution = data.get("execution_id") or next(
+                (
+                    candidate
+                    for candidate in task_of
+                    if derive(event.run_id, "model", UUID(candidate), data["step"])
+                    == event.operation_id
+                ),
+                None,
+            )
+            if task_of.get(str(execution)) == str(task_id):
+                steps.add(str(event.operation_id))
+        elif event.type == "model.reserved":
+            usage = Reservation.model_validate(data["reservation"]).worst_case
+            charges[event.key] = (scope, str(data["task_id"]), usage)
+        elif event.type == "model.settled":
+            owner, task, _ = charges[event.key]  # a settlement follows its reservation
+            usage = Settlement.model_validate(data["settlement"]).usage
+            charges[event.key] = (owner, task, usage)
+        elif (
+            event.type == "model.responded" and str(event.operation_id) not in reserved
+        ):
+            charges[f"responded:{event.key}"] = (
+                scope,
+                task_of.get(execution),
+                Usage.model_validate(data["usage"]),
+            )
+        elif event.type == "agent.correction" and "usage" in data:
+            step = derive(event.run_id, "model", UUID(execution), data["step"])
+            if str(step) not in reserved:
+                charges[f"correction:{event.key}"] = (
+                    scope,
+                    task_of.get(execution),
+                    Usage.model_validate(data["usage"]),
+                )
+    totals = {name: 0 for name in ("task_tokens", "spec_tokens")}
+    cost = {name: 0.0 for name in ("task_cost_usd", "spec_cost_usd", "run_cost_usd")}
+    for owner, task, usage in charges.values():
+        tokens = usage.input_tokens + usage.output_tokens
+        cost["run_cost_usd"] += usage.cost_usd
+        if owner == str(spec_id):
+            totals["spec_tokens"] += tokens
+            cost["spec_cost_usd"] += usage.cost_usd
+        if task == str(task_id):
+            totals["task_tokens"] += tokens
+            cost["task_cost_usd"] += usage.cost_usd
+    # Nano-dollars, so float sums of cents compare exactly against a ceiling.
+    cost = {name: round(value, 9) for name, value in cost.items()}
+    return ChargeTotals(task_steps=len(steps), **totals, **cost)

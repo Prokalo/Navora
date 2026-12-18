@@ -49,14 +49,36 @@ D1 picks the first adapter, not the only one.
 | PC03 | Only known-safe failures are `TransientFailure` | 003.1 propagation; 003.3 mapping | PASS propagation |
 | PC04 | BAML parses, Pydantic validates, else `InvalidDecision` | 003.1 | PASS |
 | PC05 | Tool calls are data; no provider-hosted tool | 003.1 data; 003.3 request shape | PASS data; request shape PLANNED |
-| PC06 | Every outcome carries tokens and cost (the suite's `messages -> str` transport changes with it) | 003.2 | PLANNED (A-1, A-2) |
-| PC07 | Output capped, input counted, reservation before every dispatch including retries | 003.2 | PLANNED (A-3, A-4) |
-| PC08 | Cancel token and deadline reach the adapter | 003.2 | PLANNED (O-35) |
-| PC09 | Provider, model, SDK, prompt digest and request ID recorded | 003.2 | PLANNED |
+| PC06 | Every outcome carries tokens and cost (the suite's transport now returns `TransportReply`) | 003.2 | PASS offline: `test_provider_contract.py` PC06, `test_mr_dispatch.py`, `test_model_contract.py` (A-1, A-2) |
+| PC07 | Output capped, input counted, reservation before every dispatch including retries | 003.2 | PASS offline for the reservation and input count (`test_mr_dispatch.py`, `test_mr_config.py`, A-3, A-4); the output cap itself is sent by the 003.3 adapter (`max_tokens=output_reserve`); the suite checks `output_reserve` is declared |
+| PC08 | Cancel token and deadline reach the adapter | 003.2 | PASS offline for delivery (the adapter receives the token and the time left) and for the agent's enforcement: `test_mr_cancellation.py`, `test_provider_contract.py` PC08 (O-35, A-5). An adapter that ignores both is quarantined, as before; hard termination is 003.4 (SB05); that a real adapter stops within `seconds` is proven by 003.3's own blocking-transport test |
+| PC09 | Provider, model, SDK, prompt digest and request ID recorded | 003.2 | PASS offline: `test_provider_outcomes.py`, `test_mr_config.py` (every settlement records the provider's metadata; a secret in it is redacted). The wheel's empty BAML digest is 003.5 |
 | PC10 | Resume needs no provider state | 003.3 | PLANNED |
 | PC11 | Unenforceable settings are refused | 003.3 | PLANNED |
 | PC12 | No egress beyond the provider, no telemetry | 003.3 | PLANNED |
 | PC13 | A live adapter is `mock=False` and names provider and model | 003.3 | PLANNED |
+
+## SPEC-003.2
+
+Interface contract: [SPEC-003.2-PROVIDER-INTERFACE.md](SPEC-003.2-PROVIDER-INTERFACE.md). PASS means shown offline with
+mocks and non-mock fake adapters; no provider was called.
+
+| ID | Criterion | Evidence | Status |
+|---|---|---|---|
+| A-1 | A transport reports usage, and it reaches the ledger | `test_provider_contract.py` PC06; `test_mr_dispatch.py::test_reported_usage_is_what_every_record_carries` | PASS |
+| A-2 | A failed or rejected attempt is charged; unknown usage keeps the reservation, never zero | `test_mr_dispatch.py` (retry chain, rejected, zero and missing usage, fail-closed); `test_model_contract.py` (the one charge rule) | PASS |
+| A-3 | Budgets are enforced before the request, atomically, per dispatch including retries | `test_mr_reservations.py` (8 threads, 4 processes, exact fit, duplicates); `test_mr_dispatch.py` (refusal sends nothing; two concurrent invocations, one slot) | PASS |
+| A-4 | A crash between request and response does not re-send a billed call unaccounted | `test_mr_dispatch.py`, `test_mr_review.py` (every crash window; a recovery crash resumes; legacy history unchanged) | PASS: a lost dispatch stays charged and costs one runtime retry |
+| A-5 | The adapter receives a cancel token and the remaining time | `test_mr_cancellation.py` | PASS |
+| O-26 | Controller operations have a logical call budget | `test_controller_budget.py` | PASS (`budgets.max_controller_calls`) |
+| O-33 | SDK and transport retries against the single retry gate | `test_provider_outcomes.py` (one request per call, no adapter retry); every retry is a reserved dispatch through `gate_retry`; the SDK half is 003.3 (`max_retries=0`) | PASS for the core; adapter half 003.3 |
+| O-35 | Model adapters receive a cancel token | `test_mr_cancellation.py` | PASS |
+| Budgets after a clarification (02.8) | Tokens, cost and steps continue across a task's executions | `test_mr_dispatch.py`, `test_mr_review.py` (clarification and RESUME) | PASS |
+| Provider token accounting (02.5) | Usage is recorded and charged | as A-1, A-2 | PASS; calibration against real usage is 003.6 |
+| Ledger replay and compatibility | New events are additive; old histories replay unchanged | `test_mr_reservations.py` (legacy history, reopen, replay), `test_mr_review.py` (pre-cutover steps), policy digest unchanged (`test_model_contract.py`) | PASS |
+| Independent reviews | Six read-only reviews, in rounds, each followed by fixes | [closeout](SPEC-003.2-CLOSEOUT.md#evidence) | PASS; the last doc-only edits were not re-reviewed |
+| `make all`, both offline demos | 3264 tests passed, 96% coverage, exit 0; both demos complete | [closeout](SPEC-003.2-CLOSEOUT.md#evidence) | PASS |
+| Limitations | | [interface doc, section 8](SPEC-003.2-PROVIDER-INTERFACE.md#8-limitations-of-this-sub-spec) | recorded |
 
 ## Activation (all required before a live request)
 
@@ -91,10 +113,10 @@ O-40 and O-41 are required in SPEC-003. **Proposed, not yet approved:** they sit
 
 | Obligation | Sub-spec |
 |---|---|
-| O-26 controller operations have no logical call budget | 003.2 |
-| O-33 SDK retries against the single retry gate (SDK half shown by `test_provider_sdk.py`) | 003.2 |
+| O-26 controller operations have no logical call budget | 003.2: closed |
+| O-33 SDK retries against the single retry gate (SDK half shown by `test_provider_sdk.py`) | 003.2: core closed; adapter half 003.3 |
 | O-34 stuck threads cannot be terminated | 003.4 |
-| O-35 no cancel token on model adapters | 003.2 |
+| O-35 no cancel token on model adapters | 003.2: closed |
 | O-37 revoked tool results stay readable | 003.5 |
 | O-38 production tracing configuration | 003.5 |
 | O-39 no judge provider | 003.6 |
@@ -106,7 +128,7 @@ O-40 and O-41 are required in SPEC-003. **Proposed, not yet approved:** they sit
 | SDK sandbox coverage of native tools, MCP, hooks, shell, tests (SPEC-002 parent) | 003.4 |
 | Evaluate the Claude Agent SDK or Codex as adapters (SPEC-002 parent, SPEC-000) | not evaluated, owner decision D5 |
 | Mock collectors and runners; thin targeted-test results; parent rework lacks decomposition context (02.6) | 003.4 |
-| Step and token budgets restart after a clarification (02.8) | 003.2 |
+| Step and token budgets restart after a clarification (02.8) | 003.2: closed |
 | Crash between `attempt.finished` and `error.detected` (02.6) | 003.R |
 | Interrupted grant revocation raises `TransitionRejected` | 003.R |
 | Manual LangSmith export, no automatic evaluator | 003.5 |

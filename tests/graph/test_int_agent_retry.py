@@ -159,15 +159,17 @@ def test_rv08_backoff_is_elapsed_time_but_never_an_inactivity_stall(rig):
     assert rig.events("execution.timeout") == []
 
 
-def test_restored_model_dispatch_expires_before_the_invocation(rig):
+def test_a_crashed_dispatch_whose_deadline_passed_is_settled_and_the_invocation_ends_by_its_deadline(
+    rig,
+):
     now = datetime(2026, 1, 1, tzinfo=UTC)
     rig.ledger.clock = lambda: now
     policy = Policy.model_validate(
         {
-            "factory": {"retries": {"runtime": 0}},
+            "factory": {"retries": {"runtime": 2}},
             "tools": {"timeouts": {"model_inference": {"absolute_seconds": 5}}},
         }
-    )
+    ).restrict(absolute_timeout_seconds=5, inactivity_timeout_seconds=5)
 
     def crash_before_model_result(_):
         raise Crash
@@ -186,12 +188,19 @@ def test_restored_model_dispatch_expires_before_the_invocation(rig):
     model = Script(final())
     result = rig.run(model, policy)
 
-    assert result.error.code == "retries_exhausted"
+    # The deadline ends the invocation: no retry is dispatched and the expired timer is never reset.
     assert model.requests == []
+    assert (result.error.kind, result.error.code) == (
+        ErrorCategory.BUDGET_EXCEEDED,
+        "agent_timeout",
+    )
     assert rig.ledger._timer(rig.run_id, owner).data["hard_deadline"] == key
     assert [e.data["signal"] for e in rig.events("execution.timeout")] == [
         "absolute_timeout"
     ]
+    # The crashed dispatch is ambiguous: it stays charged at its reservation, never silently dropped.
+    assert rig.ledger.unsettled_dispatches(rig.run_id, rig.operation) == ()
+    assert rig.events("model.settled")[0].data["settlement"]["outcome"] == "abandoned"
     assert rig.ledger.replay(rig.run_id) == rig.ledger.state(rig.run_id)
 
 
@@ -473,9 +482,10 @@ def test_rv08_a_restart_reuses_the_reserved_retry_and_its_wait(rig):
     result = rig.run(model)
 
     assert result.status == Status.COMPLETED
-    # The reservation and its completed wait are reused: no second charge, no second sleep.
-    assert rig.clock.sleeps == [2]
-    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 1
+    # The first retry and its wait are reused. The dispatch that crashed may have reached the provider, so
+    # it is settled at its reservation and costs one more retry, with its own backoff (A-4).
+    assert rig.clock.sleeps == [2, 4]
+    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 2
 
 
 @pytest.mark.parametrize(

@@ -32,10 +32,10 @@ def builder_context(factory):
     seen = []
     original = factory.runtime.model.complete
 
-    def spy(request):
+    def spy(request, **kw):
         if request.role == Role.BUILDER:
             seen.append([item.content for item in request.context])
-        return original(request)
+        return original(request, **kw)
 
     factory.runtime.model.complete = spy
     return seen
