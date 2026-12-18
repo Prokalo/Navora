@@ -34,7 +34,8 @@ class ModelAdapter(Protocol):
 | Situation | Adapter does | Charge |
 |---|---|---|
 | Usable decision | return `ModelResponse(usage=Usage(tokens), provider=ProviderRecord)` | reported |
-| Billed but unusable (malformed, contract breach, refusal, output-limit stop) | raise `InvalidDecision(msg, usage=, provider=)`, or `ProviderFailure(msg, usage=, provider=)` when no correction should follow | reported |
+| Billed but unusable (malformed, contract breach, refusal, output-limit stop) | raise `InvalidDecision(msg, usage=, provider=)` (a correction may follow) | reported (exact) |
+| Billed, final, and no correction should follow | raise `ProviderFailure(msg, usage=, provider=)` | at least the reservation (usage is a floor) |
 | Failure known safe to repeat | raise `TransientFailure(retry_after=)` or `ModelTransientFailure(..., usage=, unbilled=, provider=)` | see below |
 | Any other failure | raise `ProviderFailure`, or anything else (it is unclassified and fails closed) | see below |
 | Refused or cancelled before the request left the process | raise `LiveInferenceDisabled` / `ProviderCancelled(unbilled=True)` / `DeadlineExceeded(unbilled=True)` | zero |
@@ -163,8 +164,8 @@ call is one operation id, so replays, cached results and retries of the same ope
 
 - **003.3**: implement `ModelAdapter` for the Messages API; map a connection that failed before any request byte
   was written to `ModelTransientFailure(unbilled=True)`, and 429, 5xx, timeouts and dropped streams to
-  `ModelTransientFailure` **without** `unbilled` (they are charged at least the reservation); map `refusal` and `max_tokens` to `InvalidDecision`/
-  `ProviderFailure` with the response's usage; set `mock=False`, `provider`, `model_name`; pass `max_tokens=
+  `ModelTransientFailure` **without** `unbilled` (they are charged at least the reservation); map `refusal` and `max_tokens` to `InvalidDecision` with the
+  response's usage (only that is charged exactly; `ProviderFailure` is charged at least the reservation); set `mock=False`, `provider`, `model_name`; pass `max_tokens=
   output_reserve`; use `count_tokens` for `count_input`; set `max_retries=0`; honour `cancel`/`seconds` with
   `Deadline` (close a streamed response). Pass `tests/graph/test_provider_contract.py` (extend `ADAPTERS`) and add a blocking-transport case of
   your own: the suite proves the token and `seconds` reach the transport, not that an adapter stops within `seconds`.
@@ -198,8 +199,12 @@ call is one operation id, so replays, cached results and retries of the same ope
 11. A report above the reservation is charged in full but cannot be prevented, so a ceiling can be overshot after the
     fact; without `count_input` the reservation rests on the context builder's estimate plus the margin, which may
     undercount.
-12. Mocks pay too: a mock's plain `TransientFailure` or rejected reply is charged at its reservation (counted input
-    plus `output_reserve`), which offline fixtures did not do before; a mock may still report zero and be believed.
+12. Mocks pay too: a mock's plain `TransientFailure` or failure is charged at least its reservation (counted input plus
+    `output_reserve`), which offline fixtures did not do before; a mock's response or rejected reply may still report
+    zero and be believed.
+13a. `max_steps` is not part of the ledger's ceilings, and a replayed step skips it: a step whose `model.requested`
+    exists but was never reserved (a crash right after it, or a pre-003.2 history) dispatches once even if the
+    operator lowered `max_steps` meanwhile. The bypass is one step, because the next step has no request recorded.
 13. One live driver per execution is assumed. The sweep settles a dispatch with no `model.settled` as abandoned, so a
     second thread driving the same execution while the first is inside `complete()` would abandon a live dispatch
     (the first then fails `record_conflict`). Two drivers of one execution was already unsafe before this change.

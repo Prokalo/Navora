@@ -76,8 +76,8 @@ mocks and non-mock fake adapters; no provider was called.
 | Budgets after a clarification (02.8) | Tokens, cost and steps continue across a task's executions | `test_mr_dispatch.py`, `test_mr_review.py` (clarification and RESUME) | PASS |
 | Provider token accounting (02.5) | Usage is recorded and charged | as A-1, A-2 | PASS; calibration against real usage is 003.6 |
 | Ledger replay and compatibility | New events are additive; old histories replay unchanged | `test_mr_reservations.py` (legacy history, reopen, replay), `test_mr_review.py` (pre-cutover steps), policy digest unchanged (`test_model_contract.py`) | PASS |
-| Independent reviews | Read-only, of the ledger and the agent accounting, then of the final PR | PR #30 | see the closeout |
-| `make all`, both offline demos | | PR #30 | see the closeout |
+| Independent reviews | Six read-only reviews, in rounds, each followed by fixes | [closeout](SPEC-003.2-CLOSEOUT.md#evidence) | PASS; the last doc-only edits were not re-reviewed |
+| `make all`, both offline demos | 3264 tests passed, 96% coverage, exit 0; both demos complete | [closeout](SPEC-003.2-CLOSEOUT.md#evidence) | PASS |
 | Limitations | | [interface doc, section 8](SPEC-003.2-PROVIDER-INTERFACE.md#8-limitations-of-this-sub-spec) | recorded |
 
 ## Activation (all required before a live request)
