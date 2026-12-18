@@ -40,8 +40,8 @@ Status of every criterion: [SPEC-003-ACCEPTANCE-MATRIX.md](SPEC-003-ACCEPTANCE-M
    stays charged and the next send goes through the retry gate. Repeated kills can exhaust the retries.
 3. **A failed dispatch is charged at least its reservation** unless the adapter proves it unbilled (before any request
    byte was written) or reports a complete response (`InvalidDecision`). Mocks pay this too.
-4. **Controller cap implementation.** `max_controller_calls` counts from the log under an OS lock file
-   (`<ledger>.controller-budget.lock`), only when set. A projection-based count needs a ledger change and can replace it.
+4. **Controller cap implementation.** `max_controller_calls` was first counted under an OS lock file; at the owner's
+   request it is now counted from the hash-chained ledger inside the authorizing write transaction (follow-up PR).
 5. Existing tests changed by design: event families 85 to 87 and the writer-caller pin, `rv08` retry counts after a
    crash, the restored-dispatch expiry test, and mechanical `**kw` signature edits to wrappers of `complete`.
 

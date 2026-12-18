@@ -150,7 +150,7 @@ def test_bound_archive_request_can_recover_with_exact_proof(rig, monkeypatch, ki
         record = rig.ledger._record_tool_fact
 
         def archive_request(
-            run_id, tag, key, data, *, spec_id, operation_id, evidence=()
+            run_id, tag, key, data, *, spec_id, operation_id, evidence=(), **cap
         ):
             if tag == "tool.requested":
                 return archived_event(
@@ -171,6 +171,7 @@ def test_bound_archive_request_can_recover_with_exact_proof(rig, monkeypatch, ki
                 spec_id=spec_id,
                 operation_id=operation_id,
                 evidence=evidence,
+                **cap,
             )
 
         old.setattr(rig.ledger, "_record_tool_fact", archive_request)
