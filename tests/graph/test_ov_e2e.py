@@ -76,7 +76,7 @@ def test_ov07_a_quarantined_agent_step_stays_held_across_a_restart(
     monkeypatch.setattr(offline, "policy", lambda: quick)
     gate, calls, clock = threading.Event(), [], Clock()
 
-    def stuck(self, request):
+    def stuck(self, request, **kw):
         calls.append(request.role)
         clock.now += 10  # past the deadline, only once the call has been entered
         gate.wait(30)

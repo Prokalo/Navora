@@ -581,8 +581,8 @@ def taint(value, prose=False):
 
 
 class HostileModel(MockModel):
-    def complete(self, request):
-        response = super().complete(request)
+    def complete(self, request, **kw):
+        response = super().complete(request, **kw)
         if response.final is None:
             return response
         return response.model_copy(update={"final": taint(response.final)})

@@ -22,6 +22,7 @@ observes) and `reproduces` (the scopes whose failure a targeted test reproduces;
 parent itself). `targeted` entries are `{stage, failure|failed, round, reproduced}`.
 """
 
+import math
 from collections import defaultdict
 from uuid import uuid4
 
@@ -29,7 +30,7 @@ from navora.contracts.agent import PlannerInput
 from navora.contracts.evidence import TestStatus
 from navora.contracts.state import Complexity, Role
 from navora.graph import workflow_tools as ops
-from navora.graph.models import ModelRequest, ModelResponse, Usage
+from navora.graph.models import NEVER, ModelRequest, ModelResponse, Usage
 from navora.identifiers import commit_id, derive
 from navora.ledger.store import IntegrityFailure, Ledger
 from navora.tools.contracts import NOT_EXECUTED
@@ -389,7 +390,9 @@ class MockModel:
     def __init__(self, world: MockWorld):
         self.world = world
 
-    def complete(self, request: ModelRequest) -> ModelResponse:
+    def complete(
+        self, request: ModelRequest, *, cancel=NEVER, seconds=math.inf
+    ) -> ModelResponse:
         label = self.world.name(request.run_id, request.spec_id)
         self.world.invocations.append((request.role, label))
         scripted = self.world.take(f"{request.role.value}:{label}", None)

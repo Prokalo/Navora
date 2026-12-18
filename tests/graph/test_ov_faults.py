@@ -238,7 +238,7 @@ def test_ov18_a_quarantined_model_call_stays_held_with_no_recovery_action(
     monkeypatch.setattr(offline, "policy", lambda: quick)
     gate, calls, clock = threading.Event(), [], Clock()
 
-    def stuck(self, request):
+    def stuck(self, request, **kw):
         calls.append(request)
         clock.now += 10  # past the deadline, only once the call has been entered
         gate.wait(30)  # ignores its token

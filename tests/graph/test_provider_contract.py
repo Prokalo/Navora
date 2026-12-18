@@ -43,7 +43,7 @@ def scripted(outcome):
     """A provider that records each request and answers, or raises, `outcome`."""
     sent = []
 
-    def transport(messages):
+    def transport(messages, **kw):
         sent.append(messages)
         if isinstance(outcome, Exception):
             raise outcome

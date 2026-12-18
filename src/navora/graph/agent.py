@@ -40,7 +40,7 @@ from navora.contracts.state import (
     Status,
     UsageStatus,
 )
-from navora.graph.attempts import REASONS, gate_retry
+from navora.graph.attempts import REASONS, gate_retry, remaining_seconds
 from navora.graph.channels import (
     AgentExecutionGraphState,
     ToolResponseRef,
@@ -1176,7 +1176,17 @@ class AgentGraph:
                         signals = agent.poll(admission=True)
                         if not signals:
                             ctx.enter()
-                return ModelResponse.model_validate(self.model.complete(call)), None
+                # The call may use what is left of its own watchdog, which the invocation's already bounds.
+                return (
+                    ModelResponse.model_validate(
+                        self.model.complete(
+                            call,
+                            cancel=ctx.token,
+                            seconds=remaining_seconds(watchdog),
+                        )
+                    ),
+                    None,
+                )
 
             try:
                 signals = watchdog.poll()

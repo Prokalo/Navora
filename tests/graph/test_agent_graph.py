@@ -24,7 +24,7 @@ class Script:
     def __init__(self, *responses):
         self.responses, self.requests = list(responses), []
 
-    def complete(self, request):
+    def complete(self, request, **kw):
         self.requests.append(request)
         response = (
             self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]

@@ -111,11 +111,11 @@ def test_an_answered_question_is_not_asked_of_the_model_again(tmp_path):
     asked = factory.start()
     real, failed = factory.runtime.model.complete, []
 
-    def complete(request):
+    def complete(request, **kw):
         if request.role == Role.REVIEWER and len(failed) < 4:
             failed.append(request)
             raise TransientFailure("down")
-        return real(request)
+        return real(request, **kw)
 
     factory.runtime.model.complete = complete
     paused = factory.reply(asked, Action.CLARIFY, instructions="EUR")
@@ -130,11 +130,11 @@ def test_a_parent_planning_step_that_spent_its_retries_asks(tmp_path, role):
     factory = l3(tmp_path, children=(child("db"),))
     real, failed = factory.runtime.model.complete, []
 
-    def complete(request):
+    def complete(request, **kw):
         if request.role == role and len(failed) < 4:
             failed.append(request)
             raise TransientFailure("down")
-        return real(request)
+        return real(request, **kw)
 
     factory.runtime.model.complete = complete
     paused = factory.start()

@@ -78,9 +78,9 @@ def test_runtime_execution_does_not_trace_inside_a_tracing_host(
     workers = []
     complete = MockModel.complete
 
-    def watched(self, request):
+    def watched(self, request, **kw):
         workers.append((threading.current_thread().name, tracing_is_enabled()))
-        return complete(self, request)
+        return complete(self, request, **kw)
 
     monkeypatch.setattr(MockModel, "complete", watched)
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
@@ -234,7 +234,7 @@ def secret_run(path, monkeypatch, prompts):
     """A waiting run whose task and agent answer both carried a secret-shaped value."""
     complete = MockModel.complete
 
-    def leaky(self, request):
+    def leaky(self, request, **kw):
         prompts.extend(
             item.content for item in request.context if item.ref == "instructions"
         )

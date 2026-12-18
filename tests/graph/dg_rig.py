@@ -178,9 +178,9 @@ def rig(tmp_path, *, limits=None, patch=None, integrated=False, **scripts) -> Ri
         result.timeline.append(name)
         return perform(name, context, arguments)
 
-    def timed_complete(request):
+    def timed_complete(request, **kw):
         result.timeline.append(request.role)
-        return complete(request)
+        return complete(request, **kw)
 
     world.perform, model.complete = timed_perform, timed_complete
     return result

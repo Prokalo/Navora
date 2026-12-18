@@ -66,10 +66,10 @@ def test_revoked_agent_tool_holds_the_run_instead_of_conflicting(tmp_path, sourc
     factory = Factory(tmp_path, revocations=source, scripts={"builder:root": [call]})
     complete = factory.runtime.model.complete
 
-    def die_on_the_second_step(request):
+    def die_on_the_second_step(request, **kw):
         if request.role.value == "builder" and request.step == 2:
             raise Crash
-        return complete(request)
+        return complete(request, **kw)
 
     factory.runtime.model.complete = die_on_the_second_step
     with pytest.raises(Crash):

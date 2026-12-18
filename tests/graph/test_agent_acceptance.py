@@ -313,7 +313,7 @@ def baml(*raws, **options):
     """A real BAML adapter whose only transport is a scripted offline fixture."""
     seen, queue = [], list(raws)
 
-    def transport(messages):
+    def transport(messages, **kw):
         seen.append(messages)
         return queue.pop(0) if len(queue) > 1 else queue[0]
 
@@ -410,7 +410,7 @@ def test_wp1_a_negative_reviewer_verdict_and_a_denial_are_not_corrections(world)
 def test_wp1_a_failing_transport_is_called_once_with_no_hidden_retry(world):
     calls = []
 
-    def broken(messages):
+    def broken(messages, **kw):
         calls.append(messages)
         raise RuntimeError("boom")
 
