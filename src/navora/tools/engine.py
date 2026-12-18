@@ -2002,7 +2002,7 @@ class ToolEngine:
             spec_id=context.spec_id,
             operation_id=operation_id,
             evidence=evidence,
-            **({} if controller_cap is None else {"controller_cap": controller_cap}),
+            controller_cap=controller_cap,
         )
 
     def _finish(
