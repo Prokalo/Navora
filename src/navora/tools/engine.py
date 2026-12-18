@@ -1936,7 +1936,16 @@ class ToolEngine:
         if cap is None or context.actor != Actor.CONTROLLER:
             yield
             return
-        with open(f"{self.ledger.path}.controller-budget.lock", "a") as handle:
+        # One lock per ledger file whatever the spelling of its path; a symlink is never followed.
+        lock = f"{Path(self.ledger.path).resolve()}.controller-budget.lock"
+        with os.fdopen(
+            os.open(
+                lock,
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            ),
+            "a",
+        ) as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             events = self.ledger.events(context.run_id)
             mine = {

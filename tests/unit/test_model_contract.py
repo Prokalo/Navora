@@ -1,5 +1,8 @@
 """SPEC-003.2 shared contract: the conservative charge, reservations, prices, typed failures and policy pins."""
 
+import math
+import threading
+
 import pytest
 from pydantic import ValidationError
 
@@ -163,3 +166,71 @@ def test_policy_pins_stay_the_same_until_a_price_or_controller_budget_is_configu
         plain.version == "cfg-9b636d31b28ed60850173a23"
     )  # the digest pinned before SPEC-003.2
     assert priced.factory.prices["p/m"] == PRICE
+
+
+def test_a_cancelled_streams_partial_usage_is_only_a_floor():
+    held = reservation()
+    usage, basis = charge(
+        held, Usage(input_tokens=1000, output_tokens=1), complete=False, price=PRICE
+    )
+    assert basis == ChargeBasis.RESERVED
+    assert (usage.input_tokens, usage.output_tokens) == (1100, 500)
+    assert usage.cost_usd == held.cost_usd
+
+
+def test_a_failure_report_above_the_reservation_is_charged_in_full_in_that_component_only():
+    held = reservation()
+    usage, basis = charge(
+        held, Usage(input_tokens=5000, output_tokens=1), complete=False, price=PRICE
+    )
+    assert basis == ChargeBasis.REPORTED
+    assert (usage.input_tokens, usage.output_tokens) == (5000, 500)
+    assert usage.cost_usd == PRICE.cost(5000, 500) > held.cost_usd
+
+
+def test_a_floor_never_lowers_a_reported_cost_and_unbilled_still_needs_an_empty_report():
+    held = reservation()
+    pricey = Usage(input_tokens=1100, output_tokens=500, cost_usd=1.0)
+    assert charge(held, pricey, complete=False, price=PRICE)[0].cost_usd == 1.0
+    partial = Usage(input_tokens=10, output_tokens=1)
+    assert charge(held, partial, complete=False, unbilled=True, price=PRICE)[1] == (
+        ChargeBasis.RESERVED
+    )
+    assert charge(held, None, complete=False, unbilled=True) == (
+        Usage(),
+        ChargeBasis.UNBILLED,
+    )
+
+
+def test_a_complete_report_is_still_charged_exactly_as_reported():
+    usage, basis = charge(
+        reservation(), Usage(input_tokens=10, output_tokens=1), price=PRICE
+    )
+    assert basis == ChargeBasis.REPORTED
+    assert (usage.input_tokens, usage.output_tokens) == (10, 1)
+
+
+@pytest.mark.parametrize("limit", [math.inf, None, threading.TIMEOUT_MAX * 2])
+def test_an_unlimited_wait_on_a_cancel_token_returns_when_cancelled(limit):
+    token = CancelToken()
+    threading.Timer(0.05, token.cancel).start()
+    assert (
+        token.wait(limit) is True
+    )  # an adapter's default seconds=math.inf must not overflow
+
+
+@pytest.mark.parametrize("limit", [math.inf, None])
+def test_an_unlimited_wait_on_never_blocks_without_raising(limit):
+    failures = []
+
+    def wait():
+        try:
+            NEVER.wait(limit)
+        except BaseException as error:  # noqa: BLE001
+            failures.append(error)
+
+    blocked = threading.Thread(target=wait, daemon=True)  # it can never return
+    blocked.start()
+    blocked.join(0.2)
+    assert blocked.is_alive() and not failures
+    assert NEVER.wait(0.01) is False

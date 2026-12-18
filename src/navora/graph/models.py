@@ -132,7 +132,12 @@ class _Never:
     cancelled = False
 
     def wait(self, timeout: float | None = None) -> bool:
-        threading.Event().wait(timeout)
+        # None and inf mean no limit; Event.wait overflows on inf and blocks forever on None.
+        threading.Event().wait(
+            threading.TIMEOUT_MAX
+            if timeout is None
+            else min(timeout, threading.TIMEOUT_MAX)
+        )
         return False
 
 

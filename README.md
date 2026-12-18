@@ -116,7 +116,7 @@ a recovery verdict that an interrupted operation took no effect is trusted befor
 SPEC-003.2 hardens the provider boundary, still offline ([interface contract](docs/architecture/SPEC-003.2-PROVIDER-INTERFACE.md)).
 Every model dispatch, retries included, reserves its worst case (counted input plus margin, and the output cap) in the
 ledger before it is sent, and is settled afterwards; unknown usage stays charged at the reservation, never zero, and a
-crash leaves the dispatch charged and counts as one retry. Adapters receive a cancel token and the time left.
+crash leaves the dispatch charged and counts as one retry (repeated crashes can exhaust the retries). Adapters receive a cancel token and the time left.
 Token and cost ceilings are per task, so a clarified invocation continues its predecessor's totals. Optional policy:
 `factory.prices` (USD per million tokens, per `provider/model`; a live adapter without one is refused),
 `factory.budgets.reservation_margin` and `factory.budgets.max_controller_calls`; unset, policy digests are unchanged.

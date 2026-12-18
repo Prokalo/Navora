@@ -1,5 +1,7 @@
 """SPEC-003.2 O-26: logical Controller operations are capped per specification."""
 
+import fcntl
+import os
 import threading
 
 import pytest
@@ -143,3 +145,38 @@ def test_competing_operations_cannot_overspend(rig):
         thread.join(timeout=60)
     assert len(spy.calls) == 2
     assert sorted(result.status for result in results).count(ToolStatus.DENIED) == 4
+
+
+def test_two_spellings_of_one_ledger_path_share_the_cap_lock(
+    rig, intake, tmp_path, clock, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    relative = harness.Rig(type(rig.ledger)("navora.db", clock=clock), intake, tmp_path)
+    assert relative.ledger.path == rig.ledger.path
+    lock = tmp_path / "navora.db.controller-budget.lock"
+    spy, done = Spy(), threading.Event()
+    held = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX)  # another process is inside the slot
+
+    def attempt():
+        call(controller(relative, spy, 1), context(relative), key="a")
+        done.set()
+
+    thread = threading.Thread(target=attempt)
+    thread.start()
+    try:
+        assert not done.wait(0.5)  # it waits for the one lock
+        assert not spy.calls
+    finally:
+        os.close(held)  # releases the flock
+    thread.join(timeout=30)
+    assert done.is_set() and len(spy.calls) == 1
+
+
+def test_a_symlinked_lock_file_is_not_followed(rig, tmp_path):
+    target = tmp_path / "elsewhere"
+    target.write_text("keep")
+    (tmp_path / "navora.db.controller-budget.lock").symlink_to(target)
+    with pytest.raises(OSError):
+        call(controller(rig, Spy(), 1), context(rig), key="a")
+    assert target.read_text() == "keep"

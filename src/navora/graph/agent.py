@@ -866,7 +866,7 @@ class AgentGraph:
             *state["messages"],
         )
 
-    def _budget_problem(self, state: AgentState) -> str | None:
+    def _budget_problem(self, state: AgentState, *, replay: bool = False) -> str | None:
         request = state["request"]
         identity = request.identity
         limits = self.policy.limits(request.role)
@@ -893,8 +893,14 @@ class AgentGraph:
                 },
             }
         )
+        # A replayed step was admitted before the crash and a new dispatch is governed by its reservation, and
+        # the whole-ledger totals include later steps: only the real-inference rule applies to it (F1).
+        admitted = replay and requested is not None
         # A replayed step already has its model.requested: it is not a further step.
-        if totals.task_steps - (requested is not None) >= limits.max_steps:
+        if (
+            not admitted
+            and totals.task_steps - (requested is not None) >= limits.max_steps
+        ):
             return "Step budget is exhausted"
         role = self.policy.role_budgets(request.role)
         factory = self.policy.factory.budgets
@@ -904,6 +910,8 @@ class AgentGraph:
             or factory.max_run_cost_usd is None
         ):
             return "Real inference requires explicit token and cost budgets"
+        if admitted:
+            return None
         if (
             role.max_total_tokens is not None
             and totals.task_tokens >= role.max_total_tokens
@@ -936,6 +944,8 @@ class AgentGraph:
         except InvalidDecision as invalid:  # a count is not a decision
             raise _Contract from invalid
         if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
+            raise _Contract
+        if tokens == 0 and not self.model.mock:  # a real request always has input
             raise _Contract
         return tokens
 
@@ -1059,6 +1069,7 @@ class AgentGraph:
         usage, basis = charge(
             reservation,
             reported,
+            complete=outcome in (DispatchOutcome.RESPONDED, DispatchOutcome.REJECTED),
             unbilled=unbilled,
             price=self._price(),
             trust_zero=self.model.mock,
@@ -1076,7 +1087,7 @@ class AgentGraph:
     def _context(self, state: AgentState) -> dict:
         if expired := self._supervise(state, "context"):
             return self._finish(state, expired)
-        if problem := self._budget_problem(state):
+        if problem := self._budget_problem(state, replay=True):
             return self._finish(
                 state, _failure(ErrorCategory.BUDGET_EXCEEDED, "budget", problem)
             )

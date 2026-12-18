@@ -87,15 +87,22 @@ class LiveHung(Hung):
 
 
 def live(
-    runtime=3, hard=3600, inactivity=900, tokens=1_000_000, run_cost=1000.0, **role
+    runtime=3,
+    hard=3600,
+    inactivity=900,
+    tokens=1_000_000,
+    run_cost=1000.0,
+    spec_cost=1000.0,
+    spec_tokens=None,
+    **role,
 ):
     """A policy a non-mock adapter may run under: explicit budgets and a price (PC13)."""
     data = limits(runtime=runtime, hard=hard, inactivity=inactivity).model_dump()
     data["factory"]["execution_control"] = {"cancellation_grace_seconds": GRACE}
     data["factory"]["budgets"] = {
-        "max_spec_cost_usd": 1000.0,
+        "max_spec_cost_usd": spec_cost,
         "max_run_cost_usd": run_cost,
-    }
+    } | ({"max_spec_tokens": spec_tokens} if spec_tokens else {})
     data["factory"]["prices"] = {"acme/m1": PRICE.model_dump()}
     data["agents"] = {
         "builder": {"agent": "builder", "budgets": {"max_total_tokens": tokens} | role}
@@ -266,7 +273,10 @@ def test_every_dispatch_of_a_retry_chain_has_its_own_charge_and_the_total_is_the
     rows = [(e.key, s) for e, s in zip(rig.events("model.settled"), settlements(rig))]
     assert [key.rsplit(":", 1)[1] for key, _ in rows] == ["1", "2", "3", "4"]
     assert [(s.outcome, s.basis) for _, s in rows] == [
-        (DispatchOutcome.TRANSIENT, ChargeBasis.REPORTED),
+        (
+            DispatchOutcome.TRANSIENT,
+            ChargeBasis.RESERVED,
+        ),  # a failure's usage is a floor
         (DispatchOutcome.TRANSIENT, ChargeBasis.RESERVED),
         (DispatchOutcome.TRANSIENT, ChargeBasis.UNBILLED),
         (DispatchOutcome.RESPONDED, ChargeBasis.REPORTED),
@@ -274,7 +284,11 @@ def test_every_dispatch_of_a_retry_chain_has_its_own_charge_and_the_total_is_the
     assert rows[0][1].provider == SOURCE
     assert [r.dispatch for r in reservations(rig)] == [1, 2, 3, 4]
     assert (
-        totals(rig).task_tokens == 40 + tokens(reservations(rig)[1].worst_case) + 0 + 15
+        totals(rig).task_tokens
+        == tokens(reservations(rig)[0].worst_case)
+        + tokens(reservations(rig)[1].worst_case)
+        + 0
+        + 15
     )
     assert rig.clock.sleeps == [2, 4, 8]
     assert rig.used(BudgetKind.RUNTIME, rig.operation) == 3
@@ -306,8 +320,8 @@ def test_retry_exhaustion_keeps_every_charge(rig):
                 "refused", usage=Usage(input_tokens=7, output_tokens=3), provider=SOURCE
             ),
             "model_error",
-            ChargeBasis.REPORTED,
-            10,
+            ChargeBasis.RESERVED,  # the report is a floor: a failed call may have used more
+            None,
         ),
         (LiveInferenceDisabled(), "model_error", ChargeBasis.UNBILLED, 0),
         ({"final": 5}, "adapter_contract", ChargeBasis.RESERVED, None),
@@ -361,6 +375,32 @@ def test_a_cost_ceiling_refuses_ahead_with_the_cumulative_message(rig):
         "Cumulative resource budget is exhausted",
     )
     assert model.requests == []
+
+
+@pytest.mark.parametrize(
+    ("ceiling", "message"),
+    [
+        ({"spec_tokens": 100}, "Cumulative resource budget is exhausted"),
+        ({"spec_cost": 0.001}, "Cumulative resource budget is exhausted"),
+        ({"max_cost_usd": 0.001}, "Cumulative resource budget is exhausted"),
+        ({"tokens": 100}, "Agent token budget is exhausted"),
+    ],
+    ids=["spec tokens", "spec cost", "task cost", "task tokens"],
+)
+def test_each_ceiling_refuses_a_real_dispatch_whose_worst_case_would_cross_it(
+    rig, ceiling, message
+):
+    model = Provider(final())
+    result = rig.run(model, live(**ceiling))
+
+    assert (result.error.kind, result.error.code, result.error.message) == (
+        ErrorCategory.BUDGET_EXCEEDED,
+        "budget",
+        message,
+    )
+    assert (
+        model.requests == [] and reservations(rig) == []
+    )  # refused before the adapter
 
 
 def test_a_mock_keeps_the_rule_that_a_ceiling_already_reached_refuses(rig):
@@ -890,11 +930,15 @@ def test_an_unbilled_claim_does_not_waive_the_tokens_the_adapter_reported(rig):
     first, _ = settlements(rig)
     assert (first.outcome, first.basis) == (
         DispatchOutcome.TRANSIENT,
-        ChargeBasis.REPORTED,
+        ChargeBasis.RESERVED,  # reported below the reservation: the floor is the reservation
     )
-    assert (first.usage.input_tokens, first.usage.output_tokens) == (40, 5)
-    assert first.usage.cost_usd == pytest.approx(0.04 + 0.01)
-    assert totals(rig).task_tokens == 45 + 15
+    held = reservations(rig)[0]
+    assert (first.usage.input_tokens, first.usage.output_tokens) == (
+        held.input_tokens,
+        held.output_tokens,
+    )
+    assert first.usage.cost_usd == held.cost_usd >= 0.04 + 0.01
+    assert totals(rig).task_tokens == tokens(held.worst_case) + 15
 
 
 def test_a_crash_between_the_audit_and_the_settlement_of_a_provider_failure_replays_the_error(
@@ -922,4 +966,61 @@ def test_a_crash_between_the_audit_and_the_settlement_of_a_provider_failure_repl
     )
     assert rig.used(BudgetKind.RUNTIME, rig.operation) == 0
     assert len(rig.events("model.failed")) == 1
+    assert rig.ledger.unsettled_dispatches(rig.run_id, rig.operation) == ()
+
+
+@pytest.mark.parametrize("real", [False, True], ids=["mock", "real adapter"])
+def test_a_crash_after_the_final_response_replays_without_a_model_call_when_later_steps_fill_the_ceiling(
+    rig, monkeypatch, real
+):
+    # Replaying step 1 sees totals that already include step 2, so the ceiling must not refuse it.
+    if (
+        real
+    ):  # both steps exactly fill the ceiling, which a real adapter's reservation allows
+        usage = Usage(input_tokens=1500, output_tokens=500)
+        policy, build = live(tokens=2 * tokens(usage)), Provider
+    else:  # the offline rule refuses once a ceiling is reached: 150 < 100 + 100
+        usage = Usage(input_tokens=60, output_tokens=40)
+        policy, build = agent_policy(budgets={"max_total_tokens": 150}), Script
+    step = tools("get_execution_state").model_copy(update={"usage": usage})
+    last = ModelResponse(final=DONE, usage=usage, provider=SOURCE if real else None)
+    crash_once(
+        monkeypatch,
+        rig,
+        "record",
+        when=lambda _run, event_type, *a, **k: event_type == "agent.completed",
+    )
+    with pytest.raises(Crash):
+        rig.run(build(step, last), policy)
+    assert len(rig.events("model.responded")) == 2 and not rig.events("agent.completed")
+
+    replay = build(final())
+    result = rig.run(replay, policy)
+
+    assert result.status == Status.COMPLETED
+    assert replay.requests == [] and len(rig.events("model.requested")) == 2
+    assert totals(rig).task_tokens == 2 * tokens(usage)
+
+
+def test_a_siblings_unsettled_dispatch_is_left_alone_by_another_executions_sweep(rig):
+    policy = live()
+    first = Blocking(final())
+    results = []
+    thread = threading.Thread(target=lambda: results.append(rig.run(first, policy)))
+    thread.start()
+    try:
+        assert first.entered.wait(30)
+        (held,) = rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)
+        second = Provider(final())
+        sibling = graph_for(rig, second, policy).run(other_request(rig))
+        # The sibling ran its own sweep while the first execution's dispatch was in flight.
+        assert sibling.status == Status.COMPLETED and len(second.requests) == 1
+        assert rig.ledger.unsettled_dispatches(rig.run_id, rig.operation) == (held,)
+        assert [s.outcome for s in settlements(rig)] == [DispatchOutcome.RESPONDED]
+    finally:
+        first.release.set()
+        thread.join(30)
+
+    assert results[0].status == Status.COMPLETED
+    assert [s.outcome for s in settlements(rig)] == [DispatchOutcome.RESPONDED] * 2
     assert rig.ledger.unsettled_dispatches(rig.run_id, rig.operation) == ()

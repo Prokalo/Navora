@@ -38,20 +38,28 @@ class ModelAdapter(Protocol):
 | Failure known safe to repeat | raise `TransientFailure(retry_after=)` or `ModelTransientFailure(..., usage=, unbilled=, provider=)` | see below |
 | Any other failure | raise `ProviderFailure`, or anything else (it is unclassified and fails closed) | see below |
 | Refused or cancelled before the request left the process | raise `LiveInferenceDisabled` / `ProviderCancelled(unbilled=True)` / `DeadlineExceeded(unbilled=True)` | zero |
-| Cancelled or timed out after sending | raise `ProviderCancelled` / `DeadlineExceeded` (unbilled false) | reservation |
+| Cancelled or timed out after sending | raise `ProviderCancelled` / `DeadlineExceeded` (unbilled false) | at least the reservation |
 
-`unbilled=True` is the adapter's proof that no request was accepted; a 429 or a connection refused before the
-request body was sent may claim it. **Nothing else is zero.**
+`unbilled=True` is the adapter's proof that no request was accepted: a connection that failed before any request
+byte was written, or a refusal before sending. A 429, a 5xx, a gateway timeout or a dropped stream are **not** proof:
+the request left the process. **Nothing else is zero.**
+
+**Usage must be final.** `usage` on a returned `ModelResponse` or a raised `InvalidDecision` is the provider's final
+count for a complete response. `usage` on any other failure is only a **floor** (a cut stream reports a partial
+count): the charge is never below the reservation. To be charged exactly what a failed reply cost, report it as an
+`InvalidDecision` (a complete, billed, unusable response such as a refusal or an output-limit stop). A partial or
+estimated count that is not final belongs in no `usage` field: leave it `None`.
 
 ### The conservative charge (the one rule)
 
 `contracts.model.charge(reservation, reported, unbilled=, price=, trust_zero=)`:
 
-1. `unbilled` gives zero, basis `unbilled`.
-2. `reported` missing, or all-zero tokens from a non-mock adapter, gives the **reservation**, basis `reserved`.
-   A mock (`trust_zero`) may report zero.
-3. Otherwise the reported tokens are charged, basis `reported`; a report above the reservation is charged in full;
-   cost is `max(reported cost, price.cost(tokens))`.
+1. `unbilled` with nothing reported gives zero, basis `unbilled` (an adapter that reports tokens is believed about the tokens).
+2. `reported` missing, or without input tokens from a non-mock adapter, gives the **reservation**, basis `reserved`
+   (cost never below a reported cost). A mock (`trust_zero`) may report zero.
+3. A complete report (`responded`, `rejected`) is charged as reported, basis `reported`; a report above the
+   reservation is charged in full; cost is `max(reported cost, price.cost(tokens))`.
+4. Any other outcome treats the report as a floor: the componentwise maximum of the report and the reservation.
 
 Cancellation, a deadline, a crash, an unclassified exception, a malformed response and an unsettled dispatch all
 reach rule 2 unless the adapter proved rule 1.
@@ -64,7 +72,7 @@ reach rule 2 unless the adapter proved rule 1.
 ```text
 reserved input  = ceil(counted input * (1 + policy.factory.budgets.reservation_margin))   # default 0.1
 reserved output = adapter.output_reserve
-reserved cost   = policy.factory.prices[provider/model].cost(input, output)               # 0 for a mock
+reserved cost   = policy.factory.prices[provider/model].cost(input, output)               # 0 when no price is declared
 ```
 
 Counted input is `adapter.count_input(...)` when the adapter has it (a failure there passes the same retry gate,
@@ -95,7 +103,7 @@ admitted.
   nothing twice; different facts raise `LedgerConflict`. Settling twice with the same facts is a no-op.
 - A refusal records no event; the caller records `model.failed` with `BUDGET_EXCEEDED`.
 
-New events, additive only (an old history replays unchanged, an old reader never sees them):
+New events, additive only (an old history replays unchanged; an older build cannot read a history that contains them):
 
 | Event | Key | Data |
 |---|---|---|
@@ -124,7 +132,8 @@ may have reached the provider. `AgentGraph._sweep` runs first in every invocatio
 deadline and budget checks, so a restart that then fails still leaves nothing unsettled. For each lost dispatch it
 records the retry audit, then settles it `abandoned` at its reservation (it stays charged); the operation continues
 as a transient failure of unknown billing: it consumes one runtime retry through the gate and then dispatches `n+1`
-under a new reservation. Every step is idempotent, so a crash inside recovery resumes instead of repeating. A
+under a new reservation. A process that dies mid-dispatch therefore spends one runtime retry each time, so repeated
+kills reach `retries_exhausted` (the price of never sending a possibly billed call unaccounted). Every step is idempotent, so a crash inside recovery resumes instead of repeating. A
 dispatch settled but whose result was lost is a retry too, never a second send of the same dispatch. A history with
 `model.requested` and no reservation (pre-003.2) re-dispatches as before.
 
@@ -152,11 +161,13 @@ call is one operation id, so replays, cached results and retries of the same ope
 
 ## 7. For the next sub-specs
 
-- **003.3**: implement `ModelAdapter` for the Messages API; map HTTP 429, 5xx and connection errors before the
-  body is sent to `ModelTransientFailure(unbilled=True)`; map `refusal` and `max_tokens` to `InvalidDecision`/
+- **003.3**: implement `ModelAdapter` for the Messages API; map a connection that failed before any request byte
+  was written to `ModelTransientFailure(unbilled=True)`, and 429, 5xx, timeouts and dropped streams to
+  `ModelTransientFailure` **without** `unbilled` (they are charged at least the reservation); map `refusal` and `max_tokens` to `InvalidDecision`/
   `ProviderFailure` with the response's usage; set `mock=False`, `provider`, `model_name`; pass `max_tokens=
   output_reserve`; use `count_tokens` for `count_input`; set `max_retries=0`; honour `cancel`/`seconds` with
-  `Deadline` (close a streamed response). Pass `tests/graph/test_provider_contract.py` (extend `ADAPTERS`).
+  `Deadline` (close a streamed response). Pass `tests/graph/test_provider_contract.py` (extend `ADAPTERS`) and add a blocking-transport case of
+  your own: the suite proves the token and `seconds` reach the transport, not that an adapter stops within `seconds`.
 - **003.4**: `cancel` is the per-dispatch token; `ctx.entered`, quarantine and `seconds` come from
   `graph/agent.py`'s supervised dispatch. SB05 needs a hard client timeout or process isolation beneath this.
 - **003.5**: `ProviderRecord` and `model.settled` are the only provider fields in the ledger; redaction applies
@@ -184,4 +195,18 @@ call is one operation id, so replays, cached results and retries of the same ope
    with token-accounting calibration and the `null`-budget defaults. Live budgets must be finite (the existing gate
    refuses a non-mock adapter without them).
 10. Prompt digests of an installed wheel are empty (003.5); `ProviderRecord.sdk` is whatever the adapter reports.
-11. Offline only: no live request was made and nothing here was exercised against a provider.
+11. A report above the reservation is charged in full but cannot be prevented, so a ceiling can be overshot after the
+    fact; without `count_input` the reservation rests on the context builder's estimate plus the margin, which may
+    undercount.
+12. Mocks pay too: a mock's plain `TransientFailure` or rejected reply is charged at its reservation (counted input
+    plus `output_reserve`), which offline fixtures did not do before; a mock may still report zero and be believed.
+13. One live driver per execution is assumed. The sweep settles a dispatch with no `model.settled` as abandoned, so a
+    second thread driving the same execution while the first is inside `complete()` would abandon a live dispatch
+    (the first then fails `record_conflict`). Two drivers of one execution was already unsafe before this change.
+14. A dispatch that never left the process but failed before the worker started is charged at its reservation (the
+    overcharge is conservative and unproven). The ledger keeps the charge, not the provider's raw usage, when a
+    report was replaced by the reservation.
+15. A capped Controller (`max_controller_calls`) also denies later mandatory Controller operations of the same
+    specification, such as recording or cleanup; the cap is unset by default.
+16. Price keys are not validated beyond being strings; a bad key is refused as "no price".
+17. Offline only: no live request was made and nothing here was exercised against a provider.

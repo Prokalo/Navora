@@ -5,6 +5,7 @@ was never activated.
 """
 
 import json
+import threading
 from uuid import uuid4
 
 import pytest
@@ -232,6 +233,36 @@ def test_pc08_a_stop_after_sending_is_ambiguous_and_propagates_unchanged(make, f
     with pytest.raises(type(failure)) as caught:
         make(transport).complete(request(), cancel=NEVER, seconds=5)
     assert caught.value is failure and not caught.value.unbilled and len(sent) == 1
+
+
+# PC08 "total deadline": the adapter hands the token and the time left to its transport, and the transport is
+# what blocks. This case proves the delivery: a transport that waits on `cancel.wait(seconds)` is released by the
+# caller's cancel, even with the adapter's default of no time limit. It cannot prove a real transport stops within
+# `seconds`: a SPEC-003.3 adapter must add its own blocking-transport case showing that for its client.
+@pytest.mark.parametrize("make", ADAPTERS)
+def test_pc08_a_cancel_reaches_a_transport_that_is_blocked_in_the_call(make):
+    token, started, outcome = CancelToken(), threading.Event(), []
+
+    def transport(messages, *, cancel, seconds):
+        started.set()
+        if cancel.wait(seconds):  # seconds is math.inf by default: it must not overflow
+            raise ProviderCancelled("stop")
+        raise DeadlineExceeded("late")
+
+    def call():
+        try:
+            make(transport).complete(request(), cancel=token)
+        except Exception as error:  # noqa: BLE001
+            outcome.append(error)
+
+    thread = threading.Thread(target=call)
+    thread.start()
+    assert started.wait(30)
+    assert outcome == []  # still blocked in the transport
+    token.cancel()
+    thread.join(30)
+    (stopped,) = outcome
+    assert isinstance(stopped, ProviderCancelled) and not stopped.unbilled
 
 
 @pytest.mark.parametrize("make", ADAPTERS)

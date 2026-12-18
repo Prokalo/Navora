@@ -177,8 +177,8 @@ def test_a_cancelled_count_stops_the_invocation_without_a_charge(rig):
 
 @pytest.mark.parametrize(
     "bad",
-    [-1, 1.5, "1000", None, True, InvalidDecision("not a decision")],
-    ids=["negative", "float", "string", "none", "bool", "invalid decision"],
+    [-1, 0, 1.5, "1000", None, True, InvalidDecision("not a decision")],
+    ids=["negative", "zero", "float", "string", "none", "bool", "invalid decision"],
 )
 def test_a_count_that_is_not_a_count_breaks_the_adapter_contract(rig, bad):
     adapter = Counting([bad], final())
@@ -187,6 +187,17 @@ def test_a_count_that_is_not_a_count_breaks_the_adapter_contract(rig, bad):
     assert (result.status, result.error.code) == (Status.FAILED, "adapter_contract")
     assert adapter.requests == [] and reservations(rig) == []
     assert rig.events("retry.reserved") == []
+
+
+def test_a_mock_may_count_zero_input_tokens(rig):
+    class MockCounting(Counting):
+        mock = True
+
+    adapter = MockCounting([0], final())
+    result = rig.run(adapter, live())
+
+    assert result.status == Status.COMPLETED and len(adapter.requests) == 1
+    assert [r.input_tokens for r in reservations(rig)] == [0]
 
 
 def test_a_deadline_the_count_reports_is_retried_like_a_dispatch_deadline(rig):

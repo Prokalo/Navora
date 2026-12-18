@@ -144,6 +144,7 @@ def charge(
     reservation: Reservation,
     reported: Usage | None,
     *,
+    complete: bool = True,
     unbilled: bool = False,
     price: ModelPrice | None = None,
     trust_zero: bool = False,
@@ -154,7 +155,9 @@ def charge(
     ignored when the same adapter also reports tokens. `reported` of None, or without input tokens from an
     adapter that is not a mock, is not a usable report: a real request always has input tokens. A mock
     (`trust_zero`) may legitimately report zero. A report above the reservation is charged as reported (the
-    margin was too small), and cost is never below the pinned price or a cost the adapter reported.
+    margin was too small), and cost is never below the pinned price or a cost the adapter reported. An
+    incomplete report (a failure: a stream cut short, a 5xx after the request left) is only a floor: each
+    component is charged at least its reserved amount, so a partial count never lowers the charge.
     """
     reported_nothing = reported is None or (
         reported.input_tokens == 0 and reported.output_tokens == 0
@@ -171,16 +174,26 @@ def charge(
         cost = max(worst.cost_usd, reported.cost_usd if reported else 0.0)
         return worst.model_copy(update={"cost_usd": cost}), ChargeBasis.RESERVED
     assert reported is not None
+    held = reservation.worst_case
+    tokens = (reported.input_tokens, reported.output_tokens)
     cost = reported.cost_usd
+    if not complete:
+        tokens = (
+            max(tokens[0], held.input_tokens),
+            max(tokens[1], held.output_tokens),
+        )
+        cost = max(cost, held.cost_usd)
     if price is not None:
-        cost = max(cost, price.cost(reported.input_tokens, reported.output_tokens))
+        cost = max(cost, price.cost(*tokens))
+    # The ledger accepts RESERVED only for exactly the reserved tokens; a larger component is REPORTED.
+    at_reservation = tokens == (held.input_tokens, held.output_tokens)
     return (
-        Usage(
-            input_tokens=reported.input_tokens,
-            output_tokens=reported.output_tokens,
-            cost_usd=cost,
+        Usage(input_tokens=tokens[0], output_tokens=tokens[1], cost_usd=cost),
+        (
+            ChargeBasis.RESERVED
+            if not complete and at_reservation
+            else ChargeBasis.REPORTED
         ),
-        ChargeBasis.REPORTED,
     )
 
 

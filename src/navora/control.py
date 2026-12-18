@@ -100,7 +100,10 @@ class CancelToken:
         return True
 
     def wait(self, timeout: float | None = None) -> bool:
-        return self._event.wait(timeout)
+        # inf is "no limit" (Event.wait would overflow); None already blocks until cancelled.
+        return self._event.wait(
+            None if timeout is None else min(timeout, threading.TIMEOUT_MAX)
+        )
 
 
 def notify_safely(
