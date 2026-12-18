@@ -154,6 +154,7 @@ from navora.ledger.migration import format_v1_projection
 from navora.ledger.projection import (
     MODEL_CHARGE_EVENTS,
     RULES_VERSION,
+    BudgetExhausted,
     LedgerEvent,
     RunProjection,
     StaleCounter,
@@ -163,7 +164,7 @@ from navora.ledger.projection import (
 from navora.ledger.redaction import canonical, redact, redact_text
 from navora.ledger.wire import decode_ledger_event, projection_event
 from navora.policy import Policy, Timeout
-from navora.tools.contracts import SideEffect, ToolDefinition
+from navora.tools.contracts import Actor, SideEffect, ToolDefinition
 from navora.watchdog import TIMEOUTS, model_dispatch_timeout, soft_threshold
 
 logger = logging.getLogger(__name__)
@@ -668,8 +669,13 @@ class Ledger:
         spec_id: UUID,
         operation_id: UUID,
         evidence: tuple = (),
+        controller_cap: int | None = None,
     ) -> LedgerEvent:
-        """Commit a scoped request or lifecycle transition from the tool engine."""
+        """Commit a scoped request or lifecycle transition from the tool engine.
+
+        With a controller_cap, a tool.authorized is refused (BudgetExhausted, nothing appended) once that many
+        Controller operations of the spec are authorized. Count and append share one write transaction.
+        """
         schema = (
             OperationProgress
             if event_type == "execution.progress"
@@ -678,6 +684,10 @@ class Ledger:
         if schema is None:
             raise ValueError("Expected a tool request or lifecycle fact")
         with self._connect(write=True) as db:
+            if controller_cap is not None and event_type == "tool.authorized":
+                used = self._controller_calls(db, run_id, spec_id)
+                if used >= controller_cap:
+                    raise BudgetExhausted("Controller call budget is exhausted")
             return self._append(
                 db,
                 run_id,
@@ -689,6 +699,36 @@ class Ledger:
                 evidence=evidence,
                 typed_payload=schema.model_validate(redact(plain(data or {}))),
             )
+
+    def _controller_calls(
+        self, db: sqlite3.Connection, run_id: UUID, spec_id: UUID
+    ) -> int:
+        """Logical Controller operations of a spec already authorized (O-26): one per operation id, from the log.
+
+        shortcut: scans the run's tool requests and authorizations per call, because the projection only counts
+        per execution; revisit if controller runs get long enough for the scan to matter.
+        """
+        rows = db.execute(
+            "SELECT event FROM event_log WHERE run_id=? AND "
+            "COALESCE(json_extract(event, '$.event_type'), json_extract(event, '$.type')) "
+            "IN ('tool.requested', 'tool.authorized') ORDER BY sequence",
+            (str(run_id),),
+        ).fetchall()
+        events = [projection_event(decode_ledger_event(row[0])) for row in rows]
+        mine = {
+            event.operation_id
+            for event in events
+            if event.type == "tool.requested"
+            and event.spec_id == spec_id
+            and event.data.get("actor") == Actor.CONTROLLER
+        }
+        return len(
+            {
+                event.operation_id
+                for event in events
+                if event.type == "tool.authorized" and event.operation_id in mine
+            }
+        )
 
     @staticmethod
     def _latest_effect_fact(

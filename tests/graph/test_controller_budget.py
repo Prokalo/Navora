@@ -1,7 +1,6 @@
 """SPEC-003.2 O-26: logical Controller operations are capped per specification."""
 
-import fcntl
-import os
+import sqlite3
 import threading
 
 import pytest
@@ -10,6 +9,7 @@ from tool_harness import Spy, read_tool, run
 
 from navora.contracts.execution import ToolStatus
 from navora.contracts.state import ErrorCategory
+from navora.ledger.store import IntegrityFailure, Ledger
 from navora.policy import Policy
 from navora.tools.contracts import Actor, TransientFailure
 
@@ -147,36 +147,48 @@ def test_competing_operations_cannot_overspend(rig):
     assert sorted(result.status for result in results).count(ToolStatus.DENIED) == 4
 
 
-def test_two_spellings_of_one_ledger_path_share_the_cap_lock(
-    rig, intake, tmp_path, clock, monkeypatch
-):
-    monkeypatch.chdir(tmp_path)
-    relative = harness.Rig(type(rig.ledger)("navora.db", clock=clock), intake, tmp_path)
-    assert relative.ledger.path == rig.ledger.path
-    lock = tmp_path / "navora.db.controller-budget.lock"
-    spy, done = Spy(), threading.Event()
-    held = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(held, fcntl.LOCK_EX)  # another process is inside the slot
-
-    def attempt():
-        call(controller(relative, spy, 1), context(relative), key="a")
-        done.set()
-
-    thread = threading.Thread(target=attempt)
-    thread.start()
-    try:
-        assert not done.wait(0.5)  # it waits for the one lock
-        assert not spy.calls
-    finally:
-        os.close(held)  # releases the flock
-    thread.join(timeout=30)
-    assert done.is_set() and len(spy.calls) == 1
+def test_the_count_lives_in_the_ledger_and_no_lock_file_is_made(rig, tmp_path):
+    spy = Spy()
+    engine = controller(rig, spy, 1)
+    call(engine, context(rig), key="a")
+    denied(call(engine, context(rig), key="b"))
+    assert not list(tmp_path.glob("*.controller-budget.lock"))
+    authorized = [
+        event for event in rig.events("tool.authorized") if event.spec_id == rig.spec_id
+    ]
+    assert len(authorized) == 1  # the denied call never wrote an authorization
 
 
-def test_a_symlinked_lock_file_is_not_followed(rig, tmp_path):
-    target = tmp_path / "elsewhere"
-    target.write_text("keep")
-    (tmp_path / "navora.db.controller-budget.lock").symlink_to(target)
-    with pytest.raises(OSError):
-        call(controller(rig, Spy(), 1), context(rig), key="a")
-    assert target.read_text() == "keep"
+def test_a_denial_is_durable_and_counts_survive_reopening_the_ledger(rig, ledger):
+    spy = Spy()
+    call(controller(rig, spy, 1), context(rig), key="a")
+    denied(call(controller(rig, spy, 1), context(rig), key="b"))
+    rig.ledger = Ledger(ledger.path)  # a new connection, as after a restart
+    denied(call(controller(rig, spy, 1), context(rig), key="b"))
+    denied(call(controller(rig, spy, 1), context(rig), key="c"))
+    assert len(spy.calls) == 1
+    assert rig.ledger.replay(rig.run_id) == rig.ledger.rebuild(rig.run_id)
+
+
+def test_raising_the_cap_admits_later_calls_and_lowering_it_denies(rig):
+    spy = Spy()
+    call(controller(rig, spy, 1), context(rig), key="a")
+    denied(call(controller(rig, spy, 1), context(rig), key="b"))
+    denied(call(controller(rig, spy, 2), context(rig), key="b"))  # stays denied
+    assert call(controller(rig, spy, 2), context(rig), key="c").status == (
+        ToolStatus.COMPLETED
+    )
+    denied(call(controller(rig, spy, 2), context(rig), key="d"))
+    denied(call(controller(rig, spy, 1), context(rig), key="e"))
+
+
+def test_the_counted_history_is_covered_by_the_ledgers_integrity_check(rig, ledger):
+    call(controller(rig, Spy(), 5), context(rig), key="a")
+    with sqlite3.connect(ledger.path) as db:
+        db.execute("DROP TRIGGER event_log_no_update")
+        db.execute(
+            "UPDATE event_log SET event=replace(event, 'controller', 'builder') "
+            "WHERE event LIKE '%tool.requested%'"
+        )
+    with pytest.raises(IntegrityFailure):
+        ledger.replay(rig.run_id)

@@ -188,8 +188,10 @@ call is one operation id, so replays, cached results and retries of the same ope
 5. A restart whose ceiling fits exactly one worst case does not re-dispatch: the abandoned dispatch stays charged.
 6. The ledger API is trusted-caller only: `limits` is supplied by the caller. Totals are computed by scanning the
    run's model facts under the write lock, so a reservation costs time proportional to the run's model events.
-7. Controller call counting scans the run's events under an OS lock file next to the database
-   (`<ledger>.controller-budget.lock`), only when `max_controller_calls` is set. POSIX only; the file is not removed.
+7. Controller call counting is ledger-based: the count of authorized Controller operations per specification is read
+   from the hash-chained log inside the same write transaction that appends `tool.authorized`, only when
+   `max_controller_calls` is set (no lock file; atomic across threads and processes). It scans the run's tool events on
+   each new Controller authorization, so the cost grows with the run.
 8. A budget that is task-wide is stricter than before for a RESUME and for clarified mock runs: the previous
    per-invocation counters restarted. This is intended (the 02.8 leftover) and recorded here for the owner.
 9. Context-alert rearm and deduplication (02.5) is not changed: it needs real utilization data and stays with 003.6,

@@ -12,7 +12,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from fnmatch import fnmatch
@@ -587,13 +587,17 @@ class ToolEngine:
             if denial := self._authorize(context, tool, arguments, operation_id):
                 return self._reject(context, tool, call, operation_id, denial)
             try:
-                with self._controller_slot(context):
-                    self._advance(
-                        context,
-                        operation_id,
-                        "tool.authorized",
-                        {"budget_limit": self._budget(context, tool)},
-                    )
+                self._advance(
+                    context,
+                    operation_id,
+                    "tool.authorized",
+                    {"budget_limit": self._budget(context, tool)},
+                    controller_cap=(
+                        self.policy.factory.budgets.max_controller_calls
+                        if context.actor == Actor.CONTROLLER
+                        else None
+                    ),
+                )
             except BudgetExhausted as exhausted:
                 return self._finish(
                     context,
@@ -1924,47 +1928,8 @@ class ToolEngine:
                 )
         return None
 
-    @contextmanager
-    def _controller_slot(self, context: ToolContext) -> Generator[None]:
-        """O-26: logical Controller operations per specification. Held across count and authorization.
-
-        shortcut: counted from the log (a tool.authorized of a Controller tool.requested), because the
-        projection only counts per execution; the OS lock makes check and authorization one step across
-        processes. Revisit if controller runs get long enough for the scan to matter.
-        """
-        cap = self.policy.factory.budgets.max_controller_calls
-        if cap is None or context.actor != Actor.CONTROLLER:
-            yield
-            return
-        # One lock per ledger file whatever the spelling of its path; a symlink is never followed.
-        lock = f"{Path(self.ledger.path).resolve()}.controller-budget.lock"
-        with os.fdopen(
-            os.open(
-                lock,
-                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            ),
-            "a",
-        ) as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            events = self.ledger.events(context.run_id)
-            mine = {
-                event.operation_id
-                for event in events
-                if event.type == "tool.requested"
-                and event.spec_id == context.spec_id
-                and event.data.get("actor") == Actor.CONTROLLER
-            }
-            used = sum(
-                event.type == "tool.authorized" and event.operation_id in mine
-                for event in events
-            )
-            if used >= cap:
-                raise BudgetExhausted("Controller call budget is exhausted")
-            yield
-
     def _budget(self, context: ToolContext, tool: ToolDefinition) -> int | None:
-        """Logical tool calls per agent execution. Controller operations are capped in _controller_slot."""
+        """Logical tool calls per agent execution. Controller operations are capped by the ledger (O-26)."""
         if (
             tool.budget_ref != "agent_tool_calls"
             or context.execution_id is None
@@ -2005,7 +1970,13 @@ class ToolEngine:
         return operation
 
     def _advance(
-        self, context, operation_id, event_type, data=None, evidence=()
+        self,
+        context,
+        operation_id,
+        event_type,
+        data=None,
+        evidence=(),
+        controller_cap=None,
     ) -> None:
         operation = self._known(context, operation_id)
         if operation.operation_attempt_id is not None:
@@ -2031,6 +2002,7 @@ class ToolEngine:
             spec_id=context.spec_id,
             operation_id=operation_id,
             evidence=evidence,
+            controller_cap=controller_cap,
         )
 
     def _finish(
