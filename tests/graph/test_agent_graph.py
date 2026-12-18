@@ -153,9 +153,17 @@ def test_default_step_budget_is_ten(setup):
 
 def test_real_models_require_explicit_budgets(setup):
     model = Script(final())
-    model.mock = False
+    model.mock, model.provider, model.model_name = False, "acme", "m1"
+    priced = Policy.model_validate(
+        {
+            "factory": {
+                "prices": {"acme/m1": {"input_per_mtok": 1, "output_per_mtok": 2}}
+            }
+        }
+    )
     assert (
-        setup(model).error.kind == ErrorCategory.BUDGET_EXCEEDED and not model.requests
+        setup(model, priced).error.kind == ErrorCategory.BUDGET_EXCEEDED
+        and not model.requests
     )
 
 

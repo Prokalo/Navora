@@ -754,8 +754,16 @@ def test_ac10_unenforceable_sampling_settings_are_never_silently_accepted_for_in
     )  # offline fixture
     declared = Script(final())
     declared.mock, declared.enforces_sampling = False, True
+    declared.provider, declared.model_name = "acme", "m1"
+    priced = Policy.model_validate(
+        {
+            "factory": {
+                "prices": {"acme/m1": {"input_per_mtok": 1, "output_per_mtok": 2}}
+            }
+        }
+    )
     # An adapter that declares enforcement passes config and reaches the real-inference budget gate.
-    assert world.run(declared, call=call()).error.code == "budget"
+    assert world.run(declared, priced, call=call()).error.code == "budget"
 
 
 def test_ac16_an_uncertain_effect_keeps_its_correlation_and_is_never_replayed(world):

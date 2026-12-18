@@ -152,6 +152,10 @@ def _transient() -> ExecutionError:
     )
 
 
+class _Contract(Exception):
+    """The adapter broke its contract outside a response (for example a count that is not a count)."""
+
+
 class _Stopped(ModelTransientFailure):
     """Our own supervisor ended the dispatch at its deadline; `unbilled` when the adapter was never entered."""
 
@@ -779,6 +783,10 @@ class AgentGraph:
                 "config_incompatible",
                 "The adapter cannot enforce the pinned temperature or reasoning",
             )
+        if not model.mock and (refusal := self._live_problem()):
+            return _failure(
+                ErrorCategory.UNEXPECTED_FAILURE, "config_incompatible", refusal
+            )
         pinned = self._effective_config(request)
         try:
             self.ledger.record(
@@ -796,6 +804,22 @@ class AgentGraph:
             return self._config_changed()
         return None
 
+    def _live_problem(self) -> str | None:
+        """What a real adapter lacks to be accounted for (PC13). Names fields and keys only, never values."""
+        model = self.model
+        provider, name = getattr(model, "provider", None), getattr(
+            model, "model_name", None
+        )
+        if not (
+            isinstance(provider, str) and provider and isinstance(name, str) and name
+        ):
+            return "A real adapter must declare a provider and a model name"
+        if model.output_reserve <= 0:
+            return "A real adapter must cap its output with a positive output reserve"
+        if self._price() is None:
+            return f"No price is configured for {price_key(provider, name)}"
+        return None
+
     @staticmethod
     def _config_changed() -> ExecutionError:
         return _failure(
@@ -806,6 +830,13 @@ class AgentGraph:
 
     def _effective_config(self, request: AgentInput) -> dict:
         config, model = request.config, self.model
+        identity = getattr(model, "identity", lambda role: {})(request.role)
+        if (price := None if model.mock else self._price()) is not None:
+            # Pinned so a price table changed mid-invocation is config_changed. Mocks pin nothing new.
+            identity = {
+                **identity,
+                "price_usd_per_mtok": f"{price.input_per_mtok!r}/{price.output_per_mtok!r}",
+            }
         return {
             "config": config,
             "limits": self.policy.limits(request.role),
@@ -814,7 +845,7 @@ class AgentGraph:
             "budgets": self.policy.role_budgets(request.role),
             "factory_budgets": self.policy.factory.budgets,
             "retries": self.policy.factory.retries,
-            "model_identity": getattr(model, "identity", lambda role: {})(request.role),
+            "model_identity": identity,
         }
 
     def _items(self, state: AgentState) -> tuple[ContextItem, ...]:
@@ -879,8 +910,25 @@ class AgentGraph:
             return None
         return self.policy.factory.prices.get(price_key(provider, name))
 
+    def _counted(self, call: ModelRequest, token, watchdog) -> int | None:
+        """The adapter's own non-billed input count, when it has one; the manifest count otherwise."""
+        count = getattr(self.model, "count_input", None)
+        if count is None:
+            return None
+        try:
+            tokens = count(call, cancel=token, seconds=remaining_seconds(watchdog))
+        except InvalidDecision as invalid:  # a count is not a decision
+            raise _Contract from invalid
+        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
+            raise _Contract
+        return tokens
+
     def _reserve(
-        self, state: AgentState, operation_id: UUID, dispatch: int
+        self,
+        state: AgentState,
+        operation_id: UUID,
+        dispatch: int,
+        counted: int | None = None,
     ) -> Reservation | ExecutionError:
         """Reserve the worst case of one dispatch before it is sent, or refuse it (I6)."""
         request = state["request"]
@@ -890,7 +938,11 @@ class AgentGraph:
         manifest = state["built"].manifest
         reservation = reserve(
             dispatch=dispatch,
-            counted_input=max(0, manifest.tokens_after - manifest.output_reserve),
+            counted_input=(
+                max(0, manifest.tokens_after - manifest.output_reserve)
+                if counted is None
+                else counted
+            ),
             output_cap=self.model.output_reserve,
             margin=factory.reservation_margin,
             price=self._price(),
@@ -1327,7 +1379,16 @@ class AgentGraph:
                 if TIMEOUTS & set(signals):
                     self._record_signals(state, signals, f"{scope}:restored")
                     raise _Stopped(unbilled=True)
-                taken = self._reserve(state, operation_id, failures + 1)
+                # shortcut: the count runs on the supervisor thread, so a hung count blocks it until its own
+                # 'seconds' deadline (a hard bound is SB05, SPEC-003.4); move it into the supervised worker then.
+                try:
+                    token = control.token(scope)
+                except KeyError:
+                    token = control.register(
+                        scope, parent=parent, status=Status.RUNNING
+                    )
+                counted = self._counted(call, token, watchdog)
+                taken = self._reserve(state, operation_id, failures + 1, counted)
                 if isinstance(taken, ExecutionError):
                     return None, taken  # refused: nothing is sent
                 held.append(taken)
@@ -1404,7 +1465,7 @@ class AgentGraph:
                 raise
             except PersistenceFailure:
                 raise
-            except ValidationError:
+            except ValidationError, _Contract:
                 result = audited(
                     _failure(
                         ErrorCategory.UNEXPECTED_FAILURE,
