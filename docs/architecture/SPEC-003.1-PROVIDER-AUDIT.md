@@ -80,6 +80,9 @@ persistence or sandbox that distinguish Managed Agents, and the two retry and ou
 
 A-1 to A-4 are new; none is reachable today, because every model is a mock.
 
+**Status:** A-1 to A-5 are closed offline by SPEC-003.2 (see the [acceptance matrix](SPEC-003-ACCEPTANCE-MATRIX.md#spec-0032)
+and the [interface contract](SPEC-003.2-PROVIDER-INTERFACE.md)). A-6 stays with 003.4.
+
 ## Dependency map
 
 ```text

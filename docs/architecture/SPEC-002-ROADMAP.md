@@ -159,9 +159,10 @@ for direct lifecycle writes under PS02, PS05, and PS06.
 | O-39 | **From 02.10:** wire a real LLM-as-a-judge provider into `navora.evals`. |
 | O-40 | **From 02.10, required in SPEC-003 (owner, 2026-12-17):** model-related unrecoverable pauses (exhausted diagnosis retries, a stuck model call, spent corrections, a budget or interruption inside an agent step) need a way to continue or cancel. |
 | O-41 | **From 02.10, required in SPEC-003 (owner, 2026-12-17):** the cross-process clock discrepancy; a stamp written while the clock was behind lasts up to 1 s longer in another process. |
-| O-33 | **From 02.7:** real SDK and transport retries must be verified against the single retry gate (`graph/attempts.py`); no provider-level retry may stack on it (RV09). |
+| O-26 | **From 02.10. Closed offline by 003.2:** `factory.budgets.max_controller_calls` caps logical Controller operations per specification. |
+| O-33 | **From 02.7:** real SDK and transport retries must be verified against the single retry gate (`graph/attempts.py`); no provider-level retry may stack on it (RV09). The core is closed by 003.2 (every retry is a reserved dispatch); the SDK half (`max_retries=0`) is 003.3. |
 | O-34 | **From 02.7:** forced termination. Threads cannot be killed, so a non-cooperative handler or model call is quarantined and abandoned (`ThreadTerminator.force` is always unsupported); isolated processes are needed to terminate it. |
-| O-35 | **From 02.7:** pass the cancel token to model adapters (`ModelAdapter.complete` receives none), so a hung call stops within the grace period instead of burning all of it. |
+| O-35 | **From 02.7. Closed by 003.2:** `ModelAdapter.complete(request, *, cancel, seconds)` receives the cancel token and the time left. |
 
 ### Phase 05, real workspaces and parallel work
 
