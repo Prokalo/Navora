@@ -125,6 +125,7 @@ from navora.contracts.lifecycle import (
     TransitionRejected,
 )
 from navora.contracts.model import (
+    ChargeBasis,
     ChargeLimits,
     ChargeTotals,
     ModelResponse,
@@ -246,8 +247,11 @@ def _ceiling_crossed(
         ("run_cost_usd", totals.run_cost_usd, extra.cost_usd),
     ):
         ceiling = getattr(limits, name)
+        # Rounded to nano-dollars: 0.1 + 0.2 must fit a 0.3 ceiling exactly, and one nano-dollar more must not.
         if ceiling is not None and (
-            used + added > ceiling if limits.ahead else used >= ceiling
+            round(used + added, 9) > ceiling
+            if limits.ahead
+            else round(used, 9) >= ceiling
         ):
             return name
     return None
@@ -1186,6 +1190,14 @@ class Ledger:
             if row is None:
                 raise ValueError("Settlement requires a recorded reservation")
             reserved = projection_event(decode_ledger_event(row[0]))
+            held = Reservation.model_validate(reserved.data["reservation"])
+            # The charge of an unknown outcome is the reservation (A-4): a caller cannot settle it lower.
+            if settlement.basis == ChargeBasis.RESERVED and not (
+                settlement.usage.input_tokens == held.input_tokens
+                and settlement.usage.output_tokens == held.output_tokens
+                and settlement.usage.cost_usd >= held.cost_usd
+            ):
+                raise ValueError("A reserved charge cannot be below its reservation")
             self._append(
                 db,
                 run_id,
@@ -1221,6 +1233,21 @@ class Ledger:
             Reservation.model_validate(event.data["reservation"])
             for event in facts
             if event.type == "model.reserved" and event.key not in settled
+        )
+
+    def lost_dispatches(
+        self, run_id: UUID, execution_id: UUID
+    ) -> tuple[tuple[UUID, Reservation], ...]:
+        """Unsettled reservations of every model operation of an execution, oldest first."""
+        with self._connect() as db:
+            facts = self._model_facts(db, run_id)
+        settled = {event.key for event in facts if event.type == "model.settled"}
+        return tuple(
+            (event.operation_id, Reservation.model_validate(event.data["reservation"]))
+            for event in facts
+            if event.type == "model.reserved"
+            and event.key not in settled
+            and str(event.data["execution_id"]) == str(execution_id)
         )
 
     def _model_facts(self, db: sqlite3.Connection, run_id: UUID):

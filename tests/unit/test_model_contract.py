@@ -56,6 +56,33 @@ def test_unreported_usage_from_a_real_adapter_keeps_the_reservation(reported):
     assert (usage, basis) == (held.worst_case, ChargeBasis.RESERVED)
 
 
+@pytest.mark.parametrize(
+    "reported",
+    [
+        Usage(output_tokens=5),
+        Usage(cost_usd=50.0),
+        Usage(output_tokens=900, cost_usd=0.5),
+    ],
+    ids=["no-input", "cost-only", "output-only-with-cost"],
+)
+def test_a_report_without_input_tokens_is_not_usable_and_never_lowers_a_reported_cost(
+    reported,
+):
+    held = reservation()
+    usage, basis = charge(held, reported, price=PRICE)
+    assert basis == ChargeBasis.RESERVED
+    assert (usage.input_tokens, usage.output_tokens) == (1100, 500)
+    assert usage.cost_usd == max(held.cost_usd, reported.cost_usd)
+
+
+def test_an_unbilled_claim_does_not_waive_tokens_the_adapter_also_reports():
+    held = reservation()
+    usage, basis = charge(
+        held, Usage(input_tokens=1000, output_tokens=50), unbilled=True, price=PRICE
+    )
+    assert basis == ChargeBasis.REPORTED and usage.input_tokens == 1000
+
+
 def test_a_mock_may_report_zero_and_only_proof_of_no_request_charges_nothing():
     held = reservation()
     assert charge(held, Usage(), trust_zero=True) == (Usage(), ChargeBasis.REPORTED)

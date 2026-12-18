@@ -559,3 +559,23 @@ gains no field and a stored projection from older code stays valid.
   reached the provider (recovery policy is milestone 3).
 - Cost: each reservation or total scans the run's model and correction events (a filtered read of `event_log`), not the
   whole log. A per-run tally in the projection would be O(1) but would not cover a projection stored before it existed.
+
+### Review hardening (SPEC-003.2)
+
+- A lost dispatch is swept at the start of `AgentGraph.run`, before the scope, configuration, deadline or budget
+  checks: `Ledger.lost_dispatches` lists the unsettled reservations of the execution, each is audited once as a
+  transient failure (one runtime retry through the gate) and settled `ABANDONED` at its reservation. Only the recorded
+  binding sweeps. A crash between audit and settlement resumes without a second audit.
+- `settle_model_call` refuses a `RESERVED` charge below its reservation (tokens equal, cost not lower), and a
+  `Settlement` of outcome `ABANDONED` must have basis `RESERVED`, so a caller cannot settle an ambiguous dispatch at zero.
+- Cost ceilings and cost totals compare at nano-dollar precision (a cost that exactly fits is admitted); model
+  prices are computed on the printed decimal and rounded up.
+- A history written before the cutover has `model.requested` events that name no execution: their step is attributed
+  to the task whose execution derives the operation id, so `task_steps` counts them.
+- Limitations. An orphaned reservation whose execution has ended can no longer be settled (the ledger accepts model
+  facts only for a running invocation): it stays charged, conservatively, and is listed by `unsettled_dispatches`.
+  The reserve and settle API trusts its caller: limits are supplied by the caller and the ledger checks only that a
+  reserved charge is not below its reservation. Totals scan the run's model facts under the write lock, so the cost
+  of a reservation grows with the run's model events. `mock` is a flag the adapter declares about itself (a mock may
+  report zero usage and is checked by the offline ceiling rule). A crash between settling a rejected reply and
+  recording its correction counts the reply as a lost dispatch and spends a runtime retry.

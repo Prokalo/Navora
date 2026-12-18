@@ -3,6 +3,7 @@
 Failure accounting, retries, crash-safe dispatch (A-4) and budgets that follow the task, on the agent graph.
 """
 
+import queue
 import threading
 from uuid import uuid4
 
@@ -376,7 +377,9 @@ def test_a_mock_keeps_the_rule_that_a_ceiling_already_reached_refuses(rig):
     assert result.status == Status.COMPLETED and len(model.requests) == 1
 
 
-def test_a_second_invocation_cannot_pass_a_run_ceiling_that_fits_only_one(rig):
+def test_an_in_flight_reservation_counts_against_the_run_ceiling_of_a_later_invocation(
+    rig,
+):
     policy = live(run_cost=2.0)
     first = Blocking(final())
     other_task = rig.request.model_copy(
@@ -673,14 +676,20 @@ def test_a_deadline_that_ends_a_call_in_flight_is_charged_and_retried(rig):
 def test_a_late_reply_after_a_quarantine_is_never_charged_beyond_the_reservation(rig):
     model = LiveHung(rig, cooperative=False)
     result = rig_run(rig, model, live())
-    model.gate.set()
-
     assert result.error.code == "quarantined"
     (settled,) = settlements(rig)
+    before = (len(rig.ledger.events(rig.run_id)), totals(rig))
+
+    model.gate.set()
+    assert model.returned.wait(30)  # the late worker really returned its reply
+
     assert (settled.outcome, settled.basis) == (
         DispatchOutcome.FAILED,
         ChargeBasis.RESERVED,
     )
+    assert settlements(rig) == [settled]
+    assert (len(rig.ledger.events(rig.run_id)), totals(rig)) == before
+    assert rig.events("model.responded") == []
 
 
 @pytest.mark.parametrize(
@@ -780,3 +789,137 @@ def test_a_replayed_step_is_not_a_further_step(rig):
 
     assert result.status == Status.COMPLETED
     assert len(rig.events("model.requested")) == 2
+
+
+def other_request(rig):
+    """The same specification, a different task: a second invocation in the same run."""
+    return rig.request.model_copy(
+        update={
+            "identity": rig.identity.model_copy(
+                update={
+                    "task_id": uuid4(),
+                    "agent_id": uuid4(),
+                    "execution_id": uuid4(),
+                }
+            )
+        }
+    )
+
+
+def graph_for(rig, model, policy):
+    engine = ToolEngine(rig.ledger, ToolRegistry(retrieval_tools(rig.ledger)), policy)
+    return AgentGraph(
+        rig.ledger,
+        engine,
+        model,
+        policy,
+        repository=rig.tmp_path,
+        sleep=rig.clock.sleep,
+    )
+
+
+def test_two_concurrent_invocations_cannot_both_pass_a_run_ceiling_that_fits_one(rig):
+    policy = live(run_cost=2.0)  # one worst case fits (about 1.5), two do not
+    start, finished = threading.Barrier(2), queue.Queue()
+    adapters = [Blocking(final()), Blocking(final())]
+    requests = [rig.request, other_request(rig)]
+
+    def invoke(model, request):
+        start.wait(30)
+        finished.put((model, graph_for(rig, model, policy).run(request)))
+
+    threads = [
+        threading.Thread(target=invoke, args=pair)
+        for pair in zip(adapters, requests, strict=True)
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        # Only the loser can finish while the winner is held inside complete().
+        loser, refused = finished.get(timeout=30)
+    finally:
+        for model in adapters:
+            model.release.set()
+        for thread in threads:
+            thread.join(30)
+    winner, completed = finished.get(timeout=30)
+
+    assert loser is not winner and len(reservations(rig)) == 1
+    assert (refused.error.code, refused.error.message) == (
+        "budget",
+        "Cumulative resource budget is exhausted",
+    )
+    assert completed.status == Status.COMPLETED
+    assert (len(winner.requests), len(loser.requests)) == (1, 0)
+    assert winner.entered.is_set() and not loser.entered.is_set()
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        Usage(output_tokens=20),
+        Usage(cost_usd=9.0),
+        Usage(output_tokens=20, cost_usd=9.0),
+    ],
+    ids=["output tokens only", "cost only", "output tokens and cost"],
+)
+def test_a_report_without_input_tokens_is_charged_at_the_reservation(rig, usage):
+    result = rig.run(Provider(ModelResponse(final=DONE, usage=usage)), live())
+
+    (settled,), (reserved,) = settlements(rig), reservations(rig)
+    assert (settled.outcome, settled.basis) == (
+        DispatchOutcome.RESPONDED,
+        ChargeBasis.RESERVED,
+    )
+    assert (settled.usage.input_tokens, settled.usage.output_tokens) == (
+        reserved.input_tokens,
+        reserved.output_tokens,
+    )
+    assert settled.usage.cost_usd == max(reserved.cost_usd, usage.cost_usd)
+    assert result.metrics.total_tokens == tokens(reserved.worst_case)
+    assert totals(rig).task_cost_usd == settled.usage.cost_usd
+
+
+def test_an_unbilled_claim_does_not_waive_the_tokens_the_adapter_reported(rig):
+    busy = ModelTransientFailure(
+        "busy", unbilled=True, usage=Usage(input_tokens=40, output_tokens=5)
+    )
+    result = rig.run(Provider(busy, final()), live())
+
+    assert result.status == Status.COMPLETED
+    first, _ = settlements(rig)
+    assert (first.outcome, first.basis) == (
+        DispatchOutcome.TRANSIENT,
+        ChargeBasis.REPORTED,
+    )
+    assert (first.usage.input_tokens, first.usage.output_tokens) == (40, 5)
+    assert first.usage.cost_usd == pytest.approx(0.04 + 0.01)
+    assert totals(rig).task_tokens == 45 + 15
+
+
+def test_a_crash_between_the_audit_and_the_settlement_of_a_provider_failure_replays_the_error(
+    rig, monkeypatch
+):
+    crash_once(monkeypatch, rig, "settle_model_call")
+    with pytest.raises(Crash):
+        rig.run(Provider(ProviderFailure("down")), live())
+    monkeypatch.undo()
+    (audit,) = rig.events("retry.decided")
+    assert rig.events("model.settled") == [] and rig.events("model.failed") == []
+
+    model = Provider(final())
+    result = rig.run(model, live())
+
+    assert (result.status, result.error.code) == (Status.FAILED, "model_error")
+    assert (
+        model.requests == []
+    )  # the recorded decision is replayed, nothing is sent again
+    assert rig.events("retry.decided") == [audit]
+    (settled,) = settlements(rig)
+    assert (settled.outcome, settled.basis) == (
+        DispatchOutcome.ABANDONED,
+        ChargeBasis.RESERVED,
+    )
+    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 0
+    assert len(rig.events("model.failed")) == 1
+    assert rig.ledger.unsettled_dispatches(rig.run_id, rig.operation) == ()

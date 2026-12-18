@@ -1109,7 +1109,17 @@ def model_charges(state: RunProjection, events, *, spec_id, task_id) -> ChargeTo
         data, scope = event.data, str(event.spec_id)
         execution = str(data.get("execution_id"))
         if event.type == "model.requested":
-            if task_of.get(execution) == str(task_id):
+            # A pre-cutover request does not name its execution: the operation id is derived from it.
+            execution = data.get("execution_id") or next(
+                (
+                    candidate
+                    for candidate in task_of
+                    if derive(event.run_id, "model", UUID(candidate), data["step"])
+                    == event.operation_id
+                ),
+                None,
+            )
+            if task_of.get(str(execution)) == str(task_id):
                 steps.add(str(event.operation_id))
         elif event.type == "model.reserved":
             usage = Reservation.model_validate(data["reservation"]).worst_case
@@ -1145,4 +1155,6 @@ def model_charges(state: RunProjection, events, *, spec_id, task_id) -> ChargeTo
         if task == str(task_id):
             totals["task_tokens"] += tokens
             cost["task_cost_usd"] += usage.cost_usd
+    # Nano-dollars, so float sums of cents compare exactly against a ceiling.
+    cost = {name: round(value, 9) for name, value in cost.items()}
     return ChargeTotals(task_steps=len(steps), **totals, **cost)

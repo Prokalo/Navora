@@ -5,6 +5,7 @@ conservative-charge rule in `charge` is the single place that decides what a dis
 """
 
 import math
+from decimal import ROUND_CEILING, Decimal
 from enum import StrEnum
 from typing import Annotated, Self
 
@@ -52,10 +53,12 @@ class ModelPrice(Record):
 
     def cost(self, input_tokens: int, output_tokens: int) -> float:
         """Rounded up to a nano-dollar, so a charge is never below the true price."""
+        # Decimal of the printed price: float arithmetic can land just below the exact amount.
         exact = (
-            input_tokens * self.input_per_mtok + output_tokens * self.output_per_mtok
+            input_tokens * Decimal(str(self.input_per_mtok))
+            + output_tokens * Decimal(str(self.output_per_mtok))
         ) / 1_000_000
-        return math.ceil(exact * 1e9) / 1e9
+        return float(exact.quantize(Decimal("1e-9"), rounding=ROUND_CEILING))
 
 
 def price_key(provider: str, model: str) -> str:
@@ -111,6 +114,11 @@ class Settlement(Record):
     def validate_unbilled(self) -> Self:
         if self.basis == ChargeBasis.UNBILLED and self.usage != Usage():
             raise ValueError("An unbilled dispatch is charged nothing")
+        if (
+            self.outcome == DispatchOutcome.ABANDONED
+            and self.basis != ChargeBasis.RESERVED
+        ):
+            raise ValueError("An abandoned dispatch stays charged at its reservation")
         return self
 
 
@@ -142,17 +150,27 @@ def charge(
 ) -> tuple[Usage, ChargeBasis]:
     """The conservative charge: unknown usage is the reservation, never zero.
 
-    `unbilled` is the adapter's own proof that no request was accepted (it refused before sending).
-    `reported` of None, or all-zero tokens from an adapter that is not a mock, is not a usable report: a real
-    response always has input tokens. A mock (`trust_zero`) may legitimately report zero. A report above the
-    reservation is charged as reported (the margin was too small), and cost is never below the pinned price.
+    `unbilled` is the adapter's own proof that no request was accepted (it refused before sending); it is
+    ignored when the same adapter also reports tokens. `reported` of None, or without input tokens from an
+    adapter that is not a mock, is not a usable report: a real request always has input tokens. A mock
+    (`trust_zero`) may legitimately report zero. A report above the reservation is charged as reported (the
+    margin was too small), and cost is never below the pinned price or a cost the adapter reported.
     """
-    if unbilled:
+    reported_nothing = reported is None or (
+        reported.input_tokens == 0 and reported.output_tokens == 0
+    )
+    # A contradictory adapter (unbilled, yet it reports tokens) is believed about the tokens, not the claim.
+    if unbilled and reported_nothing:
         return Usage(), ChargeBasis.UNBILLED
-    if reported is None or (
-        not trust_zero and reported.input_tokens == 0 and reported.output_tokens == 0
-    ):
-        return reservation.worst_case, ChargeBasis.RESERVED
+    # A real request always has input tokens, so a report without them is not usable.
+    unusable = reported is None or (
+        not trust_zero and (reported.input_tokens == 0 or reported_nothing)
+    )
+    if unusable:
+        worst = reservation.worst_case
+        cost = max(worst.cost_usd, reported.cost_usd if reported else 0.0)
+        return worst.model_copy(update={"cost_usd": cost}), ChargeBasis.RESERVED
+    assert reported is not None
     cost = reported.cost_usd
     if price is not None:
         cost = max(cost, price.cost(reported.input_tokens, reported.output_tokens))

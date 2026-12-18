@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from helpers import archived_event, initialize_root
+from pydantic import ValidationError
 
 from navora.contracts.agent import AgentInput, BuilderInput, Workspace
 from navora.contracts.committed_events import CommittedEvent
@@ -689,3 +690,74 @@ def test_a_committed_model_accounting_event_must_name_its_dispatch_and_task(
     assert seal(
         stored["model.settled"], key=f"{call.operation_id}:2"
     )  # the key alone names it
+
+
+def test_a_cost_that_exactly_fits_a_ceiling_is_admitted_and_one_nano_dollar_more_is_not(
+    ledger, start
+):
+    call = start()
+    assert isinstance(reserve(ledger, call, 1, cost=0.1, run_cost_usd=0.3), Reserved)
+    assert isinstance(reserve(ledger, call, 2, cost=0.2, run_cost_usd=0.3), Reserved)
+    assert (
+        totals(ledger, call).run_cost_usd == 0.3
+    )  # 0.1 + 0.2 is not 0.30000000000000004
+
+    refused = reserve(ledger, call, 3, cost=1e-9, run_cost_usd=0.3)
+
+    assert isinstance(refused, Refused) and refused.reason == "run_cost_usd"
+    assert count(ledger, call.run_id, "model.reserved") == 2
+
+
+@pytest.mark.parametrize(
+    ("basis", "usage"),
+    [
+        (ChargeBasis.UNBILLED, Usage()),
+        (ChargeBasis.REPORTED, Usage(input_tokens=30)),
+    ],
+)
+def test_an_abandoned_dispatch_cannot_be_declared_free_or_reported(basis, usage):
+    with pytest.raises(ValidationError, match="abandoned"):
+        Settlement(outcome=DispatchOutcome.ABANDONED, basis=basis, usage=usage)
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        Usage(),
+        Usage(input_tokens=49, output_tokens=50, cost_usd=1.0),
+        Usage(input_tokens=50, output_tokens=49, cost_usd=1.0),
+        Usage(input_tokens=50, output_tokens=50, cost_usd=0.5),
+    ],
+    ids=["zero", "fewer input tokens", "fewer output tokens", "lower cost"],
+)
+def test_a_reserved_charge_below_its_reservation_is_refused(ledger, start, usage):
+    call = start()
+    reserve(ledger, call, tokens=100, cost=1.0)
+
+    with pytest.raises(ValueError, match="below its reservation"):
+        settle(
+            ledger,
+            call,
+            outcome=DispatchOutcome.ABANDONED,
+            basis=ChargeBasis.RESERVED,
+            usage=usage,
+        )
+
+    assert count(ledger, call.run_id, "model.settled") == 0
+    assert totals(ledger, call).task_tokens == 100
+
+
+def test_a_reserved_charge_may_exceed_the_reservation_in_cost(ledger, start):
+    call = start()
+    reserve(ledger, call, tokens=100, cost=1.0)
+    settle(
+        ledger,
+        call,
+        outcome=DispatchOutcome.TRANSIENT,
+        basis=ChargeBasis.RESERVED,
+        usage=Usage(input_tokens=50, output_tokens=50, cost_usd=9.0),
+    )
+    assert (totals(ledger, call).task_tokens, totals(ledger, call).task_cost_usd) == (
+        100,
+        9.0,
+    )

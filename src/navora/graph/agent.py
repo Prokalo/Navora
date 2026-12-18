@@ -257,6 +257,7 @@ class AgentGraph:
         stage = stage or STAGES[request.role]
         task_name = task_name or f"{request.role.value} invocation"
         try:
+            self._sweep(request, binding, run)
             if problem := self._scope_problem(request, binding, run):
                 return self._failed(request, problem)
             task = run.tasks.get(str(identity.task_id))
@@ -877,6 +878,21 @@ class AgentGraph:
             identity.run_id, "model", identity.execution_id, state["steps"] + 1
         )
         requested = self.ledger.find(identity.run_id, "model.requested", str(in_flight))
+        # The in-flight operation's own reservation is not a charge against itself (its dispatch is checked
+        # when it reserves), so a replay or a soft-deadline check does not refuse for it.
+        own = self.ledger.unsettled_dispatches(identity.run_id, in_flight)
+        tokens = sum(r.input_tokens + r.output_tokens for r in own)
+        cost = sum(r.cost_usd for r in own)
+        totals = totals.model_copy(
+            update={
+                "task_tokens": totals.task_tokens - tokens,
+                "spec_tokens": totals.spec_tokens - tokens,
+                **{
+                    name: round(max(0.0, getattr(totals, name) - cost), 9)
+                    for name in ("task_cost_usd", "spec_cost_usd", "run_cost_usd")
+                },
+            }
+        )
         # A replayed step already has its model.requested: it is not a further step.
         if totals.task_steps - (requested is not None) >= limits.max_steps:
             return "Step budget is exhausted"
@@ -976,9 +992,61 @@ class AgentGraph:
             )
         return taken.reservation
 
+    def _audit(
+        self,
+        run_id: UUID,
+        operation_id: UUID,
+        ordinal: int,
+        error: ExecutionError,
+        retry_after: float | None = None,
+    ) -> None:
+        """Classified by the retry engine; whatever it does not cover fails closed."""
+        retry = self.engine.retry
+        decision = retry.decide(error)
+        retry.audit(
+            run_id,
+            f"{operation_id}:{ordinal}",
+            decision,
+            retry_after=retry_after,
+            model_error=error if decision.route != Route.RUNTIME_RETRY else None,
+        )
+
+    def _sweep(
+        self, request: AgentInput, binding: InvocationBinding, run: RunProjection
+    ) -> None:
+        """Settle every dispatch of this execution that a crash left unsettled (A-4), before anything can fail.
+
+        Each may have reached the provider, so it is audited as a transient failure (one runtime retry through
+        the gate) and then stays charged at its reservation. Audit first, then settle: a crash between the two
+        resumes here without a second audit. Only the recorded binding may sweep; an ended execution cannot
+        be settled (the ledger refuses), so its orphans stay charged and listed by unsettled_dispatches.
+        """
+        identity = request.identity
+        key = str(identity.execution_id)
+        execution = run.executions.get(key)
+        started = self.ledger.find(identity.run_id, "agent.started", key)
+        if (
+            execution is None
+            or execution.status != Status.RUNNING
+            or started is None
+            or started.data.get("binding") != redact(plain(binding))
+        ):
+            return
+        for operation_id, lost in self.ledger.lost_dispatches(
+            identity.run_id, identity.execution_id
+        ):
+            if (
+                self.ledger.find(
+                    identity.run_id, "retry.decided", f"{operation_id}:{lost.dispatch}"
+                )
+                is None
+            ):
+                self._audit(identity.run_id, operation_id, lost.dispatch, _transient())
+            self._settle(identity.run_id, operation_id, lost, DispatchOutcome.ABANDONED)
+
     def _settle(
         self,
-        state: AgentState,
+        run_id: UUID,
         operation_id: UUID,
         reservation: Reservation,
         outcome: DispatchOutcome,
@@ -996,7 +1064,7 @@ class AgentGraph:
             trust_zero=self.model.mock,
         )
         self.ledger.settle_model_call(
-            state["request"].identity.run_id,
+            run_id,
             operation_id=operation_id,
             dispatch=reservation.dispatch,
             settlement=Settlement(
@@ -1185,28 +1253,9 @@ class AgentGraph:
         def audited(
             error: ExecutionError, ordinal: int, retry_after: float | None = None
         ):
-            """Classified by the retry engine; whatever it does not cover fails closed."""
-            decision = retry.decide(error)
-            retry.audit(
-                identity.run_id,
-                f"{operation_id}:{ordinal}",
-                decision,
-                retry_after=retry_after,
-                model_error=error if decision.route != Route.RUNTIME_RETRY else None,
-            )
+            self._audit(identity.run_id, operation_id, ordinal, error, retry_after)
             return None, error
 
-        # A dispatch reserved but never settled may have reached the provider: after a restart its outcome
-        # is unknown (A-4). Audit it as a transient failure first, then keep it charged at its reservation.
-        for lost in self.ledger.unsettled_dispatches(identity.run_id, operation_id):
-            if (
-                self.ledger.find(
-                    identity.run_id, "retry.decided", f"{operation_id}:{lost.dispatch}"
-                )
-                is None
-            ):
-                audited(_transient(), lost.dispatch)
-            self._settle(state, operation_id, lost, DispatchOutcome.ABANDONED)
         # Retries already reserved survive a restart, so a replay reuses them instead of charging again.
         failures = self.ledger.state(identity.run_id).retry_counters.get(
             counter_key(BudgetKind.RUNTIME, operation_id), 0
@@ -1229,6 +1278,9 @@ class AgentGraph:
             is not None
         ):
             # Settled, but its result was never recorded: it was sent and is lost, so it is a retry too.
+            # shortcut: a crash between settling a REJECTED reply and agent.correction lands here too, so the
+            # rejected reply counts as a lost dispatch and spends a runtime retry (with runtime=0 it fails
+            # retries_exhausted instead of correcting); fix by recording the correction in the settle's write.
             failures += 1
             audited(_transient(), failures)
         control = self.engine.control_for(identity.run_id)
@@ -1363,7 +1415,7 @@ class AgentGraph:
                 if not held:
                     return Usage()
                 return self._settle(
-                    state,
+                    identity.run_id,
                     operation_id,
                     held[0],
                     outcome,
