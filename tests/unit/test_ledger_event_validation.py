@@ -320,7 +320,7 @@ def test_ps01_a_live_writer_cannot_extend_legacy_history(ledger, intake, histori
         else:
             ledger.record(run_id, "run.created", "run", data)
 
-    reopened = Ledger(ledger.path)
+    reopened = Ledger(ledger.path, clock=ledger.clock)
     assert reopened.replay(run_id) == reopened.state(run_id)
     with closing(sqlite3.connect(ledger.path)) as db:
         assert tuple(db.iterdump()) == before

@@ -9,7 +9,9 @@ from navora.policy import Policy
 
 
 @pytest.mark.parametrize("boundary", ["attempt.finished", "error.detected"])
-def test_technical_halt_retains_its_cause_after_a_restart(tmp_path, monkeypatch, boundary):
+def test_technical_halt_retains_its_cause_after_a_restart(
+    tmp_path, monkeypatch, boundary
+):
     leaf = Leaf(tmp_path, L1)
     data = leaf.factory.runtime.policy.model_dump()
     data["factory"].pop("tests")

@@ -5,7 +5,7 @@ import sqlite3
 from collections.abc import Callable, Generator, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
-from typing import Any, cast
+from typing import Any, Self, cast
 from uuid import UUID
 
 from langchain_core.runnables import RunnableConfig
@@ -45,7 +45,7 @@ class LedgerSaver(SqliteSaver):
         self.crash: Callable[[str], None] = lambda point: None
 
     @classmethod
-    def open(cls, ledger: Ledger) -> "LedgerSaver":
+    def open(cls, ledger: Ledger) -> Self:
         connection = None
         try:
             connection = sqlite3.connect(
@@ -68,9 +68,11 @@ class LedgerSaver(SqliteSaver):
             try:
                 self.setup()
                 # The upstream cursor commits even when the operation raises.
-                with closing(self.conn.cursor()) as cursor:
-                    with self.conn if transaction else nullcontext():
-                        yield cursor
+                with (
+                    closing(self.conn.cursor()) as cursor,
+                    self.conn if transaction else nullcontext(),
+                ):
+                    yield cursor
             except sqlite3.Error as error:
                 raise PersistenceFailure("Checkpoint storage failed") from error
 

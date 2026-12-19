@@ -16,12 +16,12 @@ def test_checkpoint_failed_commit_rolls_back(tmp_path):
             CREATE TABLE parent(id INTEGER PRIMARY KEY);
             CREATE TABLE child(id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
             """)
-        with pytest.raises(
-            PersistenceFailure, match="Checkpoint storage failed"
-        ) as err:
-            with saver.cursor() as cursor:
-                cursor.execute("INSERT INTO parent VALUES (1)")
-                cursor.execute("INSERT INTO child VALUES (2)")
+        with (
+            pytest.raises(PersistenceFailure, match="Checkpoint storage failed") as err,
+            saver.cursor() as cursor,
+        ):
+            cursor.execute("INSERT INTO parent VALUES (1)")
+            cursor.execute("INSERT INTO child VALUES (2)")
         assert isinstance(err.value.__cause__, sqlite3.IntegrityError)
         assert db.execute("SELECT * FROM parent").fetchall() == []
         assert db.execute("SELECT * FROM child").fetchall() == []
@@ -52,3 +52,23 @@ def test_checkpoint_open_failure_is_typed(tmp_path):
     ) as err:
         LedgerSaver.open(ledger)
     assert isinstance(err.value.__cause__, sqlite3.OperationalError)
+
+
+def test_checkpoint_write_lock_is_retryable(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.db")
+    saver = LedgerSaver.open(ledger)
+    with (
+        closing(saver.conn) as db,
+        closing(sqlite3.connect(ledger.path)) as locker,
+    ):
+        db.execute("PRAGMA busy_timeout=0")
+        locker.execute("BEGIN IMMEDIATE")
+        with (
+            pytest.raises(PersistenceFailure, match="Checkpoint storage failed") as err,
+            saver.cursor() as cursor,
+        ):
+            cursor.execute("DELETE FROM checkpoints")
+        assert err.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        locker.rollback()
+        with saver.cursor() as cursor:
+            cursor.execute("DELETE FROM checkpoints")
