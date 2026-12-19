@@ -460,6 +460,18 @@ def test_ry_settlement_a_fresh_verdict_is_still_reused_at_the_boundary(rig):
     assert len(spy.reconciled) == 1
 
 
+def test_pre_reboot_settlement_must_be_verified_again_before_redispatch(rig):
+    spy, tool, operation_id = _cut_short_mutation(rig)
+    engine, _ = world(rig, tool)
+    assert engine.settle(rig.run_id, operation_id) == ToolStatus.RETRYING
+    rig.ledger.clock.advance(1)
+    rig.ledger._reboot_cutoff = rig.ledger.clock()
+    spy.verdict = None
+
+    assert run(engine, rig.context()).status == ToolStatus.PAUSED
+    assert len(spy.reconciled) == 2 and len(spy.calls) == 1
+
+
 def test_negative_aging_out_before_the_dispatch_transaction_pauses(rig, monkeypatch):
     spy, tool, operation_id = _cut_short_mutation(rig)
     second, _ = world(rig, tool)

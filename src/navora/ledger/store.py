@@ -108,8 +108,8 @@ from navora.contracts.event_payloads import (
 )
 from navora.contracts.execution import (
     BudgetKind,
-    OperationRecord,
     HumanRetryGrant,
+    OperationRecord,
     ReplayPolicy,
     RetryDecision,
     ToolStatus,
@@ -163,9 +163,9 @@ from navora.ledger.projection import (
     MODEL_CHARGE_EVENTS,
     RULES_VERSION,
     BudgetExhausted,
+    DecisionBinding,
     LedgerEvent,
     RunProjection,
-    DecisionBinding,
     StaleCounter,
     apply,
     model_charges,
@@ -195,11 +195,11 @@ CREATE TABLE IF NOT EXISTS clock_anchor (
     id INTEGER PRIMARY KEY CHECK (id = 1), boot TEXT NOT NULL,
     stamp TEXT NOT NULL, tick INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS projections (run_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL, state TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS projection_metadata (
 CREATE TABLE IF NOT EXISTS clock_reboot (
     id INTEGER PRIMARY KEY CHECK (id = 1), cutoff TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS projections (run_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL, state TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS projection_metadata (
     run_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, cursor INTEGER NOT NULL,
     head_hash TEXT NOT NULL, state_hash TEXT NOT NULL, outcome TEXT NOT NULL
 );
@@ -311,6 +311,7 @@ class Ledger:
                 raise IntegrityFailure("Database schema version is unsupported")
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+            self._reboot_cutoff = self._clock_cutoff(db)
             if clock is utc_now:
                 self.clock, self._reboot_cutoff = self._durable_clock(db)
 
@@ -346,7 +347,6 @@ class Ledger:
         if not isinstance(tick, int) or tick < 0:
             raise PersistenceFailure("Ledger clock anchor is invalid")
         return boot, Ledger._clock_stamp(stamp), tick
-            self._reboot_cutoff = self._clock_cutoff(db)
 
     @staticmethod
     def _durable_clock(db: sqlite3.Connection) -> tuple[Clock, datetime | None]:
@@ -1751,6 +1751,7 @@ class Ledger:
             and fact.operation_attempt_id == operation.operation_attempt_id
             and fact.payload.ordinal == operation.attempts
             and fact.payload.observed_at is not None
+            and not self.from_earlier_boot(fact.payload.observed_at)
             and dispatch.timestamp <= fact.payload.observed_at <= fact.timestamp <= now
             and (now - fact.payload.observed_at).total_seconds()
             <= Policy.model_validate(
@@ -4209,8 +4210,8 @@ class Ledger:
             evidence_refs=links,
         )
 
-    @staticmethod
     def _fresh_no_effect(
+        self,
         state: RunProjection,
         intent: CommittedEvent,
         settlement: CommittedEvent | None,
@@ -4229,6 +4230,7 @@ class Ledger:
             and intent.operation_attempt_id == settlement.operation_attempt_id
             and state.config is not None
             and settlement.payload.observed_at is not None
+            and not self.from_earlier_boot(settlement.payload.observed_at)
             and intent.timestamp
             <= settlement.payload.observed_at
             <= settlement.timestamp
