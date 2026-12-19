@@ -53,29 +53,31 @@ none of it and never reads a score.
   `langsmith.evaluate(..., upload_runs=False)` and fails when a run's final status or tool
   sequence changes. It also reports efficiency and cost (model and tool calls, failures, retries,
   tokens, cost, elapsed time). No API key or network is used.
-- **Online (opt-in).** Send one finished or waiting run, with those metrics as feedback:
+- **Explicit export.** An operator can send one finished, waiting, or paused run's
+  aggregate metrics to the endpoint and project approved in Navora configuration.
+  Export is disabled by default. Set both values in the owner's TOML file.
+
+  ```toml
+  [observability]
+  export_endpoint = "https://api.smith.langchain.com"
+  export_project = "navora"
+  ```
 
   ```sh
   LANGSMITH_API_KEY=... uv run python -m navora.evals.export \
-    --database path/to/navora.db --run-id <uuid> --project <name>
+    --config path/to/navora.toml --database path/to/navora.db \
+    --run-id <uuid> --project navora --approve-export
   ```
 
-  It reads `LANGSMITH_ENDPOINT` if set. Nothing runs it for you, and a failed export leaves the
-  ledger and run as they were.
+  The export contains the Navora run ID, status, start and end times, and numeric
+  efficiency metrics. Task text, model output, prompts, and tool data stay in the
+  local evaluation path. The CLI uses the configured HTTPS endpoint, or a loopback
+  HTTP endpoint for offline tests. The ledger remains available while the export
+  runs, and a failed export leaves the run's state intact.
 
-**What leaves your machine:** the run id; the specification name, objective, requirements,
-acceptance criteria and constraints; for each recorded step its type, time, spec id and, where
-present, tool name, role, status, stage, trigger and token usage; each completed agent's role,
-status and answer; and the scores. Text is as the ledger stored it, so secret-shaped values are
-already `[REDACTED]`. That redaction matches patterns only: business content and any path a model
-wrote into an answer are sent. Prompts, tool arguments and results, configuration, repository
-paths, human replies, host details and `LANGSMITH_*` variables are not sent.
-
-**LLM-as-a-judge.** `llm_judge(judge)` scores response quality, faithfulness, groundedness and
-instruction adherence from 0 to 1; pass `judge=` to `export_run`. No provider is wired and no real
-model has been called (SPEC-003): you supply the callable, and whatever it sends to a model also
-leaves your machine. A missing or malformed answer is reported as `not_scored`, never as a pass.
-The judge does not see tool results, so groundedness is judged against the task and the answers.
+The local `llm_judge(judge)` evaluator accepts an injected callable and reports
+`not_scored` for a missing or malformed verdict. Live judge activation is deferred
+to SPEC-003.6.
 
 ## Core graph
 
