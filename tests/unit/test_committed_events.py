@@ -98,6 +98,17 @@ def test_canonical_intake_hash_and_wire(accepted):
     assert decode_event(accepted.to_bytes()) == accepted
 
 
+def test_historical_v3_event_retains_its_original_bytes(accepted):
+    raw = accepted.model_dump(mode="json")
+    old_credential = "x:12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c"
+    raw["payload"]["intake"]["objective"] = old_credential
+    historical = CommittedEvent.model_validate(raw)
+    historical = historical.model_copy(update={"hash": historical.expected_hash()})
+    snapshot = historical.to_bytes()
+    assert old_credential.encode() in snapshot
+    assert decode_ledger_event(snapshot).to_bytes() == snapshot
+
+
 @pytest.mark.parametrize(
     ("changes", "error"),
     [

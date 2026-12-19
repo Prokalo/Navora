@@ -1538,14 +1538,17 @@ class CommittedEvent(Record):
         ]
         if links != sorted(set(links)):
             raise ValueError("Evidence links must be unique and sorted")
+        self._validate_redaction(historical=True)
+        return self
+
+    def _validate_redaction(self, *, historical: bool = False) -> None:
         payload = self.payload.model_dump(mode="json")
-        if redact(payload) != payload or any(
-            redact_text(item) != item
+        if redact(payload, historical=historical) != payload or any(
+            redact_text(item, historical=historical) != item
             for item in (self.key, self.config_ref)
             if item is not None
         ):
             raise ValueError("Event contains sensitive content")
-        return self
 
     def _validate_watchdog(self) -> None:
         payload = self.payload
@@ -1869,6 +1872,7 @@ class CommittedEvent(Record):
             previous_hash=previous_hash,
             hash="0" * 64,
         )
+        event._validate_redaction()
         return event.model_copy(update={"hash": event.expected_hash()})
 
     def expected_hash(self) -> str:
