@@ -275,7 +275,10 @@ def secret_run(path, monkeypatch, prompts):
     return factory, waiting
 
 
-def test_the_export_command_sends_only_allowlisted_metrics(tmp_path, monkeypatch, sink):
+@pytest.mark.parametrize("override", ["dotenv", "environment", "both"])
+def test_the_export_command_sends_only_allowlisted_metrics(
+    tmp_path, monkeypatch, sink, override
+):
     url, seen = sink
     prompts = []
     factory, waiting = secret_run(tmp_path, monkeypatch, prompts)
@@ -285,6 +288,17 @@ def test_the_export_command_sends_only_allowlisted_metrics(tmp_path, monkeypatch
     config.write_text(
         f'[observability]\nexport_endpoint = "{url}"\nexport_project = "navora-test"\n'
     )
+    monkeypatch.chdir(tmp_path)
+    if override in {"dotenv", "both"}:
+        (tmp_path / ".env").write_text(
+            "NAVORA_OBSERVABILITY__EXPORT_ENDPOINT=http://127.0.0.1:1\n"
+            "NAVORA_OBSERVABILITY__EXPORT_PROJECT=dotenv-project\n"
+        )
+    if override in {"environment", "both"}:
+        monkeypatch.setenv(
+            "NAVORA_OBSERVABILITY__EXPORT_ENDPOINT", "http://127.0.0.1:2"
+        )
+        monkeypatch.setenv("NAVORA_OBSERVABILITY__EXPORT_PROJECT", "env-project")
     monkeypatch.setenv("LANGSMITH_ENDPOINT", "http://127.0.0.1:1")
     monkeypatch.setenv("LANGSMITH_API_KEY", "dummy")
     monkeypatch.setenv("LANGSMITH_HOST_NOTE", "ambient-marker")

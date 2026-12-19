@@ -11,7 +11,7 @@ from uuid import UUID
 from langsmith import Client
 from requests import Session
 
-from navora.config import ObservabilityConfig, load_config
+from navora.config import ObservabilityConfig, load_export_config
 from navora.contracts.state import TERMINAL, Status
 from navora.evals.evaluators import efficiency
 from navora.evals.trajectory import trajectory
@@ -117,7 +117,7 @@ def main(arguments: list[str] | None = None) -> None:
     parser.add_argument("--approve-export", action="store_true")
     options = parser.parse_args(arguments)
     try:
-        policy = load_config(toml_path=options.config).observability
+        policy = load_export_config(options.config)
         endpoint = _approved_endpoint(policy, options.project, options.approve_export)
     except ValueError as error:
         parser.error(str(error))

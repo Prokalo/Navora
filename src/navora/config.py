@@ -294,6 +294,15 @@ def _read_environment(
     return _validate_fixed_fields(source, settings, environment=True)
 
 
+def load_export_config(toml_path: Path) -> ObservabilityConfig:
+    """Read export approval settings exclusively from the selected TOML."""
+    settings = _read_toml(toml_path)
+    try:
+        return ObservabilityConfig.model_validate(settings.get("observability", {}))
+    except ValidationError as error:
+        raise _validation_error("TOML", error) from None
+
+
 def load_config(
     *,
     toml_path: str | Path = Path("navora.toml"),
