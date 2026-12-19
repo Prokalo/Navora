@@ -1,7 +1,6 @@
 """Composition root: wire the services to a run and drive its master graph."""
 
 import logging
-import sqlite3
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -102,22 +101,13 @@ class Runtime:
             backend,
             transport,
         )
-        self.checkpointer = self._saver(self.ledger)
+        self.checkpointer = LedgerSaver.open(self.ledger)
         self.protected_paths, self.monotonic, self.sleep, self.crash = (
             protected_paths,
             monotonic,
             sleep,
             crash,
         )
-
-    @staticmethod
-    def _saver(ledger: Ledger) -> LedgerSaver:
-        """Graph checkpoints live beside the ledger; they are continuation state, not truth."""
-        connection = sqlite3.connect(ledger.path, check_same_thread=False, timeout=10)
-        connection.execute("PRAGMA synchronous=FULL")
-        saver = LedgerSaver(connection, ledger)
-        saver.setup()
-        return saver
 
     def services(
         self,
