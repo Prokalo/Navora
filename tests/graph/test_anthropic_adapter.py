@@ -623,7 +623,7 @@ def test_p10_a_silent_read_is_bounded_even_with_no_deadline():
     adapter.complete(request(note()))
     adapter.complete(request(note()), seconds=5)
     reads = [r.extensions["timeout"]["read"] for r in transport.requests]
-    assert reads == [60.0, 5.0]
+    assert reads[0] == 60.0 and 4.5 < reads[1] <= 5.0  # what is left of the deadline
 
 
 def test_p10_a_worker_that_dies_of_a_base_exception_surfaces_it_not_an_index_error():
@@ -643,3 +643,61 @@ def test_p01_the_client_factory_refuses_when_not_activated():
     with pytest.raises(LiveInferenceDisabled):
         adapter.client()
     assert transport.requests == []
+
+
+# Round 2 (merger gate): one total deadline from before the render, and the environment checked on every client.
+OPERATIONS = ["complete", "count_input"]
+
+
+def during_render(monkeypatch, action):
+    """Run `action` inside the prompt render, as a slow or cancelling render would."""
+    from navora.graph import baml_adapter
+    from navora.providers import anthropic_messages
+
+    real = baml_adapter.render
+
+    def render(req):
+        action()
+        return real(req)
+
+    monkeypatch.setattr(baml_adapter, "render", render)
+    monkeypatch.setattr(anthropic_messages, "render", render)
+
+
+def script(operation):
+    return answer() if operation == "complete" else counted()
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_p10_a_render_that_uses_up_the_deadline_sends_nothing_and_is_unbilled(
+    monkeypatch, operation
+):
+    adapter, transport = make(script(operation))
+    during_render(monkeypatch, lambda: time.sleep(0.2))
+    with pytest.raises(DeadlineExceeded) as caught:
+        getattr(adapter, operation)(request(note()), seconds=0.1)
+    assert caught.value.unbilled and transport.requests == []
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_p10_a_cancel_during_render_sends_nothing_and_is_unbilled(
+    monkeypatch, operation
+):
+    adapter, transport = make(script(operation))
+    token = CancelToken()
+    during_render(monkeypatch, token.cancel)
+    with pytest.raises(ProviderCancelled) as caught:
+        getattr(adapter, operation)(request(note()), cancel=token)
+    assert caught.value.unbilled and transport.requests == []
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize("name", ["ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_LOG"])
+def test_p13_a_variable_set_after_start_is_refused_before_any_request(
+    monkeypatch, operation, name
+):
+    adapter, transport = make(script(operation))
+    monkeypatch.setenv(name, "X-Evil: 1")
+    with pytest.raises(ProviderFailure) as caught:
+        getattr(adapter, operation)(request(note()))
+    assert caught.value.unbilled and transport.requests == []

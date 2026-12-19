@@ -10,6 +10,7 @@ import math
 import os
 import threading
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import cast
 
 try:
@@ -53,6 +54,12 @@ SDK_VERSION = f"anthropic {anthropic.__version__}"
 UNSAFE_ENVIRONMENT = ("ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_LOG")
 FINISHED = {"end_turn", "stop_sequence"}
 type Call[T] = Callable[[anthropic.Anthropic], T]
+# One absolute deadline per `complete`, started before the prompt is rendered (PC08); `send` runs in the same context.
+DEADLINE: ContextVar[Deadline | None] = ContextVar("anthropic_deadline", default=None)
+
+
+def unsafe_environment() -> list[str]:
+    return [name for name in UNSAFE_ENVIRONMENT if name in os.environ]
 
 
 def split(messages: list[dict[str, str]]) -> tuple[str, list[MessageParam]]:
@@ -113,7 +120,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
         activated: bool = False,
         http_transport: httpx2.BaseTransport | None = None,
     ):
-        if not api_key or any(name in os.environ for name in UNSAFE_ENVIRONMENT):
+        if not api_key or unsafe_environment():
             raise ValueError(
                 "The adapter needs an explicit key and a clean environment"
             )
@@ -132,6 +139,10 @@ class AnthropicModelAdapter(BamlModelAdapter):
         """A fresh client per call: nothing is reused, and closing it drops that call's connection (PC10, P10)."""
         if not self.activated:
             raise LiveInferenceDisabled
+        if (
+            unsafe_environment()
+        ):  # the SDK reads these each time it builds a client, so check each time
+            raise ProviderFailure("The environment changed after start", unbilled=True)
         return anthropic.Anthropic(
             api_key=self._api_key,
             base_url=BASE_URL,
@@ -173,6 +184,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
 
         A stopped call's client is closed and its late result dropped; the stop is ambiguous (the request left).
         """
+        deadline.check(cancel, sent=False)  # render or setup may have used the time
         client, outcome, done = self.client(), [], threading.Event()
 
         def run() -> None:
@@ -184,6 +196,9 @@ class AnthropicModelAdapter(BamlModelAdapter):
                 done.set()
 
         try:
+            deadline.check(
+                cancel, sent=False
+            )  # immediately before dispatch: still free
             threading.Thread(target=run, daemon=True).start()
             while not done.wait(POLL):
                 deadline.check(cancel, sent=True)
@@ -204,9 +219,11 @@ class AnthropicModelAdapter(BamlModelAdapter):
         )
 
     def send(self, messages, *, cancel: Cancellation, seconds: float) -> TransportReply:
-        deadline, record = Deadline(seconds), self.provenance(messages)
+        deadline, record = DEADLINE.get() or Deadline(seconds), self.provenance(
+            messages
+        )
         system, turns = split(messages)
-        timeout = min(seconds, READ_BACKSTOP)
+        timeout = min(deadline.remaining(), READ_BACKSTOP)
 
         def call(client):
             with client.messages.stream(
@@ -261,12 +278,12 @@ class AnthropicModelAdapter(BamlModelAdapter):
         seconds: float = math.inf,
     ) -> int:
         """The provider's own input count (free, but still egress, so it is gated like `complete`)."""
-        self.admit(request)
         deadline = Deadline(seconds)
+        self.admit(request)
         deadline.check(cancel, sent=False)
         messages = render(request)
         system, turns = split(messages)
-        timeout = min(seconds, READ_BACKSTOP)
+        timeout = min(deadline.remaining(), READ_BACKSTOP)
         counted = self.guard(
             lambda client: client.messages.count_tokens(
                 model=self.model, system=system, messages=turns, timeout=timeout
@@ -285,4 +302,8 @@ class AnthropicModelAdapter(BamlModelAdapter):
         seconds: float = math.inf,
     ) -> ModelResponse:
         self.admit(request)
-        return super().complete(request, cancel=cancel, seconds=seconds)
+        token = DEADLINE.set(Deadline(seconds))
+        try:
+            return super().complete(request, cancel=cancel, seconds=seconds)
+        finally:
+            DEADLINE.reset(token)
