@@ -523,14 +523,9 @@ or database write access; no route from agent output, tool results, replies or c
 
 ## Clock steps, revocations and lost retry reservations (SPEC-002.10)
 
-The timers fail closed when the wall clock reads earlier than a recorded time, and NTP and VM clock sync do
-that by milliseconds. While the host is behind by less than one second, the default ledger and runtime clock
-keeps advancing at the monotonic rate (less 500 ppm, so the lead is given back). It never reads earlier than
-the host, and no expiry or deadline is postponed within a process. A larger jump is reported as it is and
-holds the run; no operator action lifts that hold yet. An injected clock is used as given.
-
-Across processes the lead is not shared: a stamp written while the clock was ahead lasts at most one second
-longer for a process reading the raw host, and a restart inside that lead holds the run.
+Before SPEC-003.R, the default clock smoothed short backward steps within one process. Another process
+could see up to one second of extra authorization lifetime. The [persisted clock anchor](#persisted-recovery-time-in-spec-003r)
+now governs ledger time shared by runtime processes. An explicitly injected test clock is used as given.
 
 A revocation is read from the recorded `human.invalidated` fact, not from the expiry time, so an earlier
 clock reading cannot revive it. No new write may spend a revoked decision. History replays unchanged.
