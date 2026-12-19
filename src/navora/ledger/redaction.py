@@ -22,9 +22,9 @@ _LEGACY_TELEGRAM_TOKEN = re.compile(
     rf"(?<![:-])\b[0-9]{{6,}}:[A-Za-z0-9_-]{{30,}}"
     rf"|\b[0-9]{{6,}}:(?!{_UUID4}(?![A-Za-z0-9_-]))[A-Za-z0-9_-]{{30,}}"
 )
-# Preserve UUID tails and the UUID-scoped merge key with an all-digit commit SHA.
+# Preserve UUID tails and UUID-scoped delivery keys with all-digit commit SHAs.
 _PREFIXED_TELEGRAM_TOKEN = re.compile(
-    rf"(?<!-[0-9a-f]{{4}}-)(?<!{_UUID4}:merge:)\b[0-9]{{6,}}:{_UUID4}(?![A-Za-z0-9_-])",
+    rf"(?<!-[0-9a-f]{{4}}-)(?<!{_UUID4}:merge:)(?<!{_UUID4}:deploy:)\b[0-9]{{6,}}:{_UUID4}(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
 _CREDENTIAL_CONTAINERS = re.compile(

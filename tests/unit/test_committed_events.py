@@ -35,6 +35,7 @@ NOW = datetime(2026, 1, 1, tzinfo=UTC)
     [
         "1af0464b-3cef-430f-b000-364394093539:5e0b5b61-a525-4e0f-b36a-f4978ab176a6:BUILD",
         "ad2f46d9-1874-4260-868a-7f2ec94950e8:merge:295469018596:e7c8ac71-d04c-44a6-9d44-fd89cb3151a4",
+        "ad2f46d9-1874-4260-868a-7f2ec94950e8:deploy:295469018596:e7c8ac71-d04c-44a6-9d44-fd89cb3151a4",
     ],
 )
 def test_transition_keys_with_numeric_components_preserve_identity(key):
