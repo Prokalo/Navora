@@ -125,3 +125,87 @@ def test_revocation_covers_cached_and_indirect_disclosure(
             assert retrieval.result_ref not in visible
             assert copied.evidence_refs[0] not in visible
         executor = engine(Ledger(ledger.path))
+
+
+def test_revocation_after_context_build_withholds_tool_result_from_model(tmp_path):
+    from factory import Factory
+
+    from navora.context.builder import Kind
+    from navora.graph.models import ModelResponse
+
+    source = tmp_path / "revocations.yaml"
+    source.write_text("entries: []\n")
+    factory = Factory(
+        tmp_path,
+        revocations=source,
+        scripts={
+            "builder:root": [
+                ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            call_id="read", name="get_specification", arguments={}
+                        ),
+                    )
+                )
+            ]
+        },
+    )
+    model = factory.runtime.model
+    seen = []
+    complete = model.complete
+
+    def count_input(request, **_):
+        if request.role.value == "builder" and request.step == 2:
+            assert any(
+                item.content
+                for item in request.context
+                if item.kind == Kind.TOOL_RESULT
+            )
+            source.write_text("entries: [{tool: get_specification}]\n")
+        return 1
+
+    def inspect(request, **kwargs):
+        if request.role.value == "builder" and request.step == 2:
+            seen.extend(
+                item.content
+                for item in request.context
+                if item.kind == Kind.TOOL_RESULT
+            )
+        return complete(request, **kwargs)
+
+    model.count_input = count_input
+    model.complete = inspect
+    factory.start()
+    assert seen == [""]
+
+
+def test_revocation_after_result_is_committed_prevents_disclosure(
+    ledger, run_id, intake, tmp_path
+):
+    from navora.tools.contracts import Revocation, Revocations
+
+    spec_id = initialize_root(ledger, run_id, intake)
+    current = Revocations()
+
+    def revoke(point):
+        nonlocal current
+        if point == "after_result":
+            current = Revocations(entries=(Revocation(tool="get_specification"),))
+
+    engine = ToolEngine(
+        ledger,
+        ToolRegistry(retrieval_tools(ledger)),
+        Policy(),
+        revocations=lambda: current,
+        crash=revoke,
+    )
+    result = engine.execute(
+        ToolContext(
+            run_id=run_id, spec_id=spec_id, actor=Actor.BUILDER, repository=tmp_path
+        ),
+        ToolCall(call_id="describe", name="get_specification", arguments={}),
+        operation_key="describe",
+    )
+    assert result.status == ToolStatus.DENIED
+    assert result.output is None and result.result_ref is None
+    assert any(event.type == "tool.completed" for event in ledger.events(run_id))

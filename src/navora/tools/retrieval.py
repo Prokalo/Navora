@@ -1,5 +1,7 @@
 """T0 retrieval of versioned evidence, scoped to the caller's own specification."""
 
+from graphlib import CycleError, TopologicalSorter
+
 from navora.contracts.execution import ReplayPolicy
 from navora.contracts.state import Record
 from navora.ledger.redaction import canonical
@@ -55,11 +57,17 @@ _LIST = {"list_artifacts", "search_artifacts"}
 EVIDENCE_RETRIEVAL = _READ | _LIST
 
 
-def retrieved_refs(name: str, output: dict) -> tuple[str, ...]:
+def retrieved_refs(name: str, output: dict) -> tuple[str, ...] | None:
     if name in _READ:
-        return (output["ref"],)
+        ref = output.get("ref")
+        return (ref,) if isinstance(ref, str) else None
     if name in _LIST:
-        return tuple(output["refs"])
+        refs = output.get("refs")
+        return (
+            tuple(refs)
+            if isinstance(refs, list) and all(isinstance(ref, str) for ref in refs)
+            else None
+        )
     return ()
 
 
@@ -115,18 +123,26 @@ def visible_evidence(ledger: Ledger, context: ToolContext) -> tuple[str, ...]:
             if alias in offloaded:
                 origins.setdefault(alias, []).append((ref,))
 
-    def allowed(ref: str, seen: frozenset[str]) -> bool:
-        if ref in seen:
-            return False
-        if ref not in origins:
-            return ref in candidates and ref not in protected
-        return all(
-            parents is not None
-            and all(allowed(parent, seen | {ref}) for parent in parents)
-            for parents in origins[ref]
+    dependencies: TopologicalSorter[str] = TopologicalSorter()
+    for ref, sources in origins.items():
+        dependencies.add(
+            ref, *(parent for source in sources if source for parent in source)
         )
-
-    return tuple(ref for ref in candidates if allowed(ref, frozenset()))
+    try:
+        dependencies.prepare()
+    except CycleError:
+        pass  # Unresolvable references stay out; unrelated evidence is still available.
+    allowed = set(candidates) - protected - origins.keys()
+    while dependencies.is_active():
+        batch = dependencies.get_ready()
+        for ref in batch:
+            if ref in origins and all(
+                parents is not None and allowed.issuperset(parents)
+                for parents in origins[ref]
+            ):
+                allowed.add(ref)
+        dependencies.done(*batch)
+    return tuple(ref for ref in candidates if ref in allowed)
 
 
 def retrieval_tools(ledger: Ledger) -> tuple[ToolDefinition, ...]:

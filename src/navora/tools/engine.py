@@ -1776,6 +1776,11 @@ class ToolEngine:
             return None
         return current
 
+    def readable_evidence(self, context: ToolContext) -> tuple[str, ...]:
+        return visible_evidence(
+            self.ledger, replace(context, current_revocations=self._current_revocations)
+        )
+
     def _access(
         self, context: ToolContext, tool: ToolDefinition | None
     ) -> ExecutionError | None:
@@ -2078,22 +2083,27 @@ class ToolEngine:
         assert request is not None
         call_id = request.data["call_id"]
         assert isinstance(call_id, str)
-        if isinstance(output, dict) and operation.name in EVIDENCE_RETRIEVAL:
-            refs = retrieved_refs(operation.name, output)
-            if refs and not set(refs) <= set(
-                visible_evidence(
-                    self.ledger,
-                    replace(context, current_revocations=self._current_revocations),
+        if operation.result_ref:
+            denial = self._access(context, self.registry.get(operation.name))
+            if denial is None and operation.name in EVIDENCE_RETRIEVAL:
+                refs = (
+                    retrieved_refs(operation.name, output)
+                    if isinstance(output, dict)
+                    else None
                 )
-            ):
+                if refs is None or (
+                    refs and not set(refs) <= set(self.readable_evidence(context))
+                ):
+                    denial = _deny(
+                        "evidence_access_denied",
+                        "Evidence is outside the caller's current scope",
+                    )
+            if denial:
                 return self._refuse(
                     context,
                     ToolCall(call_id=call_id, name=operation.name, arguments={}),
                     operation_id,
-                    _deny(
-                        "evidence_access_denied",
-                        "Evidence is outside the caller's current scope",
-                    ),
+                    denial,
                 )
         return ToolResult(
             operation_id=operation_id,
