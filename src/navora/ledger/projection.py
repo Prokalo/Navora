@@ -965,7 +965,12 @@ def _human_requested(state, event, data):
     ):
         raise ValueError("Human requests are new and pending")
     asking_first = (  # the question that precedes any classified specification
-        decision.decision_type in {DecisionType.INPUT, DecisionType.RUNTIME_RECOVERY}
+        decision.decision_type
+        in {
+            DecisionType.INPUT,
+            DecisionType.RUNTIME_RECOVERY,
+            DecisionType.CANCELLATION,
+        }
         and not state.specs
         and state.run is not None
         and decision.spec_id == state.run.root_spec_id

@@ -72,6 +72,7 @@ class SpecOutcome(Record):
     attempt_id: UUID | None = None
     round_key: str | None = None
     reason: str | None = None
+    model_pause: bool = False
     route: Route | None = (
         None  # SG08: the `execution.route` a failure took, when it has one
     )
@@ -615,11 +616,19 @@ class SpecGraph:
                 f"{role.value}: {result.error.kind}: {result.error.message}",
                 stage.value.lower(),
                 f"{attempt_id}:{role.value}:{result.identity.execution_id}",
+                model=True,
             ),
         )
 
     def _stop(
-        self, state, error: ExecutionError, reason: str, stage: str, asked: str
+        self,
+        state,
+        error: ExecutionError,
+        reason: str,
+        stage: str,
+        asked: str,
+        *,
+        model: bool = False,
     ) -> dict:
         """SG08: a failed role or runner goes where `execution.route` sends its category.
 
@@ -642,7 +651,17 @@ class SpecGraph:
                 kind="halted", attempt_id=attempt_id, reason=reason, route=path
             )
         else:
-            return self._halt(state, reason, path)
+            return self._halt(
+                state,
+                reason,
+                path,
+                model_error=(
+                    error
+                    if model
+                    and (path == Route.PAUSE or error.code == "corrections_exhausted")
+                    else None
+                ),
+            )
         return {"outcome": outcome}
 
     def _enter(self, state, stage: Stage) -> dict | None:
@@ -711,13 +730,28 @@ class SpecGraph:
             },
         )
 
-    def _halt(self, state, reason: str, path: Route | None = None) -> dict:
+    def _halt(
+        self,
+        state,
+        reason: str,
+        path: Route | None = None,
+        *,
+        model_error: ExecutionError | None = None,
+    ) -> dict:
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
         attempt_id = state["attempt_id"]
         error = self.s.ledger._record_error(
             run_id,
             attempt_id,
-            {"reason": reason, **({"route": path} if path else {})},
+            {
+                "reason": reason,
+                **({"route": path} if path else {}),
+                **(
+                    {"code": model_error.code, "category": model_error.kind}
+                    if model_error
+                    else {}
+                ),
+            },
             spec_id=spec_id,
             finish_attempt=True,
         )
@@ -727,6 +761,7 @@ class SpecGraph:
                 attempt_id=attempt_id,
                 reason=str(error.data["reason"]),
                 route=path,
+                model_pause="code" in error.data,
             )
         }
 
@@ -747,6 +782,7 @@ class SpecGraph:
                 attempt_id=attempt.attempt_id,
                 reason=str(event.data["reason"]),
                 route=str(event.data["route"]) if "route" in event.data else None,
+                model_pause="code" in event.data,
             )
         return SpecOutcome(
             kind="exhausted",

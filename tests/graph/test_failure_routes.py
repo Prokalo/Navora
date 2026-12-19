@@ -97,7 +97,7 @@ def test_cancel_and_replan_never_restart_automatically(tmp_path, action, status)
 def test_technical_exhaustion_is_not_specification_rework(tmp_path):
     factory = Factory(tmp_path, scripts={"builder:root": [{"bad": 1}] * 3})
     outcome = factory.start()
-    assert outcome.status == Status.PAUSED and outcome.pending is None
+    assert outcome.status == Status.PAUSED and outcome.pending.type == "CANCELLATION"
     assert (
         used(factory, outcome, "root") == [0]
         and model_calls(factory, Role.BUILDER) == 3

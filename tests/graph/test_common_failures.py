@@ -59,6 +59,8 @@ def test_a_parent_failure_follows_its_route_and_never_becomes_spec_rework(
         )
         if where == Route.RUNTIME_RETRY:  # only a spent runtime budget can be resumed
             assert outcome.pending.type == "RUNTIME_RECOVERY"
+        elif where == Route.PAUSE:
+            assert outcome.pending.type == "CANCELLATION"
         else:
             assert outcome.pending is None
     assert (
@@ -70,7 +72,7 @@ def test_a_parent_failure_follows_its_route_and_never_becomes_spec_rework(
 def test_technical_exhaustion_is_not_specification_rework(tmp_path):
     factory = Factory(tmp_path, scripts={"builder:root": [{"bad": 1}] * 3})
     outcome = factory.start()  # correction exhausted: invalid output three times
-    assert outcome.status == Status.PAUSED and outcome.pending is None
+    assert outcome.status == Status.PAUSED and outcome.pending.type == "CANCELLATION"
     # Corrections are charged to their own scope, never to the specification's.
     assert used(factory, outcome, "root") == [0] and not [
         charge
