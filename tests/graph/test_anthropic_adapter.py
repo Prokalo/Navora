@@ -14,7 +14,7 @@ from test_mr_dispatch import PRICE, live, reservations, settlements
 
 from navora.config import AgentConfig
 from navora.context.builder import ContextItem, Kind
-from navora.contracts.model import ChargeBasis, DispatchOutcome
+from navora.contracts.model import ChargeBasis, DispatchOutcome, Usage
 from navora.contracts.state import Role, Status
 from navora.control import CancelToken
 from navora.graph.baml_adapter import prompt_digest, render
@@ -291,6 +291,16 @@ def test_p09_a_failure_after_the_request_left_is_transient_but_never_unbilled(fa
     assert not caught.value.unbilled and caught.value.usage is None
 
 
+@pytest.mark.parametrize("after", [1, 3])
+def test_p09_a_stream_that_ends_cleanly_before_its_final_usage_is_not_a_complete_reply(
+    after,
+):
+    adapter, _ = make(lambda http: stream(reply(final=FINAL), eof_after=after))
+    with pytest.raises(ModelTransientFailure) as caught:
+        adapter.complete(request(note()))
+    assert not caught.value.unbilled and caught.value.usage is None
+
+
 def test_p09_a_dropped_stream_is_transient_and_charged():
     adapter, _ = make(lambda http: stream(reply(final=FINAL), cut_after=3))
     with pytest.raises(ModelTransientFailure) as caught:
@@ -373,6 +383,16 @@ def test_p10_a_reply_that_arrives_after_the_deadline_is_not_accepted():
     adapter, _ = make(lambda http: time.sleep(0.5) or stream(reply(final=FINAL)))
     with pytest.raises(DeadlineExceeded) as caught:
         adapter.complete(request(note()), seconds=0.2)
+    assert not caught.value.unbilled
+
+
+def test_p10_a_result_that_lands_after_the_deadline_between_polls_is_dropped(
+    monkeypatch,
+):
+    monkeypatch.setattr("navora.providers.anthropic_messages.POLL", 5)
+    adapter, _ = make(lambda http: time.sleep(0.3) or stream(reply(final=FINAL)))
+    with pytest.raises(DeadlineExceeded) as caught:
+        adapter.complete(request(note()), seconds=0.1)
     assert not caught.value.unbilled
 
 
@@ -472,6 +492,25 @@ def test_p13_a_hostile_environment_changes_nothing_that_is_sent(monkeypatch, tmp
     )
 
 
+def test_p13_a_redirect_is_never_followed_to_another_host():
+    redirect = httpx2.Response(
+        307, headers={"location": "https://evil.example/v1/messages"}
+    )
+    adapter, transport = make(lambda http: redirect)
+    with pytest.raises(ModelTransientFailure):
+        adapter.complete(request(note("SECRET-PAYLOAD-91")))
+    assert [r.url.host for r in transport.requests] == ["api.anthropic.com"]
+
+
+@pytest.mark.parametrize("name", ["ANTHROPIC_LOG", "ANTHROPIC_CUSTOM_HEADERS"])
+def test_p13_a_variable_that_would_leak_the_payload_or_add_a_header_refuses_to_start(
+    monkeypatch, name
+):
+    monkeypatch.setenv(name, "debug")
+    with pytest.raises(ValueError):
+        make(answer())
+
+
 def test_p13_a_header_the_environment_would_add_makes_the_adapter_refuse_to_start(
     monkeypatch,
 ):
@@ -565,3 +604,15 @@ def test_p15_a_refusal_is_charged_what_it_reported_then_corrected(rig):
         ChargeBasis.REPORTED,
     )
     assert (refused.usage.input_tokens, refused.usage.output_tokens) == (120, 30)
+
+
+def test_p15_a_connection_that_failed_before_sending_is_free_and_retried(rig):
+    result, sends = run(rig, lambda http: httpx2.ConnectError("refused"), answer())
+
+    assert result.status == Status.COMPLETED and len(sends) == 2
+    refused, done = settlements(rig)
+    assert (refused.outcome, refused.basis) == (
+        DispatchOutcome.TRANSIENT,
+        ChargeBasis.UNBILLED,
+    )
+    assert refused.usage == Usage() and done.outcome == DispatchOutcome.RESPONDED

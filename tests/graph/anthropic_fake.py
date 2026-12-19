@@ -20,6 +20,7 @@ def stream(
     request_id="req_test_1",
     blocks=None,
     cut_after=None,
+    eof_after=None,
     extra_usage=None,
     delay=0.0,
 ):
@@ -48,6 +49,8 @@ def stream(
 
     def body():
         for number, chunk in enumerate(chunks):
+            if eof_after is not None and number >= eof_after:
+                return  # a clean end of stream, without the closing events
             if cut_after is not None and number >= cut_after:
                 raise httpx2.RemoteProtocolError("peer closed the stream")
             time.sleep(delay)

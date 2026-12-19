@@ -19,6 +19,8 @@ try:
 except ImportError as error:
     raise ImportError("The Anthropic adapter needs the 'anthropic' extra") from error
 
+from navora.backoff import parse_retry_after
+from navora.clock import utc_now
 from navora.contracts.model import ProviderRecord, Usage
 from navora.graph.baml_adapter import (
     BamlModelAdapter,
@@ -42,10 +44,13 @@ PROVIDER = "anthropic"
 BASE_URL = "https://api.anthropic.com"  # never read from the environment (PC12)
 # Anthropic needs a user turn; BAML leaves it out when there is no untrusted data.
 NO_DATA_TURN: MessageParam = {"role": "user", "content": "Answer with the decision."}
+READ_BACKSTOP = (
+    60.0  # a silent read ends here at the latest; streams ping well inside it
+)
 POLL = 0.05  # how soon a cancel or the deadline is noticed while the SDK blocks
 SDK_VERSION = f"anthropic {anthropic.__version__}"
-# The SDK reads these itself: a header set there would reach the provider unseen, so refuse to start.
-UNSAFE_ENVIRONMENT = "ANTHROPIC_CUSTOM_HEADERS"
+# The SDK reads these itself: a header would reach the provider unseen, and debug logging prints the prompt.
+UNSAFE_ENVIRONMENT = ("ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_LOG")
 FINISHED = {"end_turn", "stop_sequence"}
 type Call[T] = Callable[[anthropic.Anthropic], T]
 
@@ -60,12 +65,10 @@ def split(messages: list[dict[str, str]]) -> tuple[str, list[MessageParam]]:
 
 
 def retry_after(response: httpx2.Response) -> float | None:
-    for header, scale in (("retry-after-ms", 1000), ("retry-after", 1)):
-        try:
-            return max(0.0, float(response.headers[header]) / scale)
-        except KeyError, ValueError:
-            continue
-    return None
+    try:
+        return max(0.0, float(response.headers["retry-after-ms"]) / 1000)
+    except KeyError, ValueError:
+        return parse_retry_after(response.headers.get("retry-after"), now=utc_now())
 
 
 def classify(error: Exception, record: ProviderRecord) -> Exception:
@@ -110,7 +113,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
         activated: bool = False,
         http_transport: httpx2.BaseTransport | None = None,
     ):
-        if not api_key or UNSAFE_ENVIRONMENT in os.environ:
+        if not api_key or any(name in os.environ for name in UNSAFE_ENVIRONMENT):
             raise ValueError(
                 "The adapter needs an explicit key and a clean environment"
             )
@@ -126,14 +129,16 @@ class AnthropicModelAdapter(BamlModelAdapter):
         self._api_key, self._http_transport = api_key, http_transport
 
     def client(self) -> anthropic.Anthropic:
-        """A fresh client per call: nothing is reused, and closing it ends that call's connection (PC10, P10)."""
+        """A fresh client per call: nothing is reused, and closing it drops that call's connection (PC10, P10)."""
+        if not self.activated:
+            raise LiveInferenceDisabled
         return anthropic.Anthropic(
             api_key=self._api_key,
             base_url=BASE_URL,
             max_retries=0,
             open_telemetry=False,
             http_client=anthropic.DefaultHttpxClient(
-                transport=self._http_transport, trust_env=False
+                transport=self._http_transport, trust_env=False, follow_redirects=False
             ),
         )
 
@@ -173,7 +178,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
         def run() -> None:
             try:
                 outcome.append((True, call(client)))
-            except Exception as error:  # noqa: BLE001 - classified below
+            except BaseException as error:  # noqa: BLE001 - classified below
                 outcome.append((False, error))
             finally:
                 done.set()
@@ -201,7 +206,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
     def send(self, messages, *, cancel: Cancellation, seconds: float) -> TransportReply:
         deadline, record = Deadline(seconds), self.record(messages)
         system, turns = split(messages)
-        timeout = None if math.isinf(seconds) else seconds
+        timeout = min(seconds, READ_BACKSTOP)
 
         def call(client):
             with client.messages.stream(
@@ -229,6 +234,10 @@ class AnthropicModelAdapter(BamlModelAdapter):
             + (used.cache_read_input_tokens or 0),
             output_tokens=used.output_tokens,
         )
+        if (
+            message.stop_reason is None
+        ):  # the stream ended before message_delta: its usage is a partial count
+            raise ModelTransientFailure("The reply stream ended early", provider=record)
         # A refusal or an output-limit stop is a complete, billed, unusable reply: exact usage, no retry.
         if message.stop_reason not in FINISHED:
             raise InvalidDecision(
@@ -257,7 +266,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
         deadline.check(cancel, sent=False)
         messages = render(request)
         system, turns = split(messages)
-        timeout = None if math.isinf(seconds) else seconds
+        timeout = min(seconds, READ_BACKSTOP)
         counted = self.guard(
             lambda client: client.messages.count_tokens(
                 model=self.model, system=system, messages=turns, timeout=timeout
