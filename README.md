@@ -55,7 +55,7 @@ none of it and never reads a score.
   tokens, cost, elapsed time). No API key or network is used.
 - **Explicit export.** An operator can send one finished, waiting, or paused run's
   aggregate metrics to the endpoint and project approved in Navora configuration.
-  Export is disabled by default. Set both values in the owner's TOML file.
+  Export is disabled by default. The selected TOML file controls both values.
 
   ```toml
   [observability]
@@ -140,7 +140,8 @@ before disclosing stored evidence. Direct reads, lists, searches, cached answers
 and tool results in resumed model context use that check. The ledger retains results
 and audit records for replay.
 
-For an installed package, give the graph demo the owner's policy directory:
+The graph demo uses the working directory's `config/` when present and reads its
+policy and revocations together. For an installed package, select the owner's policy directory:
 `python -m navora.graph.demo --policy /absolute/path/config`. The demo reads
 `revocations.yaml` from that directory on each tool operation. Use
 `--revocations /absolute/path/revocations.yaml` to select a different file.

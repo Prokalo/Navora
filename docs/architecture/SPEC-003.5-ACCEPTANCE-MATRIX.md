@@ -64,3 +64,28 @@ BAML source digest. Its resume fails closed on the changed digest and its record
 events remain replayable. The export CLI sends only status, run ID, timing, and
 numeric metrics to the approved destination. Programmatic export accepts a
 trusted injected client.
+
+
+### Round 2 merger-gate fixes
+
+- SEC08 reads the export endpoint and project exclusively from the selected TOML. The
+  fake-sink test `test_the_export_command_sends_only_allowlisted_metrics` covers conflicting
+  dotenv settings, environment settings, and both sources together.
+- SEC05 and SEC12 accept the historical request digest for an existing invocation at
+  startup and before sweeping a lost dispatch. New invocations write the current digest.
+  `test_a_historical_input_can_resume_and_sweep_only_its_own_dispatch` proves both that a
+  changed request leaves the reservation untouched and that the original request settles
+  it conservatively and resumes. Keep both checks when integrating 003.R's dispatch fencing.
+- SEC07 restores the host's tracing context after direct rendering, including rendering
+  for token counts. See `test_sec07_direct_render_suppresses_host_tracing`.
+- SEC03 takes default demo policy and revocations from the same directory.
+  `test_demo_without_flags_reads_revocations_from_the_working_policy` verifies that a
+  malformed revocation file in the working policy holds the demo.
+- SEC04 explicitly covers the dash-prefixed credential in
+  `test_standalone_numeric_uuid4_credential_is_redacted[dash-prefixed]`.
+  Generic `token=`, `client_secret=`, and `Authorization: Basic …` forms in free text
+  remain outside the recognized patterns.
+
+Round 2 code checkpoint `065c590` passed 108 focused dispatch, demo, BAML and
+committed-event tests, plus 43 export and installed-package tests. All eight
+GitHub CI test shards and the quality check passed on that checkpoint.
