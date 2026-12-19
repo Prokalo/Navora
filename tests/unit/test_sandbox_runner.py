@@ -237,6 +237,18 @@ def test_s11_a_changed_home_variable_does_not_move_the_refused_home(
             runner._checked(refused)
 
 
+def test_s11_the_real_parents_of_a_symlinked_home_are_refused(monkeypatch, tmp_path):
+    real = tmp_path / "data" / "home" / "u"
+    real.mkdir(parents=True)
+    link = tmp_path / "home-link"
+    link.symlink_to(real)
+    monkeypatch.setattr(runner, "_repository", lambda: tmp_path / "elsewhere")
+    monkeypatch.setattr(runner, "_home", lambda: link)
+    for refused in (real, real.parent, real.parent.parent, link):
+        with pytest.raises(ValueError, match="scratch"):
+            runner._checked(refused)
+
+
 def case_insensitive(path):
     return os.path.exists(str(path).swapcase()) and str(path).swapcase() != str(path)
 

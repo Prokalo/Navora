@@ -117,7 +117,11 @@ def _checked(scratch: Path) -> Path:
     ):
         raise ValueError("scratch must be outside the repository and not contain it")
     # Wherever the repository is checked out: never the home directory, one of its parents, or the root.
-    if any(_same(a, work) for a in _chain(_home())):
+    # Both the account's path and its resolved path: a symlinked home has other real parents.
+    home = _home()
+    if any(
+        _same(a, work) for a in (*_chain(home), *_chain(Path(os.path.realpath(home))))
+    ):
         raise ValueError(
             "scratch must not be the home directory, a parent of it, or the root"
         )
