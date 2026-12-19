@@ -88,6 +88,7 @@ from navora.ledger.store import (
 from navora.policy import Policy, Timeout
 from navora.tools.contracts import AGENT_SCOPES, Actor, ToolContext, TransientFailure
 from navora.tools.engine import ToolEngine, hold
+from navora.tools.retrieval import redact_tool_output
 from navora.watchdog import (
     TIMEOUTS,
     Evidence,
@@ -1271,6 +1272,7 @@ class AgentGraph:
         visible = set(self.engine.readable_evidence(context))
         operations = self.ledger.state(call.run_id).operations
         withheld = set()
+        tools = {}
         for item in call.context:
             if item.kind != Kind.TOOL_RESULT or not item.content:
                 continue
@@ -1282,6 +1284,8 @@ class AgentGraph:
                 operation.result_ref is not None and operation.result_ref not in visible
             ):
                 withheld.add(item.group)
+            elif operation.result_ref is not None:
+                tools[item.group] = operation.name
 
         items = []
         for item in call.context:
@@ -1297,7 +1301,9 @@ class AgentGraph:
                 except ValueError:
                     content = redact_text(text)
                 else:
-                    safe = redact(value)
+                    safe = redact_tool_output(
+                        self.ledger, tools.get(item.group, ""), value
+                    )
                     content = canonical(safe) if safe != value else text
                 if content != text:
                     item = item.model_copy(update={"content": content})

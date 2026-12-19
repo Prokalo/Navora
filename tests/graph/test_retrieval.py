@@ -221,6 +221,7 @@ def test_historical_evidence_replays_and_is_sanitized_for_read_and_search(
     import legacy_ledger
 
     from navora.ledger.store import evidence_ref
+    from navora.tools import retrieval
 
     spec_id = initialize_root(ledger, run_id, intake)
     old_value = {"credentials": {"value": "opaque fixture secret"}, "text": "visible"}
@@ -246,12 +247,18 @@ def test_historical_evidence_replays_and_is_sanitized_for_read_and_search(
     context = ToolContext(
         run_id=run_id, spec_id=spec_id, actor=Actor.BUILDER, repository=tmp_path
     )
-    read = engine.execute(
-        context,
-        ToolCall(call_id="read", name="read_artifact", arguments={"ref": ref}),
-        operation_key="read",
+    call = ToolCall(call_id="read", name="read_artifact", arguments={"ref": ref})
+    with monkeypatch.context() as historical:
+        historical.setattr(retrieval, "_evidence_text", str)
+        old_read = engine.execute(context, call, operation_key="read")
+    assert "opaque fixture secret" in ledger.evidence(old_read.result_ref)["content"]
+    cached = engine.execute(context, call, operation_key="read")
+    assert cached.reused
+    fresh = engine.execute(context, call, operation_key="fresh-read")
+    assert cached.output == fresh.output
+    assert (
+        cached.output["content"] == "{'credentials': '[REDACTED]', 'text': 'visible'}"
     )
-    assert read.output["content"] == "{'credentials': '[REDACTED]', 'text': 'visible'}"
     search = engine.execute(
         context,
         ToolCall(

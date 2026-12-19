@@ -89,7 +89,12 @@ from navora.tools.contracts import (
     invalid_fields,
     survives_revocation,
 )
-from navora.tools.retrieval import EVIDENCE_RETRIEVAL, retrieved_refs, visible_evidence
+from navora.tools.retrieval import (
+    EVIDENCE_RETRIEVAL,
+    redact_tool_output,
+    retrieved_refs,
+    visible_evidence,
+)
 from navora.watchdog import TIMEOUTS, OperationTimeout, Signal
 
 logger = logging.getLogger(__name__)
@@ -2077,9 +2082,7 @@ class ToolEngine:
         operation = self._operation(context, operation_id)
         assert operation is not None  # a result is only built for a recorded operation
         output = (
-            redact(self.ledger.evidence(operation.result_ref))
-            if operation.result_ref
-            else None
+            self.ledger.evidence(operation.result_ref) if operation.result_ref else None
         )
         request = self.ledger.find(context.run_id, "tool.requested", str(operation_id))
         assert request is not None
@@ -2111,7 +2114,7 @@ class ToolEngine:
             operation_id=operation_id,
             name=operation.name,
             status=operation.status,
-            output=output,
+            output=redact_tool_output(self.ledger, operation.name, output),
             call_id=call_id,
             result_ref=operation.result_ref,
             # Whoever handles a failure must be able to name the operation that failed.

@@ -1,5 +1,7 @@
 """T0 retrieval of versioned evidence, scoped to the caller's own specification."""
 
+import json
+from ast import literal_eval
 from graphlib import CycleError, TopologicalSorter
 
 from navora.contracts.execution import ReplayPolicy
@@ -71,6 +73,42 @@ def retrieved_refs(name: str, output: dict) -> tuple[str, ...] | None:
     return ()
 
 
+def _evidence_text(value) -> str:
+    if isinstance(value, str) and value.startswith(("{", "[")):
+        # Compacted context stores the canonical rendering of the tool output.
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            pass
+        else:
+            cleaned = redact(decoded)
+            return canonical(cleaned) if decoded != cleaned else value
+    safe = redact(value)
+    if isinstance(safe, dict) and safe.keys() == {"ref", "content"}:
+        content = safe["content"]
+        if isinstance(content, str) and content.startswith(("{", "[")):
+            # Historical read tools rendered evidence with str() before redaction.
+            try:
+                decoded = literal_eval(content)
+            except ValueError, SyntaxError, RecursionError:
+                pass
+            else:
+                if isinstance(decoded, (dict, list)):
+                    safe["content"] = _evidence_text(decoded)
+    return str(safe)
+
+
+def redact_tool_output(ledger: Ledger, name: str, output):
+    safe = redact(output)
+    if (
+        name in _READ
+        and isinstance(safe, dict)
+        and isinstance(ref := safe.get("ref"), str)
+    ):
+        safe["content"] = _evidence_text(ledger.evidence(ref))
+    return safe
+
+
 def visible_evidence(ledger: Ledger, context: ToolContext) -> tuple[str, ...]:
     current = context.current_revocations()
     if current is None:
@@ -119,8 +157,19 @@ def visible_evidence(ledger: Ledger, context: ToolContext) -> tuple[str, ...]:
         origins.setdefault(ref, []).append(parents)
         # Agent context offloads persist the JSON rendering as separate evidence.
         if offloaded:
-            rendered = canonical(ledger.evidence(ref))
-            aliases = {evidence_ref(rendered), evidence_ref(rendered, historical=True)}
+            output = ledger.evidence(ref)
+            rendered = canonical(output)
+            aliases = {
+                evidence_ref(rendered),
+                evidence_ref(rendered, historical=True),
+                evidence_ref(canonical(redact(output))),
+            }
+            if request is not None and isinstance(
+                name := request.data.get("name"), str
+            ):
+                aliases.add(
+                    evidence_ref(canonical(redact_tool_output(ledger, name, output)))
+                )
             for alias in aliases & offloaded:
                 origins.setdefault(alias, []).append((ref,))
 
@@ -154,7 +203,7 @@ def retrieval_tools(ledger: Ledger) -> tuple[ToolDefinition, ...]:
         if arguments.ref not in scoped(context):
             raise ValueError("Artifact is outside the caller's scope")
         return Content(
-            ref=arguments.ref, content=str(redact(ledger.evidence(arguments.ref)))
+            ref=arguments.ref, content=_evidence_text(ledger.evidence(arguments.ref))
         )
 
     def tool_result(context, arguments):
@@ -172,7 +221,8 @@ def retrieval_tools(ledger: Ledger) -> tuple[ToolDefinition, ...]:
             refs=tuple(
                 ref
                 for ref in scoped(context)
-                if arguments.query.lower() in str(redact(ledger.evidence(ref))).lower()
+                if arguments.query.lower()
+                in _evidence_text(ledger.evidence(ref)).lower()
             )
         )
 
