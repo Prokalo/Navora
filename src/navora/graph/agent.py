@@ -163,6 +163,12 @@ class _Stopped(ModelTransientFailure):
     """Our own supervisor ended the dispatch at its deadline; `unbilled` when the adapter was never entered."""
 
 
+def _matches_input_ref(recorded_ref, invocation_input: dict, input_ref: str) -> bool:
+    return recorded_ref == input_ref or recorded_ref == evidence_ref(
+        invocation_input, historical=True
+    )
+
+
 class AgentGraph:
     def __init__(
         self,
@@ -259,8 +265,10 @@ class AgentGraph:
         )
         stage = stage or STAGES[request.role]
         task_name = task_name or f"{request.role.value} invocation"
+        invocation_input = {"request": request, "diagnosis_id": diagnosis_id}
+        input_ref = evidence_ref(invocation_input)
         try:
-            self._sweep(request, binding, run)
+            self._sweep(request, binding, run, invocation_input, input_ref)
             if problem := self._scope_problem(request, binding, run):
                 return self._failed(request, problem)
             task = run.tasks.get(str(identity.task_id))
@@ -275,7 +283,6 @@ class AgentGraph:
                 )
             key = str(identity.execution_id)
             # The start event binds the effective request without retaining its conversation.
-            invocation_input = {"request": request, "diagnosis_id": diagnosis_id}
             start = {
                 "execution_id": identity.execution_id,
                 "agent_id": identity.agent_id,
@@ -284,7 +291,7 @@ class AgentGraph:
                 "task_name": task_name,
                 "stage": stage,
                 "binding": binding,
-                "input_ref": evidence_ref(invocation_input),
+                "input_ref": input_ref,
             }
             started = key in run.executions or key in run.results
             if started:
@@ -300,8 +307,20 @@ class AgentGraph:
                     )
                 # The display name changes when a crashed assessment has already
                 # classified the root. Its trusted binding and input stay fixed.
-                if event.spec_id != identity.spec_id or event.data != redact(
-                    plain({**start, "task_name": event.data.get("task_name")})
+                recorded_ref = event.data.get("input_ref")
+                if (
+                    event.spec_id != identity.spec_id
+                    or not _matches_input_ref(recorded_ref, invocation_input, input_ref)
+                    or event.data
+                    != redact(
+                        plain(
+                            {
+                                **start,
+                                "task_name": event.data.get("task_name"),
+                                "input_ref": recorded_ref,
+                            }
+                        )
+                    )
                 ):
                     return self._rejected(
                         request,
@@ -1025,7 +1044,12 @@ class AgentGraph:
         )
 
     def _sweep(
-        self, request: AgentInput, binding: InvocationBinding, run: RunProjection
+        self,
+        request: AgentInput,
+        binding: InvocationBinding,
+        run: RunProjection,
+        invocation_input: dict,
+        input_ref: str,
     ) -> None:
         """Settle every dispatch of this execution that a crash left unsettled (A-4), before anything can fail.
 
@@ -1042,7 +1066,11 @@ class AgentGraph:
             execution is None
             or execution.status != Status.RUNNING
             or started is None
+            or started.spec_id != identity.spec_id
             or started.data.get("binding") != redact(plain(binding))
+            or not _matches_input_ref(
+                started.data.get("input_ref"), invocation_input, input_ref
+            )
         ):
             return
         for operation_id, lost in self.ledger.lost_dispatches(
