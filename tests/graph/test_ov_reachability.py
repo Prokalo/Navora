@@ -40,7 +40,15 @@ MODEL_TOOLS = {
     "get_execution_state",
 }
 # `evals/export.py` is an operator's export of one recorded run; it calls no writer.
-ENTRY_MODULES = {"demo.py", "evals/export.py", "graph/demo.py", "graph/diagram.py"}
+ENTRY_MODULES = {
+    "demo.py",
+    "evals/export.py",
+    "graph/demo.py",
+    "graph/diagram.py",
+    # Child entry points: they run only inside an admitted sandbox, started by sandbox/process.py.
+    "sandbox/child.py",
+    "sandbox/runner.py",
+}
 # Method dispatch by name; the names are graph node names, mock operations and roles.
 DISPATCH = {
     "graph/agent.py: f'_{name}'",
