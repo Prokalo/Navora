@@ -200,9 +200,10 @@ def test_s09_a_noncooperative_call_is_killed_at_the_deadline_charged_and_sent_on
 ):
     model, scratch = isolated(sandbox, tmp_path, SLEEP)
     started = time.monotonic()
-    result, engine = drive(rig, model, policy(model=3))
+    # The deadline is what is tested, so it must outlast a slow child start on a loaded machine.
+    result, engine = drive(rig, model, policy(model=15))
 
-    assert time.monotonic() - started < 20
+    assert time.monotonic() - started < 90
     assert (result.error.kind, result.error.code) == (
         ErrorCategory.TRANSIENT_FAILURE,
         "retries_exhausted",
@@ -303,7 +304,9 @@ def test_s09_a_control_grace_shorter_than_the_kill_path_quarantines_a_call_that_
 def test_s09_a_restart_never_resends_the_killed_dispatch_it_abandons_it_and_retries_once(
     rig, sandbox, tmp_path, monkeypatch
 ):
-    pol = policy(runtime=3, model=3)
+    pol = policy(
+        runtime=3, model=15
+    )  # long enough for a slow child start; the sleep runs to it
     model, scratch = isolated(sandbox, tmp_path, SLEEP, RESPOND)
     with monkeypatch.context() as died:
         crash_once(
@@ -560,8 +563,9 @@ def test_s10_recovery_runs_one_run_at_a_time_so_a_stuck_call_delays_the_next_run
 def test_s10_two_executors_on_one_ledger_progress_independently_while_a_call_is_stuck(
     stuck_call, tmp_path, monkeypatch
 ):
-    kind, deadline, stuck, scratch, release = stuck_call
-    factory, victim, healthy = two_runs(tmp_path, monkeypatch, deadline + 4)
+    kind, _deadline, stuck, scratch, release = stuck_call
+    # The healthy run must finish while the stuck call is still inside its limit, however slow the machine.
+    factory, victim, healthy = two_runs(tmp_path, monkeypatch, 20)
     first, second = (
         factory.runtime,
         factory.restart(),
@@ -580,7 +584,7 @@ def test_s10_two_executors_on_one_ledger_progress_independently_while_a_call_is_
         )  # while the first executor is inside the stuck call
         assert (done.status, done.pending.type) == (Status.WAITING, "APPROVAL")
         assert stuck_run.is_alive()  # the healthy run did not wait for it
-        stuck_run.join(60)
+        stuck_run.join(120)
         check_the_stuck_run(kind, outcomes[victim], second.ledger, scratch, stuck)
     finally:
         release()

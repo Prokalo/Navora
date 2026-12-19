@@ -7,6 +7,7 @@ the test that needs the real sandbox is skipped there with the reason. Branches 
 
 import dataclasses
 import hashlib
+import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -216,13 +217,38 @@ def test_s11_home_its_parents_and_the_root_are_refused_wherever_the_repository_i
     checkout.mkdir(parents=True)
     home.mkdir(parents=True)
     monkeypatch.setattr(runner, "_repository", lambda: checkout)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(runner, "_home", lambda: home)
     for refused in (home, home.parent, Path("/")):
         with pytest.raises(ValueError, match="scratch"):
             runner._checked(refused)
     fine = tmp_path / "scratch"
     fine.mkdir()
     assert runner._checked(fine) == fine.resolve()
+
+
+def test_s11_a_changed_home_variable_does_not_move_the_refused_home(
+    monkeypatch, tmp_path
+):
+    real = runner._home()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    for refused in (real, real.parent, Path("/")):
+        with pytest.raises(ValueError, match="scratch"):
+            runner._checked(refused)
+
+
+def case_insensitive(path):
+    return os.path.exists(str(path).swapcase()) and str(path).swapcase() != str(path)
+
+
+@pytest.mark.skipif(
+    not case_insensitive(Path(navora.__file__).resolve()),
+    reason="this file system is case-sensitive: a case variant is another path",
+)
+def test_s11_a_case_variant_of_home_a_parent_or_the_repository_is_refused():
+    for path in (runner._home(), runner._home().parent, repository, repository.parent):
+        with pytest.raises(ValueError, match="scratch"):
+            runner._checked(Path(str(path).swapcase()))
 
 
 def test_s11_a_scratch_that_is_a_symlink_into_the_repository_is_refused(

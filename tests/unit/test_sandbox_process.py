@@ -249,7 +249,10 @@ def test_s05_cancelling_kills_a_noncooperative_child_after_the_grace(sandbox):
     ) and gone(t.pgid)
 
 
-def test_s05_a_cooperative_child_answers_the_cancellation_itself(sandbox):
+def test_s05_a_cooperative_child_answers_the_cancellation_itself(sandbox, monkeypatch):
+    monkeypatch.setattr(
+        process, "CANCEL_GRACE", 30.0
+    )  # the answer, not the grace, is under test
     code = (
         READ
         + "sys.stdin.read()\nprint(json.dumps({'nonce': frame['nonce'], 'reply': 'stopped'}))"
@@ -260,9 +263,7 @@ def test_s05_a_cooperative_child_answers_the_cancellation_itself(sandbox):
     assert (
         run_isolated(sandbox, child(code), b"x", seconds=20, cancel=token) == b"stopped"
     )
-    assert (
-        time.monotonic() - start < 0.5 + process.CANCEL_GRACE + 1
-    )  # no kill was needed
+    assert time.monotonic() - start < 30  # no kill was needed: a kill would have raised
 
 
 def test_s08_cancel_before_start_and_no_time_never_start_a_process(

@@ -492,6 +492,10 @@ def _validate(tool: ToolDefinition) -> None:
         not tool.network_destinations,
         "Network access is disabled until isolation is verified",
     )
+    _require(
+        not (tool.mock and isinstance(tool.handler, IsolatedHandler)),
+        "An isolated handler declares a real tool, not a simulated one",
+    )
     # Real merge or deployment also requires O-28 (docs/architecture/SPEC-002-ROADMAP.md).
     _require(
         # Real controlled execution is registrable only as an IsolatedHandler (the engine admits it per dispatch).

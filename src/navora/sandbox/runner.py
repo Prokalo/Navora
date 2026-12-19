@@ -22,6 +22,7 @@ import hashlib
 import importlib
 import json
 import os
+import pwd
 import sys
 import time
 from dataclasses import dataclass
@@ -87,15 +88,36 @@ def _repository() -> Path:
     return next((p for p in package.parents if (p / ".git").exists()), package)
 
 
+def _home() -> Path:
+    """The account's home from the password database: `HOME` and `Path.home()` can be changed by a caller."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _same(a: Path, b: Path) -> bool:
+    """The same directory by identity (device and inode), so letter case and links cannot disguise it."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _chain(path: Path) -> list[Path]:
+    """`path`, its parents, and the root."""
+    return [path, *path.parents]
+
+
 def _checked(scratch: Path) -> Path:
     work = Path(os.path.realpath(scratch))
-    repository = _repository()
     if not work.is_dir():
         raise ValueError("scratch must be an existing directory")
-    if work.is_relative_to(repository) or repository.is_relative_to(work):
+    repository = _repository()
+    # Identity, not text: a case variant of a path must not slip past either check.
+    if any(_same(a, repository) for a in _chain(work)) or any(
+        _same(a, work) for a in _chain(repository)
+    ):
         raise ValueError("scratch must be outside the repository and not contain it")
     # Wherever the repository is checked out: never the home directory, one of its parents, or the root.
-    if Path(os.path.realpath(Path.home())).is_relative_to(work):
+    if any(_same(a, work) for a in _chain(_home())):
         raise ValueError(
             "scratch must not be the home directory, a parent of it, or the root"
         )

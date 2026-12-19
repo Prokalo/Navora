@@ -99,6 +99,7 @@ class Fake:
         if mode == "sleep":  # ignores the token and the deadline
             time.sleep(30)
         if mode == "cooperative":
+            open("started", "w").close()  # the parent cancels only once the child is waiting
             cancel.wait(30)
             raise ProviderCancelled("stopped by the token")
         if mode == "crash":
@@ -319,11 +320,21 @@ def test_s05_s09_cancelling_a_noncooperative_call_kills_it_and_stays_charged(
     )
 
 
-def test_s05_a_cooperative_adapter_stops_on_the_child_side_token(sandbox, scratch):
+def test_s05_a_cooperative_adapter_stops_on_the_child_side_token(
+    sandbox, scratch, monkeypatch
+):
+    monkeypatch.setattr(
+        process, "CANCEL_GRACE", 30.0
+    )  # the answer, not the grace, is under test
     token = CancelToken()
-    threading.Timer(
-        0.8, token.cancel
-    ).start()  # after the child has started and is waiting on its token
+
+    def cancel_once_waiting():
+        end = time.monotonic() + 60
+        while not (scratch / "started").exists() and time.monotonic() < end:
+            time.sleep(0.02)
+        token.cancel()
+
+    threading.Thread(target=cancel_once_waiting, daemon=True).start()
     with pytest.raises(ProviderCancelled, match="stopped by the token") as caught:
         call(adapter(sandbox, scratch, "cooperative"), cancel=token, seconds=20)
     assert caught.value.unbilled is False and not hasattr(
@@ -512,3 +523,8 @@ def test_s04_a_kwarg_string_is_scrubbed_from_provider_metadata_but_not_from_deci
     assert response.provider.request_id == "[REDACTED]" and response.final == {
         "word": secret
     }
+
+
+def test_an_empty_credential_does_not_corrupt_a_reply(sandbox, scratch):
+    response = call(adapter(sandbox, scratch, "ok", credentials={"EMPTY": ""}))
+    assert response.final["step"] == 7 and response.provider.request_id == "req-1"

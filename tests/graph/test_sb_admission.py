@@ -363,3 +363,8 @@ def test_s06_the_fixed_call_runs_the_job_through_run_isolated(monkeypatch):
     handler = Real(SANDBOX)
     assert isinstance(handler(None, {}), Done)
     assert seen == [(SANDBOX, ["child"], b"{}")]
+
+
+def test_s13_a_simulated_tool_cannot_carry_an_isolated_handler():
+    with pytest.raises(ConfigurationError):
+        ToolRegistry((replace(real_tool(Real(SANDBOX)), mock=True),))

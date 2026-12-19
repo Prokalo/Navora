@@ -74,8 +74,10 @@ class IsolatedModelAdapter:
         scratch: str | None = None,
     ):
         """`counts_input` declares that the real adapter has the optional non-billed `count_input` (003.2 section 1);
-        the child refuses to run if that is not so. Every string in `kwargs` (8 characters or more) is treated as
-        a secret like `credentials`: keep non-secret configuration in the factory, not in `kwargs`.
+        the child refuses to run if that is not so. Secrets go only in `credentials`, which are scrubbed from every
+        reply and message. `kwargs` is NON-SECRET configuration: its strings of 8 characters or more are scrubbed
+        from failures and provider metadata only (not from decision text, which may legitimately contain a
+        configured word), and shorter values and encoded forms are not scrubbed at all.
         """
         if not admits(sandbox):
             raise ValueError("an admitted sandbox is required")
@@ -153,6 +155,8 @@ class IsolatedModelAdapter:
             key=len,
             reverse=True,
         ):
+            if not value:  # an empty value would corrupt every reply
+                continue
             for form in {value, json.dumps(value)[1:-1]}:
                 text = text.replace(form, REDACTED)
         return text
