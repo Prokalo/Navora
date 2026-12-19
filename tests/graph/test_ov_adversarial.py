@@ -98,7 +98,7 @@ def test_ov10_invalid_role_output_exhausts_corrections_and_never_delivers(
     factory = Factory(tmp_path, scripts={f"{role.value}:root": [{"nope": 1}] * 6})
     held = factory.start()
     allowed = 1 + factory.runtime.policy.factory.retries.model_correction
-    assert held.status == Status.PAUSED and held.pending is None
+    assert held.status == Status.PAUSED and held.pending.type == "CANCELLATION"
     assert len(roles(factory, role)) == allowed == 3
     (failed,) = events(factory, held, "agent.failed")
     assert failed.data["result"]["error"]["code"] == "corrections_exhausted"

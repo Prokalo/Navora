@@ -831,6 +831,23 @@ def test_a_replayed_step_is_not_a_further_step(rig):
     assert len(rig.events("model.requested")) == 2
 
 
+def test_lowered_step_budget_blocks_redispatch_of_an_unfinished_step(rig):
+    def crash(_):
+        raise Crash
+
+    with pytest.raises(Crash):
+        rig.run(
+            Script(tools("get_execution_state"), crash),
+            agent_policy(execution={"max_steps": 2}),
+        )
+
+    model = Script(final())
+    result = rig.run(model, agent_policy(execution={"max_steps": 1}))
+    assert result.error.code == "config_changed"
+    assert model.requests == []
+    assert len(rig.events("model.requested")) == 2
+
+
 def other_request(rig):
     """The same specification, a different task: a second invocation in the same run."""
     return rig.request.model_copy(

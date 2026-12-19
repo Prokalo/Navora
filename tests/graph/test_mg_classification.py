@@ -93,10 +93,13 @@ def test_a_run_initializes_the_derived_level(tmp_path, score, level):
     "bad",
     [assessment(101, L3), assessment(-1, L1), assessment("50", L2)],
 )
-def test_a_malformed_assessment_exhausts_correction_and_blocks_the_run(tmp_path, bad):
+def test_a_malformed_assessment_exhausts_correction_and_offers_cancellation(
+    tmp_path, bad
+):
     factory = Factory(tmp_path, scripts={"orchestrator:root": [bad] * 3})
     outcome = factory.start()
-    assert outcome.status == Status.BLOCKED and not factory.state(outcome).specs
+    assert outcome.status == Status.PAUSED and not factory.state(outcome).specs
+    assert outcome.pending.type == "CANCELLATION"
     assert set(roles(factory, Role.ORCHESTRATOR)) == {"root"}
     assert {role for role, _ in factory.world.invocations} == {Role.ORCHESTRATOR}
     assert factory.world.performed == []

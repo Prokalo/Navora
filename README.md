@@ -114,6 +114,10 @@ Tune `retry_backoff`, `execution_control.cancellation_grace_seconds` and `execut
 a recovery verdict that an interrupted operation took no effect is trusted before the adapter is asked again) in `config/factory.yaml` and
 `soft_seconds` per timeout in `config/tools.yaml`; the defaults leave existing policy digests unchanged.
 SPEC-003.2 hardens the provider boundary, still offline ([interface contract](docs/architecture/SPEC-003.2-PROVIDER-INTERFACE.md)).
+SPEC-003.R offers an authenticated cancellation request when a model pause cannot safely resume.
+Recovery keeps ambiguous dispatches charged and shares authorization expiry between processes
+on the same host boot. See [ledger recovery](docs/architecture/SPEC-002-LEDGER-RECOVERY.md#persisted-recovery-time-in-spec-003r)
+for the host restart boundary.
 Every model dispatch, retries included, reserves its worst case (counted input plus margin, and the output cap) in the
 ledger before it is sent, and is settled afterwards; unknown usage stays charged at the reservation, never zero, and a
 crash leaves the dispatch charged and counts as one retry (repeated crashes can exhaust the retries). Adapters receive a cancel token and the time left.

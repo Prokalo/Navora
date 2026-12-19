@@ -69,12 +69,13 @@ CONTRADICTED = "Ownership evidence contradicts the infrastructure signature"
 SOFT = frozenset({Route.MODEL_CORRECTION})
 
 
-class RuntimeRetriesSpent(Exception):
-    """A diagnostic tool or model call used its runtime retries: no next round pays for it again."""
+class DiagnosisPaused(Exception):
+    """A diagnostic step stopped before a verdict could be established."""
 
-    def __init__(self, error):
+    def __init__(self, error, *, model=False):
         super().__init__(error.message)
         self.error = error
+        self.model = model
 
 
 OPERATIONS = frozenset({*COLLECTORS, "run_targeted_test"})
@@ -648,12 +649,20 @@ class DiagnosticGraph:
             diagnosis_id=UUID(state["diagnosis_id"]),
         )
 
-    def _stopped(self, state, evidence, *results) -> dict | None:
+    def _stopped(self, state, evidence, *results, model=False) -> dict | None:
         """A denial, budget stop or unknown effect ends the investigation; it is never retried."""
         for result in results:
-            if result.error is not None and route(result.error) == Route.RUNTIME_RETRY:
-                raise RuntimeRetriesSpent(result.error)
-            if result.error is not None and route(result.error) not in SOFT:
+            if result.error is None:
+                continue
+            path = route(result.error)
+            if path == Route.RUNTIME_RETRY or (
+                model
+                and (
+                    path == Route.PAUSE or result.error.code == "corrections_exhausted"
+                )
+            ):
+                raise DiagnosisPaused(result.error, model=model)
+            if path not in SOFT:
                 cause = f"Diagnosis stopped: {result.error.kind}"
                 return {
                     "report": self._conclude(
@@ -773,7 +782,7 @@ class DiagnosticGraph:
             stage=Stage.INTEGRATE,
             diagnosis_id=UUID(state["diagnosis_id"]),
         )
-        if stopped := self._stopped(state, state["evidence"], result):
+        if stopped := self._stopped(state, state["evidence"], result, model=True):
             return stopped
         hypotheses = result.output.hypotheses if result.output else ()
         state = {**state, "proposed": hypotheses}
@@ -894,7 +903,7 @@ class DiagnosticGraph:
                 stage=Stage.INTEGRATE,
                 diagnosis_id=UUID(state["diagnosis_id"]),
             )
-            if stopped := self._stopped(state, state["evidence"], review):
+            if stopped := self._stopped(state, state["evidence"], review, model=True):
                 return stopped
             if isinstance(review.output, ReviewerOutput):
                 completed = self.s.ledger.find(

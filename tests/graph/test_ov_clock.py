@@ -80,6 +80,7 @@ class Machine:
 
         monkeypatch.setattr(clock, "datetime", Host)
         monkeypatch.setattr(clock, "monotonic", lambda: self.real, raising=False)
+        monkeypatch.setattr(clock, "elapsed_ns", lambda: round(self.real * 10**9))
         monkeypatch.setattr(clock, "_latest", self.start)
         monkeypatch.setattr(clock, "_anchor", 0.0, raising=False)
 
@@ -112,9 +113,9 @@ def test_clock_drift_never_adds_up_to_a_backward_jump(monkeypatch):
     assert readings[-1] - (machine.real - machine.behind) <= clock.SLEW.total_seconds()
 
 
-def opened(tmp_path, intake):
+def opened(tmp_path, intake, *, wall_clock=clock.utc_now):
     """A running run in a ledger on the default clock, with a reviewed delivery."""
-    ledger = LegacyLedger(tmp_path / "navora.db", clock=clock.utc_now)
+    ledger = LegacyLedger(tmp_path / "navora.db", clock=wall_clock)
     run_id = intake.identity.run_id
     ledger.record(
         run_id,

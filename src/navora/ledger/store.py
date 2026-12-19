@@ -3,6 +3,7 @@
 import json
 import logging
 import sqlite3
+import subprocess
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from uuid import UUID
 
 from pydantic import UUID4, BaseModel, JsonValue, ValidationError
 
+from navora import clock as system_clock
 from navora.clock import utc_now
 from navora.contracts.agent import AgentInput, PlannerOutput
 from navora.contracts.budgets import counter_key
@@ -182,6 +184,10 @@ CREATE TABLE IF NOT EXISTS event_log (
     event TEXT NOT NULL, PRIMARY KEY(run_id, sequence)
 );
 CREATE TABLE IF NOT EXISTS evidence (ref TEXT PRIMARY KEY, content TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS clock_anchor (
+    id INTEGER PRIMARY KEY CHECK (id = 1), boot TEXT NOT NULL,
+    stamp TEXT NOT NULL, tick INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS projections (run_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projection_metadata (
     run_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, cursor INTEGER NOT NULL,
@@ -295,6 +301,47 @@ class Ledger:
                 raise IntegrityFailure("Database schema version is unsupported")
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+            if clock is utc_now:
+                self.clock = self._durable_clock(db)
+
+    @staticmethod
+    def _durable_clock(db: sqlite3.Connection) -> Clock:
+        try:
+            boot, tick = system_clock.boot_session(), system_clock.elapsed_ns()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise PersistenceFailure("Ledger clock epoch is unavailable") from error
+        row = db.execute("SELECT boot, stamp, tick FROM clock_anchor").fetchone()
+        if row is None:
+            stamp = system_clock.wall_now()
+            # A pre-upgrade process could have stamped a deadline one slew ahead.
+            if db.execute("SELECT 1 FROM event_log LIMIT 1").fetchone() is not None:
+                stamp += system_clock.SLEW
+                # A clock step could make even a later sequence older than a prior fact.
+                for (value,) in db.execute(
+                    "SELECT json_extract(event, '$.timestamp') FROM event_log "
+                    "WHERE json_valid(event)"
+                ):
+                    try:
+                        recorded = datetime.fromisoformat(value)
+                    except TypeError, ValueError:
+                        continue  # The affected run's replay handles malformed events.
+                    if recorded.tzinfo is not None and recorded > stamp:
+                        raise PersistenceFailure("Host clock is behind ledger history")
+            db.execute(
+                "INSERT OR IGNORE INTO clock_anchor VALUES (1, ?, ?, ?)",
+                (boot, stamp.isoformat(), tick),
+            )
+            row = db.execute("SELECT boot, stamp, tick FROM clock_anchor").fetchone()
+        saved_boot, saved_stamp, saved_tick = row
+        anchor = datetime.fromisoformat(saved_stamp)
+
+        def now() -> datetime:
+            elapsed = system_clock.elapsed_ns() - saved_tick
+            if saved_boot != boot or elapsed < 0:
+                raise PersistenceFailure("Ledger clock epoch changed")
+            return anchor + timedelta(microseconds=elapsed // 1000)
+
+        return now
 
     @contextmanager
     def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -446,9 +493,16 @@ class Ledger:
                 spec_id=decision.spec_id,
             )
 
-    def _invalidate_human(self, run_id: UUID, decision_id: UUID, spec_id: UUID) -> None:
+    def _invalidate_human(
+        self,
+        run_id: UUID,
+        decision_id: UUID,
+        spec_id: UUID,
+        *,
+        grant_reason: str | None = None,
+    ) -> None:
         with self._connect(write=True) as db:
-            self._append(
+            event = self._append(
                 db,
                 run_id,
                 "human.invalidated",
@@ -456,6 +510,25 @@ class Ledger:
                 HumanInvalidated(decision_id=decision_id).model_dump(mode="json"),
                 spec_id=spec_id,
             )
+            if grant_reason is None:
+                return
+            grant = self._projection(db, run_id).grants.get(str(decision_id))
+            if grant is not None and grant.revoked_at is None:
+                self._append(
+                    db,
+                    run_id,
+                    "retry.grant_changed",
+                    f"revoked:{decision_id}",
+                    {
+                        "grant": grant.model_copy(
+                            update={
+                                "revoked_at": max(event.timestamp, grant.granted_at),
+                                "revocation_reason": grant_reason,
+                            }
+                        )
+                    },
+                    spec_id=spec_id,
+                )
 
     def _request_human(
         self,
@@ -1413,7 +1486,11 @@ class Ledger:
                     or (
                         spec is not None
                         and any(
-                            grant.spec_id == scope_id and grant.usable(now)
+                            grant.spec_id == scope_id
+                            and grant.usable(now)
+                            and not self._revoked(
+                                db, run_id, grant.decision_id or grant.grant_id
+                            )
                             for grant in state.grants.values()
                         )
                     )
@@ -2045,10 +2122,29 @@ class Ledger:
             raise ValueError("Timer limits disagree with its pinned configuration")
 
     def _record_error(
-        self, run_id: UUID, key: str, data: Mapping, *, spec_id: UUID
+        self,
+        run_id: UUID,
+        key: str,
+        data: Mapping,
+        *,
+        spec_id: UUID,
+        finish_attempt: bool = False,
     ) -> LedgerEvent:
         payload = ErrorDetected.model_validate(redact(plain(data)))
         with self._connect(write=True) as db:
+            if finish_attempt:
+                self._append(
+                    db,
+                    run_id,
+                    "attempt.finished",
+                    key,
+                    {
+                        "attempt_id": key,
+                        "status": Status.FAILED,
+                        "failure_stage": "technical",
+                    },
+                    spec_id=spec_id,
+                )
             return self._append(
                 db,
                 run_id,
@@ -2396,6 +2492,8 @@ class Ledger:
             case _:
                 return
         if any(ref and self._revoked(db, run_id, ref) for ref in used):
+            if event_type == "retry.reserved":
+                raise StaleCounter("The retry grant was revoked")
             raise TransitionRejected("The authorization expired or was revoked")
 
     def _append(

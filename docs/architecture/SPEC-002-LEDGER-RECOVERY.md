@@ -3,6 +3,23 @@
 Applies to any `navora.db` written by commit `9be70cb` or earlier. Tested by
 `tests/graph/test_legacy_recovery.py` against a database written by that commit.
 
+## Persisted recovery time in SPEC-003.R
+
+The SQLite database stores one UTC anchor and its boot-scoped elapsed-clock
+reading. Processes on the same macOS or Linux host use that anchor for expiry
+and recovery, including after a process restart or host suspend. Wall-clock
+adjustments after initialization leave elapsed authorization time unchanged.
+The first open of an existing ledger allows for its previous clock's maximum
+one-second lead and rejects a wall reading further behind recorded history.
+This catches a rollback past a recorded event. Legacy ledgers provide no
+elapsed-clock evidence for time that passed between their last event and the
+first open. The anchor leaves the event log and its hashes intact.
+
+Time-dependent operations fail with `PersistenceFailure` if the boot epoch
+changes or cannot be verified. Recovery spans process restarts within the same
+host boot. Reopening timed authorizations after a host reboot or transfer to
+another host requires a separately designed reconciliation procedure.
+
 ## Symptoms
 
 Opening an old run raises one of:
@@ -506,14 +523,9 @@ or database write access; no route from agent output, tool results, replies or c
 
 ## Clock steps, revocations and lost retry reservations (SPEC-002.10)
 
-The timers fail closed when the wall clock reads earlier than a recorded time, and NTP and VM clock sync do
-that by milliseconds. While the host is behind by less than one second, the default ledger and runtime clock
-keeps advancing at the monotonic rate (less 500 ppm, so the lead is given back). It never reads earlier than
-the host, and no expiry or deadline is postponed within a process. A larger jump is reported as it is and
-holds the run; no operator action lifts that hold yet. An injected clock is used as given.
-
-Across processes the lead is not shared: a stamp written while the clock was ahead lasts at most one second
-longer for a process reading the raw host, and a restart inside that lead holds the run.
+Before SPEC-003.R, the default clock smoothed short backward steps within one process. Another process
+could see up to one second of extra authorization lifetime. The [persisted clock anchor](#persisted-recovery-time-in-spec-003r)
+now governs ledger time shared by runtime processes. An explicitly injected test clock is used as given.
 
 A revocation is read from the recorded `human.invalidated` fact, not from the expiry time, so an earlier
 clock reading cannot revive it. No new write may spend a revoked decision. History replays unchanged.

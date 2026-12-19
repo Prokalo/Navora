@@ -1,0 +1,158 @@
+"""SPEC-003.R model ownership and interrupted dispatch recovery."""
+
+from concurrent.futures import ThreadPoolExecutor
+from multiprocessing import get_context
+from threading import Event
+
+import pytest
+from helpers import initialize_root  # noqa: F401
+from test_agent_graph import final
+from test_int_agent_retry import Crash, Rig
+from test_mr_cancellation import timed
+from test_mr_dispatch import (
+    Blocking,
+    Provider,
+    crash_once,
+    graph_for,
+    live,
+    other_request,
+    rig_run,
+    settlements,
+    totals,
+)
+
+from navora.contracts.model import ChargeBasis, DispatchOutcome
+from navora.contracts.state import Status
+
+
+@pytest.fixture
+def rig(ledger, run_id, intake, tmp_path):
+    return Rig(ledger, run_id, intake, tmp_path)
+
+
+def send_and_wait(rig, ready):
+    def after_send(_):
+        ready.set()
+        Event().wait(30)
+
+    rig.run(Provider(final(), on_call=after_send), live())
+
+
+def test_a_second_driver_cannot_sweep_an_active_dispatch(rig):
+    policy, owner, contender = live(), Blocking(final()), Provider(final())
+    with ThreadPoolExecutor() as executor:
+        active = executor.submit(rig.run, owner, policy)
+        try:
+            assert owner.entered.wait(10)
+            head = rig.ledger.head(rig.run_id)
+            refused = rig.run(contender, policy)
+            assert refused.error.code == "invocation_busy"
+            assert contender.requests == []
+            assert rig.ledger.head(rig.run_id) == head
+        finally:
+            owner.release.set()
+        assert active.result(timeout=10).status == Status.COMPLETED
+
+    peer = rig.run(contender, policy)
+    assert peer.status == Status.COMPLETED
+    assert contender.requests == [] and len(owner.requests) == 1
+    (settlement,) = settlements(rig)
+    assert settlement.outcome == DispatchOutcome.RESPONDED
+
+
+def test_process_death_releases_ownership_but_not_the_charge(rig):
+    ctx = get_context("spawn")
+    ready = ctx.Event()
+    owner = ctx.Process(target=send_and_wait, args=(rig, ready))
+    owner.start()
+    contender, sibling = Provider(final()), Provider(final())
+    policy = live()
+    try:
+        assert ready.wait(15)
+        (reservation,) = rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)
+        assert rig.run(contender, policy).error.code == "invocation_busy"
+        assert not contender.requests
+        assert (
+            graph_for(rig, sibling, policy).run(other_request(rig)).status
+            == Status.COMPLETED
+        )
+        # An unrelated execution's settlement cannot touch the dead owner's reservation.
+        assert rig.ledger.unsettled_dispatches(rig.run_id, rig.operation) == (
+            reservation,
+        )
+    finally:
+        owner.kill()
+        owner.join(10)
+    assert not owner.is_alive()
+
+    for _ in range(2):
+        result = rig.run(contender, policy)
+        assert result.status == Status.COMPLETED, result.error
+    assert len(contender.requests) == 1
+    _, abandoned, recovered = settlements(rig)
+    assert abandoned.outcome == DispatchOutcome.ABANDONED
+    assert abandoned.usage == reservation.worst_case
+    assert recovered.outcome == DispatchOutcome.RESPONDED
+
+
+def test_changed_request_cannot_settle_another_invocations_dispatch(rig, monkeypatch):
+    crash_once(monkeypatch, rig, "reserve_model_call", after=True)
+    policy = live()
+    model = Provider(final())
+    with pytest.raises(Crash):
+        rig.run(model, policy)
+    changed = rig.request.model_copy(
+        update={
+            "payload": rig.request.payload.model_copy(
+                update={"step_specification": "Different task input"}
+            )
+        }
+    )
+
+    result = graph_for(rig, model, policy).run(changed)
+
+    assert result.error.code == "binding_mismatch"
+    assert model.requests == [] and settlements(rig) == []
+    assert len(rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)) == 1
+
+
+@pytest.mark.parametrize("stop_fact", ["control.requested", "control.quarantined"])
+def test_crash_during_containment_keeps_dispatch_held_and_charged(
+    rig, monkeypatch, stop_fact
+):
+    release, returned = Event(), Event()
+
+    def blocking_call(_):
+        rig.clock.now += 5
+        assert release.wait(10)
+        returned.set()
+
+    policy = timed(hard=100, model=3)
+    owner = Provider(final(), on_call=blocking_call)
+    contender = Provider(final())
+    crash_once(
+        monkeypatch,
+        rig,
+        "_record_control",
+        after=True,
+        when=lambda _, kind, __, data: kind == stop_fact
+        and data["scope"] == f"{rig.identity.execution_id}:{rig.operation}:1",
+    )
+    try:
+        with pytest.raises(Crash):
+            rig_run(rig, owner, policy)
+        (reserved,) = rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)
+        for _ in range(2):
+            result = rig_run(rig, contender, policy)
+            assert result.error.code == "quarantined"
+        assert contender.requests == [] and len(owner.requests) == 1
+        (settlement,) = settlements(rig)
+        assert settlement.outcome == DispatchOutcome.ABANDONED
+        assert settlement.basis == ChargeBasis.RESERVED
+        assert settlement.usage == reserved.worst_case
+        assert rig.ledger.unsettled_dispatches(rig.run_id, rig.operation) == ()
+        before = rig.ledger.head(rig.run_id), totals(rig)
+    finally:
+        release.set()
+    assert returned.wait(10)
+    assert (rig.ledger.head(rig.run_id), totals(rig)) == before

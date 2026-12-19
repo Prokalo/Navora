@@ -61,7 +61,7 @@ from navora.contracts.state import (
     Status,
 )
 from navora.graph.channels import MasterGraphState, validate_channels
-from navora.graph.diagnostic import DiagnosticGraph, RuntimeRetriesSpent, cite
+from navora.graph.diagnostic import DiagnosisPaused, DiagnosticGraph, cite
 from navora.graph.evidence_index import LedgerEvidenceIndex
 from navora.graph.handoffs import FailureIntent, accept_spec_result
 from navora.graph.recovery import unsettled
@@ -267,11 +267,19 @@ class MasterGraph:
             )
         if result.error:
             # RE09 and EC: a spent runtime budget, a quarantine or a controlled stop pauses, never blocks.
-            spent = route(result.error) in {Route.RUNTIME_RETRY, Route.PAUSE}
+            spent = (
+                route(result.error)
+                in {
+                    Route.RUNTIME_RETRY,
+                    Route.PAUSE,
+                }
+                or result.error.code == "corrections_exhausted"
+            )
             return self._halted(
                 f"assessment failed: {result.error.kind}",
                 Status.PAUSED if spent else Status.BLOCKED,
                 result.error if spent else None,
+                model_pause=spent,
             )
         try:
             level = classify(result.output)
@@ -431,7 +439,9 @@ class MasterGraph:
         if outcome.kind not in {"needs_input", "exhausted"}:
             return {
                 **self._halted(
-                    outcome.reason or f"unknown outcome: {outcome.kind}", Status.PAUSED
+                    outcome.reason or f"unknown outcome: {outcome.kind}",
+                    Status.PAUSED,
+                    model_pause=outcome.model_pause,
                 ),
                 "gate": {"spec_id": str(spec_id)},
             }
@@ -556,7 +566,9 @@ class MasterGraph:
             return self._halted(
                 f"{activity} failed: {result.error.kind}",
                 Status.BLOCKED if blocked else Status.PAUSED,
-                result.error if outcome == Route.RUNTIME_RETRY else None,
+                result.error if outcome in {Route.RUNTIME_RETRY, Route.PAUSE} else None,
+                model_pause=outcome == Route.PAUSE
+                or result.error.code == "corrections_exhausted",
             )
         return self._stopped(
             root,
@@ -1359,12 +1371,13 @@ class MasterGraph:
                 request=request,
                 index=LedgerEvidenceIndex(self.s.ledger, run_id),
             )
-        except (
-            RuntimeRetriesSpent
-        ) as spent:  # RE09: pause, not another diagnostic round
-            return self._halted(
+        except DiagnosisPaused as spent:
+            update = self._halted(
                 f"diagnosis failed: {spent.error.kind}", Status.PAUSED, spent.error
             )
+            if spent.model:
+                update["failure"]["model_pause"] = True
+            return update
         known = frozenset(self.s.state(run_id).spec(root).child_spec_ids)
         recorded_report = self.s.state(run_id).diagnoses.get(str(request.diagnosis_id))
         if not self._answers(request, report, known) or (
@@ -2010,11 +2023,20 @@ class MasterGraph:
                 "input": DecisionType.INPUT,
                 "runtime": DecisionType.RUNTIME_RECOVERY,
                 "quarantine": DecisionType.QUARANTINE_RELEASE,
+                "cancel": DecisionType.CANCELLATION,
             }.get(gate["kind"], DecisionType.INTERVENTION),
             action=(
                 self.s.ledger.quarantine_release_action(run_id, gate["operation_id"])
                 if gate["kind"] == "quarantine"
-                else f"resume:{gate['round_key']}" if recovery else gate["kind"]
+                else (
+                    f"resume:{gate['round_key']}"
+                    if recovery
+                    else (
+                        f"cancel:{gate['round_key']}"
+                        if gate["kind"] == "cancel"
+                        else gate["kind"]
+                    )
+                )
             ),
             reason=gate["reason"],
         )
@@ -2022,6 +2044,8 @@ class MasterGraph:
             return {"next": "human"}
         if decision.selected_action == Action.CANCEL:
             return self._cancel(run_id, spec_id, str(decision.decision_id))
+        if gate["kind"] == "cancel":
+            raise IntegrityFailure("A cancellation request cannot resume execution")
         if recovery:
             return self._recovered(run_id, state, gate, decision)
         if asking:
@@ -2261,6 +2285,7 @@ class MasterGraph:
         error: ExecutionError | None = None,
         *,
         escalate: ErrorCategory | None = None,
+        model_pause: bool = False,
     ) -> dict:
         """`escalate` names a category the halt already recorded itself: it only marks the intent record."""
         typed = (
@@ -2283,6 +2308,7 @@ class MasterGraph:
                 "reason": reason,
                 "status": status.value,
                 **typed,
+                **({"model_pause": True} if model_pause else {}),
                 **({"escalate": escalate.value} if escalate else {}),
             },
         }
@@ -2393,16 +2419,16 @@ class MasterGraph:
     @staticmethod
     def _offer(failure: dict, unverified: bool) -> tuple[str, str] | None:
         """A technical pause a human may resume, and the node to re-enter. Else it stays halted."""
-        node = RESUMABLE.get(failure.get("node", ""))
-        if (
-            node is None
-            or failure["status"] != Status.PAUSED.value
-            or "escalate" in failure
-        ):
+        step = failure.get("node", "")
+        if failure["status"] != Status.PAUSED.value or "escalate" in failure:
             return None
+        cancel = ("cancel", step) if failure.get("model_pause") else None
+        node = RESUMABLE.get(step)
+        if node is None:
+            return cancel
         if failure.get("code") == "quarantined":
             # An agent's stuck model call names no operation that could be shown stopped.
-            return ("quarantine", node) if "operation_id" in failure else None
+            return ("quarantine", node) if "operation_id" in failure else cancel
         resumable = {ErrorCategory.TRANSIENT_FAILURE.value}
         if failure["node"] not in AGENT_STEPS:
             resumable |= {
@@ -2411,4 +2437,4 @@ class MasterGraph:
             }
             if unverified:  # re-entry waits until the adapter says what happened
                 resumable.add(ErrorCategory.UNCERTAIN_SIDE_EFFECT.value)
-        return ("runtime", node) if failure.get("category") in resumable else None
+        return ("runtime", node) if failure.get("category") in resumable else cancel

@@ -58,7 +58,7 @@ def test_a_nested_l3_child_is_rejected_by_correction_then_fails_closed(tmp_path)
     nested = planner_output([child("a", level="L3")])
     factory = l3(tmp_path, {"planner:root": [nested] * 3})
     outcome = factory.start()
-    assert outcome.status == Status.PAUSED and outcome.pending is None
+    assert outcome.status == Status.PAUSED and outcome.pending.type == "CANCELLATION"
     assert len(factory.state(outcome).specs) == 1 and factory.world.performed == []
     assert roles(factory, Role.PLANNER, "root") == ["root"] * 3  # two corrections
 

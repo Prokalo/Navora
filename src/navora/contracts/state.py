@@ -260,6 +260,7 @@ class DecisionType(StrEnum):
     INPUT = "INPUT"
     RUNTIME_RECOVERY = "RUNTIME_RECOVERY"
     QUARANTINE_RELEASE = "QUARANTINE_RELEASE"
+    CANCELLATION = "CANCELLATION"
 
 
 class DecisionStatus(StrEnum):
@@ -286,6 +287,7 @@ DECISION_ACTIONS = {
     DecisionType.INPUT: frozenset({Action.CLARIFY}),
     DecisionType.RUNTIME_RECOVERY: frozenset({Action.RESUME}),
     DecisionType.QUARANTINE_RELEASE: frozenset({Action.RELEASE_QUARANTINE}),
+    DecisionType.CANCELLATION: frozenset({Action.CANCEL}),
 }
 # Offered only while cancelling is legal. The required sets above never change, so old
 # decisions still replay.
