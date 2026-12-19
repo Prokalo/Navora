@@ -3,6 +3,7 @@
 import json
 import logging
 import sqlite3
+import subprocess
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from uuid import UUID
 
 from pydantic import UUID4, BaseModel, JsonValue, ValidationError
 
+from navora import clock as system_clock
 from navora.clock import utc_now
 from navora.contracts.agent import AgentInput, PlannerOutput
 from navora.contracts.budgets import counter_key
@@ -182,6 +184,10 @@ CREATE TABLE IF NOT EXISTS event_log (
     event TEXT NOT NULL, PRIMARY KEY(run_id, sequence)
 );
 CREATE TABLE IF NOT EXISTS evidence (ref TEXT PRIMARY KEY, content TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS clock_anchor (
+    id INTEGER PRIMARY KEY CHECK (id = 1), boot TEXT NOT NULL,
+    stamp TEXT NOT NULL, tick INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS projections (run_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projection_metadata (
     run_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, cursor INTEGER NOT NULL,
@@ -295,6 +301,47 @@ class Ledger:
                 raise IntegrityFailure("Database schema version is unsupported")
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+            if clock is utc_now:
+                self.clock = self._durable_clock(db)
+
+    @staticmethod
+    def _durable_clock(db: sqlite3.Connection) -> Clock:
+        try:
+            boot, tick = system_clock.boot_session(), system_clock.elapsed_ns()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise PersistenceFailure("Ledger clock epoch is unavailable") from error
+        row = db.execute("SELECT boot, stamp, tick FROM clock_anchor").fetchone()
+        if row is None:
+            stamp = system_clock.wall_now()
+            # A pre-upgrade process could have stamped a deadline one slew ahead.
+            if db.execute("SELECT 1 FROM event_log LIMIT 1").fetchone() is not None:
+                stamp += system_clock.SLEW
+                # A clock step could make even a later sequence older than a prior fact.
+                for (value,) in db.execute(
+                    "SELECT json_extract(event, '$.timestamp') FROM event_log "
+                    "WHERE json_valid(event)"
+                ):
+                    try:
+                        recorded = datetime.fromisoformat(value)
+                    except TypeError, ValueError:
+                        continue  # The affected run's replay handles malformed events.
+                    if recorded.tzinfo is not None and recorded > stamp:
+                        raise PersistenceFailure("Host clock is behind ledger history")
+            db.execute(
+                "INSERT OR IGNORE INTO clock_anchor VALUES (1, ?, ?, ?)",
+                (boot, stamp.isoformat(), tick),
+            )
+            row = db.execute("SELECT boot, stamp, tick FROM clock_anchor").fetchone()
+        saved_boot, saved_stamp, saved_tick = row
+        anchor = datetime.fromisoformat(saved_stamp)
+
+        def now() -> datetime:
+            elapsed = system_clock.elapsed_ns() - saved_tick
+            if saved_boot != boot or elapsed < 0:
+                raise PersistenceFailure("Ledger clock epoch changed")
+            return anchor + timedelta(microseconds=elapsed // 1000)
+
+        return now
 
     @contextmanager
     def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:

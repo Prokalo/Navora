@@ -3,6 +3,23 @@
 Applies to any `navora.db` written by commit `9be70cb` or earlier. Tested by
 `tests/graph/test_legacy_recovery.py` against a database written by that commit.
 
+## Persisted recovery time in SPEC-003.R
+
+The SQLite database stores one UTC anchor and its boot-scoped elapsed-clock
+reading. Processes on the same macOS or Linux host use that anchor for expiry
+and recovery, including after a process restart or host suspend. Wall-clock
+adjustments after initialization leave elapsed authorization time unchanged.
+The first open of an existing ledger allows for its previous clock's maximum
+one-second lead and rejects a wall reading further behind recorded history.
+This catches a rollback past a recorded event. Legacy ledgers provide no
+elapsed-clock evidence for time that passed between their last event and the
+first open. The anchor leaves the event log and its hashes intact.
+
+Time-dependent operations fail with `PersistenceFailure` if the boot epoch
+changes or cannot be verified. Recovery spans process restarts within the same
+host boot. Reopening timed authorizations after a host reboot or transfer to
+another host requires a separately designed reconciliation procedure.
+
 ## Symptoms
 
 Opening an old run raises one of:
