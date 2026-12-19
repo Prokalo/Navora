@@ -970,6 +970,7 @@ def _human_requested(state, event, data):
             DecisionType.INPUT,
             DecisionType.RUNTIME_RECOVERY,
             DecisionType.CANCELLATION,
+            DecisionType.QUARANTINE_RELEASE,
         }
         and not state.specs
         and state.run is not None
@@ -1040,6 +1041,7 @@ def _notification_outcome(state, event, data):
     "model.failed",
     "model.reserved",
     "model.settled",
+    "model.termination_observed",
     "graph.checkpoint_prepared",
     "graph.checkpoint_linked",
     "human.rejected",

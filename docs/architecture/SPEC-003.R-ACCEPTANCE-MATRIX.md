@@ -35,7 +35,7 @@ Close the required model-pause recovery and cross-process clock obligations (O40
 
 ## Handoff to integration
 
-O40 and O41 are required Phase 03 obligations. Model-pause cancellation uses the existing authenticated human reply flow and a new decision type that offers only `CANCEL`. A cancelled run keeps its charges, retry counters and interruption evidence. A valid existing runtime RESUME remains subject to the pinned task-wide budgets. Process restarts use the same persisted time source for expiry. The runtime fails closed after a host reboot or database transfer across hosts.
+O40 and O41 are required Phase 03 obligations. Model-pause cancellation uses the existing authenticated human reply flow. A cancelled run keeps its charges, retry counters and interruption evidence. A valid existing runtime RESUME remains subject to the pinned task-wide budgets. Process restarts use the same persisted time source for expiry. A changed boot epoch atomically anchors time past recorded history and retires earlier timed authority. Historical events and charges remain intact.
 
 ## Evidence and closeout
 
@@ -59,9 +59,16 @@ O40 and O41 are required Phase 03 obligations. Model-pause cancellation uses the
 
 ### Integration requirements
 
-- R04 and the combined part of R11 require real 003.4 worker termination evidence at the Runtime entry point. The current 003.4 adapter attaches local termination evidence to an exception. The combined supervisor must bind that evidence to the durable run, execution, operation and dispatch before the result can be discarded by the outer watchdog. Process-owner death tests on this branch prove lock release and conservative settlement. Local worker termination alone cannot prove the provider accepted nothing.
-- Startup recovery still drives unfinished runs sequentially. A noncooperative adapter performing input counting can block that driver on the 003.2 baseline. Cross-run progress with actual 003.4 supervision requires a combined test.
+- R04 and the combined part of R11 require 003.4 to emit `model.termination_observed` through the supervisor. The event cites a committed reservation and binds one final local report to its run, execution, operation and dispatch. It makes no billing claim. An unconfirmed final report keeps the dispatch held and permits cancellation.
+- A lost model dispatch under containment settles conservatively without sending or reserving another retry. A human release of the exact quarantine requires confirmed local termination. An eligible next send uses the same operation, a new dispatch ordinal and one runtime retry. Pinned deadlines and spend ceilings continue to apply. The frozen SPEC-003.2 wording amendment awaits owner approval.
+- Startup recovery drives independent runs with a bounded pool. Model input counting shares the call watchdog and completes before creating a billed inference reservation. The local thread supervisor bounds the wait and quarantines a noncooperative count. Hard termination and combined startup progress remain 003.4 acceptance tests.
 - The current 003.4 isolation wrapper exposes `complete`. Combined 003.3/003.4 wiring must decide how to carry provider token counting through the same deadline and cancellation boundary before relying on provider counts for reservations.
 - The current 003.4 parent rework changes and this branch's `SpecGraph` changes touch different functions. Keep 003.4's decomposition context when combining them.
 - When integrating 003.5's stronger redaction, verify stored checkpoint references using its historical path. Validate historical invocation input references consistently in both agent startup and reservation recovery. A new redaction policy can change the digest of the original request, even when the request itself is identical. Exercise a pre-003.5 invocation with an outstanding reservation and newly redacted input in combined acceptance.
 - Independent review covered checkpoint transactions, grant revocation, clock migration and dispatch ownership. Review also identified the need to renew the cancellation request during unresolved reconciliation and support historical closed-halt checkpoints.
+
+### Merger gate round 2
+
+- `test_rr_clock.py` exercises a changed boot with creation, resume, cancellation, rejection of earlier authority, fresh approval, replay, conservative settlement, rollback during reanchor, and two processes racing to reopen.
+- `test_rr_dispatch_ownership.py` covers repeated held restarts, successful release, exhausted retries, contention and supervised input counting. `test_rr_worker_recovery.py` drives the authenticated release through Runtime and exercises independent startup progress. `test_ry_settle_recovery.py` verifies that a prior-boot no-effect receipt cannot alone authorize redispatch.
+- PR #35 is the dependency for historical invocation digests and checkpoint verification. On the integrated baseline, verify that a pre-003.5 interrupted reservation settles exactly once using the historical digest. This branch keeps the atomic checkpoint transaction and typed persistence errors.

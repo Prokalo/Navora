@@ -73,6 +73,7 @@ class SpecOutcome(Record):
     round_key: str | None = None
     reason: str | None = None
     model_pause: bool = False
+    model_hold: ExecutionError | None = None
     route: Route | None = (
         None  # SG08: the `execution.route` a failure took, when it has one
     )
@@ -637,6 +638,12 @@ class SpecGraph:
         operation, which the engine reconciles), and a closed technical halt otherwise.
         """
         path, attempt_id = route(error), state["attempt_id"]
+        if model and error.code == "quarantined" and error.operation_id is not None:
+            return {
+                "outcome": SpecOutcome(
+                    kind="halted", attempt_id=attempt_id, model_hold=error
+                )
+            }
         if path == Route.CLARIFY:
             outcome = SpecOutcome(
                 kind="needs_input",

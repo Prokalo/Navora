@@ -3,6 +3,7 @@
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID
@@ -301,7 +302,11 @@ class Runtime:
         assert state.run is not None
         if snapshot.interrupts and state.run.status not in TERMINAL:
             pending = PendingDecision.model_validate(snapshot.interrupts[0].value)
-            if pending.type == DecisionType.CANCELLATION:
+            gate = snapshot.values.get("gate", {})
+            if pending.type == DecisionType.CANCELLATION or (
+                pending.type == DecisionType.QUARANTINE_RELEASE
+                and gate.get("model_pause")
+            ):
                 pending = None  # Recovery can renew this gate outside the graph.
         if pending is None and state.run.status in {
             Status.PAUSED,
@@ -407,9 +412,18 @@ class Runtime:
         state = services.state(run_id)
         assert state.run is not None
         root = state.run.root_spec_id
+        kind = "cancel"
+        decision_type = DecisionType.CANCELLATION
+        operation = None
         if snapshot.next == ("human",) and unresolved:
             gate = snapshot.values.get("gate", {})
-            if gate.get("kind") != "cancel" or gate.get("spec_id") != str(root):
+            if gate.get("spec_id") != str(root):
+                return None
+            if gate.get("kind") == "quarantine" and gate.get("model_pause"):
+                kind = "quarantine"
+                decision_type = DecisionType.QUARANTINE_RELEASE
+                operation = gate["operation_id"]
+            elif gate.get("kind") != "cancel":
                 return None
             halt_key, reason = gate["round_key"], gate["reason"]
         elif not snapshot.next and not snapshot.interrupts:
@@ -465,9 +479,13 @@ class Runtime:
         decision = services.gate.request(
             run_id,
             root,
-            f"cancel:{halt_key}:{root}",
-            decision_type=DecisionType.CANCELLATION,
-            action=f"cancel:{halt_key}",
+            f"{kind}:{halt_key}:{root}",
+            decision_type=decision_type,
+            action=(
+                self.ledger.quarantine_release_action(run_id, operation)
+                if operation is not None
+                else f"cancel:{halt_key}"
+            ),
             reason=reason,
         )
         if decision.status == DecisionStatus.PENDING:
@@ -481,6 +499,8 @@ class Runtime:
                     reason=decision.reason,
                 ),
             )
+        if decision.selected_action != Action.CANCEL:
+            return None
         services.gate.consume(run_id, decision.decision_id)
         services.cancel_run(run_id, decision.decision_id)
         return self.outcome(run_id)
@@ -616,22 +636,27 @@ class Runtime:
             return self._resume(reply.run_id)
 
     def recover(self) -> tuple[RunOutcome, ...]:
-        """Startup: reconcile every unfinished run. One that cannot recover is reported, not fatal (T15)."""
-        outcomes = []
-        for run_id in self.ledger.run_ids():
-            try:
-                state = self.ledger.state(run_id)
-                # A finished run can still owe the verification of a dispatched effect.
-                if (
-                    state.run is None
-                    or state.run.status not in TERMINAL
-                    or any(map(unsettled, state.operations.values()))
-                ):
-                    outcomes.append(self.resume(run_id))
-            # A failed resume is isolated to this run.
-            except Exception as failure:  # noqa: BLE001
-                outcomes.append(self._unrecovered(run_id, failure))
-        return tuple(outcomes)
+        """Recover independent runs concurrently, retaining the ledger's result order."""
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            return tuple(
+                outcome
+                for outcome in workers.map(self._recover_run, self.ledger.run_ids())
+                if outcome is not None
+            )
+
+    def _recover_run(self, run_id: UUID) -> RunOutcome | None:
+        try:
+            state = self.ledger.state(run_id)
+            # A finished run can still owe the verification of a dispatched effect.
+            if (
+                state.run is None
+                or state.run.status not in TERMINAL
+                or any(map(unsettled, state.operations.values()))
+            ):
+                return self.resume(run_id)
+        except Exception as failure:  # noqa: BLE001
+            return self._unrecovered(run_id, failure)
+        return None
 
     @staticmethod
     def _unrecovered(run_id: UUID, failure: Exception) -> RunOutcome:

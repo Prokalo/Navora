@@ -436,6 +436,13 @@ class MasterGraph:
 
     def _stopped(self, spec_id: UUID, outcome: SpecOutcome, resume: str) -> dict:
         """Route an unvalidated specification outcome. An unknown outcome is never retried."""
+        if outcome.model_hold is not None:
+            return self._halted(
+                outcome.model_hold.message,
+                Status.PAUSED,
+                outcome.model_hold,
+                model_pause=True,
+            )
         if outcome.kind not in {"needs_input", "exhausted"}:
             return {
                 **self._halted(
@@ -701,6 +708,8 @@ class MasterGraph:
                     continue
             outcome = self._run_spec(run_id, child.spec_id, state)
             if outcome.kind != "validated":
+                if outcome.model_hold is not None:
+                    return self._stopped(child.spec_id, outcome, "children")
                 if outcome.route in {
                     Route.DENY,
                     Route.BLOCK,
@@ -1677,7 +1686,9 @@ class MasterGraph:
             }
         return {"next": "approval"}
 
-    def _await(self, run_id: UUID, spec_id: UUID, key: str, **request):
+    def _await(
+        self, run_id: UUID, spec_id: UUID, key: str, *, defer_lift=False, **request
+    ):
         """Return the recorded decision, or pause. The resume value itself is never trusted."""
         decision = self.s.gate.request(run_id, spec_id, key, park_run=True, **request)
         if decision.status == DecisionStatus.PENDING:
@@ -1695,9 +1706,7 @@ class MasterGraph:
         consumed = self.s.gate.consume(
             run_id, decision.decision_id
         )  # spend, then continue
-        if (
-            decision.selected_action != Action.CANCEL
-        ):  # a cancel ends the pause, it lifts none
+        if not defer_lift and decision.selected_action != Action.CANCEL:
             self.s.run_status(
                 run_id,
                 Status.RUNNING,
@@ -2012,6 +2021,7 @@ class MasterGraph:
         spec_id = UUID(gate["spec_id"])
         asking = gate["kind"] == "input"
         recovery = gate["kind"] in {"runtime", "quarantine"}
+        model_release = gate["kind"] == "quarantine" and bool(gate.get("model_pause"))
         # A question asked again after an answer is a new request, not the answered one.
         answered = len(state.get("clarifications", {}).get(str(spec_id), ()))
         decision = self._await(
@@ -2019,6 +2029,7 @@ class MasterGraph:
             spec_id,
             f"{gate['kind']}:{gate['round_key']}:{spec_id}"
             + (f":{answered}" if asking and answered else ""),
+            defer_lift=model_release,
             decision_type={
                 "input": DecisionType.INPUT,
                 "runtime": DecisionType.RUNTIME_RECOVERY,
@@ -2126,6 +2137,7 @@ class MasterGraph:
                 else ErrorCategory.TRANSIENT_FAILURE  # resumable at every node
             ).value,
             **({"code": "quarantined"} if quarantined else {}),
+            **({"model_pause": True} if gate.get("model_pause") else {}),
             **(
                 {"operation_id": gate["operation_id"]} if "operation_id" in gate else {}
             ),
@@ -2146,6 +2158,31 @@ class MasterGraph:
     ) -> dict:
         """RESUME or RELEASE_QUARANTINE: settle what is unsettled, then one new logical operation."""
         spec_id = UUID(gate["spec_id"])
+        if gate.get("model_pause") and gate["kind"] == "quarantine":
+            if not self.s.ledger._release_model_quarantine(
+                run_id, UUID(gate["operation_id"]), decision.decision_id
+            ):
+                return self._again(
+                    gate,
+                    "quarantine release denied: local model termination is unverified",
+                )
+            self.s.run_status(
+                run_id,
+                Status.RUNNING,
+                f"answered:{decision.decision_id}",
+                cause=Cause.DECISION_RESOLVED,
+                lift=str(decision.decision_id),
+            )
+            if str(spec_id) in self.s.state(run_id).specs:
+                self.s.move(
+                    run_id,
+                    spec_id,
+                    f"recovered:{decision.decision_id}",
+                    status=Status.RUNNING,
+                    cause=Cause.DECISION_RESOLVED,
+                    lift=str(decision.decision_id),
+                )
+            return {"next": gate["resume"]}
         if (
             gate["kind"] == "quarantine"
             # Already released since it was last quarantined: only its effects remain.
@@ -2408,6 +2445,7 @@ class MasterGraph:
                 "resume": node,
                 "node": failure["node"],
                 "reason": failure["reason"],
+                **({"model_pause": True} if failure.get("model_pause") else {}),
                 **(
                     {"operation_id": failure["operation_id"]}
                     if "operation_id" in failure
@@ -2424,6 +2462,12 @@ class MasterGraph:
             return None
         cancel = ("cancel", step) if failure.get("model_pause") else None
         node = RESUMABLE.get(step)
+        if (
+            cancel
+            and failure.get("code") == "quarantined"
+            and failure.get("operation_id")
+        ):
+            return "quarantine", node or step
         if node is None:
             return cancel
         if failure.get("code") == "quarantined":

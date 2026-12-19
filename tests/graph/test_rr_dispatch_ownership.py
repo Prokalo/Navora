@@ -20,9 +20,14 @@ from test_mr_dispatch import (
     settlements,
     totals,
 )
+from tool_harness import policy as approval_policy
 
+from navora.contracts.execution import BudgetKind, Route, route
 from navora.contracts.model import ChargeBasis, DispatchOutcome
-from navora.contracts.state import Status
+from navora.contracts.state import Action, DecisionType, Status
+from navora.graph.agent import AgentGraph
+from navora.human import HumanGate, HumanReply, MockTelegram, Notifier
+from navora.tools.engine import clear_controls
 
 
 @pytest.fixture
@@ -47,6 +52,9 @@ def test_a_second_driver_cannot_sweep_an_active_dispatch(rig):
             head = rig.ledger.head(rig.run_id)
             refused = rig.run(contender, policy)
             assert refused.error.code == "invocation_busy"
+            assert (
+                refused.status == Status.PAUSED and route(refused.error) == Route.PAUSE
+            )
             assert contender.requests == []
             assert rig.ledger.head(rig.run_id) == head
         finally:
@@ -117,8 +125,9 @@ def test_changed_request_cannot_settle_another_invocations_dispatch(rig, monkeyp
 
 
 @pytest.mark.parametrize("stop_fact", ["control.requested", "control.quarantined"])
+@pytest.mark.parametrize("retry_budget", [0, 1])
 def test_crash_during_containment_keeps_dispatch_held_and_charged(
-    rig, monkeypatch, stop_fact
+    rig, monkeypatch, stop_fact, retry_budget
 ):
     release, returned = Event(), Event()
 
@@ -127,7 +136,7 @@ def test_crash_during_containment_keeps_dispatch_held_and_charged(
         assert release.wait(10)
         returned.set()
 
-    policy = timed(hard=100, model=3)
+    policy = timed(hard=100, model=3, runtime=retry_budget)
     owner = Provider(final(), on_call=blocking_call)
     contender = Provider(final())
     crash_once(
@@ -142,10 +151,23 @@ def test_crash_during_containment_keeps_dispatch_held_and_charged(
         with pytest.raises(Crash):
             rig_run(rig, owner, policy)
         (reserved,) = rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)
-        for _ in range(2):
-            result = rig_run(rig, contender, policy)
-            assert result.error.code == "quarantined"
+        with monkeypatch.context() as held:
+            held.setattr(
+                AgentGraph,
+                "_invoke",
+                lambda *args, **kwargs: pytest.fail(
+                    "held execution re-entered its graph"
+                ),
+            )
+            for _ in range(2):
+                clear_controls()
+                result = rig_run(rig, contender, policy)
+                assert result.error.code == "quarantined"
+                assert result.status == Status.PAUSED
+                assert result.error.operation_id == rig.operation
         assert contender.requests == [] and len(owner.requests) == 1
+        assert rig.used(BudgetKind.RUNTIME, rig.operation) == 0
+        assert not rig.events("agent.failed", "model.failed", "retry.reserved")
         (settlement,) = settlements(rig)
         assert settlement.outcome == DispatchOutcome.ABANDONED
         assert settlement.basis == ChargeBasis.RESERVED
@@ -156,3 +178,84 @@ def test_crash_during_containment_keeps_dispatch_held_and_charged(
         release.set()
     assert returned.wait(10)
     assert (rig.ledger.head(rig.run_id), totals(rig)) == before
+
+    gate = HumanGate(
+        rig.ledger, approval_policy(), Notifier(rig.ledger, MockTelegram())
+    )
+    decision = gate.request(
+        rig.run_id,
+        rig.identity.spec_id,
+        "release interrupted model",
+        decision_type=DecisionType.QUARANTINE_RELEASE,
+        action=rig.ledger.quarantine_release_action(rig.run_id, str(rig.operation)),
+        reason="The owner may release confirmed local containment",
+    )
+    gate.submit(
+        HumanReply(
+            decision_id=decision.decision_id,
+            project_id=rig.identity.project_id,
+            run_id=rig.run_id,
+            spec_id=rig.identity.spec_id,
+            actor="owner",
+            chat_id="chat",
+            token="mock-token",
+            action=Action.RELEASE_QUARANTINE,
+        )
+    )
+    gate.consume(rig.run_id, decision.decision_id)
+    assert not rig.ledger._release_model_quarantine(
+        rig.run_id, rig.operation, decision.decision_id
+    )
+    rig.ledger._record_model_termination(
+        rig.run_id,
+        execution_id=rig.identity.execution_id,
+        operation_id=rig.operation,
+        dispatch=1,
+        reason="completed",
+        confirmed_gone=True,
+    )
+    assert rig.ledger._release_model_quarantine(
+        rig.run_id, rig.operation, decision.decision_id
+    )
+    for _ in range(2):
+        clear_controls()
+        result = rig_run(rig, contender, policy)
+        if retry_budget:
+            assert result.status == Status.COMPLETED, result.error
+        else:
+            assert result.error.code == "retries_exhausted"
+    assert (
+        rig.used(BudgetKind.RUNTIME, rig.operation)
+        == len(contender.requests)
+        == retry_budget
+    )
+    assert len(settlements(rig)) == 1 + retry_budget
+    assert [event.key for event in rig.events("model.requested")] == [
+        str(rig.operation)
+    ]
+    assert [event.key for event in rig.events("model.reserved")] == [
+        f"{rig.operation}:{ordinal}" for ordinal in range(1, 2 + retry_budget)
+    ]
+    assert settlements(rig)[0] == settlement
+
+
+def test_an_input_counter_that_ignores_cancellation_has_no_inference_reservation(rig):
+    release, returned = Event(), Event()
+
+    class CountingProvider(Provider):
+        def count_input(self, request, *, cancel, seconds):
+            rig.clock.now += 5
+            assert release.wait(10)
+            returned.set()
+            return 100
+
+    model = CountingProvider(final())
+    try:
+        result = rig_run(rig, model, timed(hard=100, model=3))
+        assert result.error.code == "quarantined"
+        assert model.requests == []
+        assert not rig.events("model.reserved", "model.settled")
+    finally:
+        release.set()
+    assert returned.wait(10)
+    assert model.requests == [] and not rig.events("model.reserved", "model.settled")

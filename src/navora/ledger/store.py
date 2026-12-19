@@ -72,6 +72,7 @@ from navora.contracts.committed_events import (
     ModelStepReserved,
     ModelStepResponded,
     ModelStepSettled,
+    ModelTerminationObserved,
     OperationDispatchIntent,
     OperationProgress,
     OperationRecoveryRecorded,
@@ -131,6 +132,7 @@ from navora.contracts.model import (
     ChargeBasis,
     ChargeLimits,
     ChargeTotals,
+    DispatchOutcome,
     ModelResponse,
     Reservation,
     Settlement,
@@ -501,6 +503,7 @@ class Ledger:
             "model.responded",
             "model.reserved",
             "model.settled",
+            "model.termination_observed",
         }:
             raise ValueError("Only the invocation can commit a model outcome")
         if event_type in {"reconciliation.completed", "reconciliation.blocked"}:
@@ -1427,6 +1430,45 @@ class Ledger:
                 operation_id=operation_id,
             )
 
+    def _record_model_termination(
+        self,
+        run_id: UUID,
+        *,
+        execution_id: UUID,
+        operation_id: UUID,
+        dispatch: int,
+        reason: str,
+        confirmed_gone: bool,
+    ) -> LedgerEvent:
+        """Record trusted local supervisor evidence without settling or releasing the dispatch."""
+        payload = ModelTerminationObserved.model_validate(
+            {"dispatch": dispatch, "reason": reason, "confirmed_gone": confirmed_gone}
+        )
+        key = f"{operation_id}:{dispatch}"
+        with self._connect(write=True) as db:
+            row = self._find_row(db, run_id, "model.reserved", key)
+            reserved = decode_ledger_event(row[0]) if row else None
+            if (
+                not isinstance(reserved, CommittedEvent)
+                or not isinstance(reserved.payload, ModelStepReserved)
+                or reserved.execution_id != execution_id
+                or reserved.operation_id != operation_id
+            ):
+                raise ValueError(
+                    "Termination observation requires its dispatch reservation"
+                )
+            return self._append(
+                db,
+                run_id,
+                "model.termination_observed",
+                key,
+                payload.model_dump(mode="json"),
+                spec_id=reserved.spec_id,
+                operation_id=operation_id,
+                causation_id=reserved.event_id,
+                typed_payload=payload,
+            )
+
     def model_charges(
         self, run_id: UUID, *, spec_id: UUID, task_id: UUID
     ) -> ChargeTotals:
@@ -1925,6 +1967,13 @@ class Ledger:
     def _quarantine_at(
         db: sqlite3.Connection, run_id: UUID, scope: str
     ) -> LedgerEvent | None:
+        fact = Ledger._latest_containment(db, run_id, scope)
+        return fact if fact is not None and fact.type == "control.quarantined" else None
+
+    @staticmethod
+    def _latest_containment(
+        db: sqlite3.Connection, run_id: UUID, scope: str
+    ) -> LedgerEvent | None:
         prior = db.execute(
             "SELECT event FROM event_log WHERE run_id=? AND "
             "COALESCE(json_extract(event, '$.event_type'), json_extract(event, '$.type')) "
@@ -1933,13 +1982,117 @@ class Ledger:
             "ORDER BY sequence DESC LIMIT 1",
             (str(run_id), scope),
         ).fetchone()
-        fact = projection_event(decode_ledger_event(prior[0])) if prior else None
-        return fact if fact is not None and fact.type == "control.quarantined" else None
+        return projection_event(decode_ledger_event(prior[0])) if prior else None
 
     def quarantine_release_action(self, run_id: UUID, scope: str) -> str:
         with self._connect() as db:
-            quarantine = self._quarantine_at(db, run_id, scope)
-        return f"release:{scope}:{quarantine.event_id if quarantine else 'unverified'}"
+            requested = self._find_row(db, run_id, "model.requested", scope)
+            model = False
+            if requested is not None:
+                event = decode_ledger_event(requested[0])
+                if isinstance(event, CommittedEvent) and event.execution_id is not None:
+                    scope = str(event.execution_id)
+                    model = True
+            fact = (
+                self._latest_containment(db, run_id, scope)
+                if model
+                else self._quarantine_at(db, run_id, scope)
+            )
+        return f"release:{scope}:{fact.event_id if fact else 'unverified'}"
+
+    def _release_model_quarantine(
+        self, run_id: UUID, operation_id: UUID, decision_id: UUID
+    ) -> bool:
+        """A human may release only the current held local dispatch with confirmed stop evidence."""
+        key = f"model-release:{decision_id}"
+        with self._connect(write=True) as db:
+            state = self._projection(db, run_id, for_write=True)
+            operation = state.operations.get(str(operation_id))
+            requested = self._find_row(db, run_id, "model.requested", str(operation_id))
+            request = decode_ledger_event(requested[0]) if requested else None
+            if (
+                state.run is None
+                or state.run.status in TERMINAL
+                or operation is None
+                or operation.kind != "model"
+                or operation.status != ToolStatus.RUNNING
+                or not isinstance(request, CommittedEvent)
+                or request.execution_id is None
+            ):
+                return False
+            scope = str(request.execution_id)
+            latest = self._latest_containment(db, run_id, scope)
+            if latest is not None and latest.type == "control.released":
+                if latest.operation_id != operation_id:
+                    return False
+                if latest.key == key:
+                    return True
+            decision = state.decisions.get(str(decision_id))
+            binding = state.bindings.get(str(decision_id))
+            spent = self._find_row(db, run_id, "human.consumed", str(decision_id))
+            consumed = decode_ledger_event(spent[0]) if spent else None
+            if (
+                latest is None
+                or decision is None
+                or decision.spec_id != state.run.root_spec_id
+                or decision.decision_type != DecisionType.QUARANTINE_RELEASE
+                or decision.selected_action != Action.RELEASE_QUARANTINE
+                or binding is None
+                or not binding.consumed
+                or self.decision_expired(decision, binding, self.clock())
+                or self._revoked(db, run_id, decision_id)
+                or binding.action != f"release:{scope}:{latest.event_id}"
+                or not isinstance(consumed, CommittedEvent)
+                or consumed.sequence_number <= latest.sequence
+                or str(request.execution_id) in state.results
+            ):
+                return False
+            if latest.type == "control.released":
+                return True  # A fresh decision may finish the lift after a reboot.
+            reservation = next(
+                (
+                    fact
+                    for fact in reversed(self._model_facts(db, run_id))
+                    if fact.type == "model.reserved"
+                    and fact.data["execution_id"] == scope
+                ),
+                None,
+            )
+            if (
+                reservation is None
+                or reservation.operation_id != operation_id
+                or reservation.sequence >= latest.sequence
+            ):
+                return False
+            stop = self._find_row(
+                db, run_id, "model.termination_observed", reservation.key
+            )
+            charge = self._find_row(db, run_id, "model.settled", reservation.key)
+            observed = decode_ledger_event(stop[0]) if stop else None
+            settled = decode_ledger_event(charge[0]) if charge else None
+            if (
+                not isinstance(observed, CommittedEvent)
+                or not isinstance(observed.payload, ModelTerminationObserved)
+                or observed.causation_id != reservation.event_id
+                or not observed.payload.confirmed_gone
+                or not isinstance(settled, CommittedEvent)
+                or not isinstance(settled.payload, ModelStepSettled)
+                or settled.payload.settlement.outcome != DispatchOutcome.ABANDONED
+            ):
+                return False
+            payload = ControlReleased(scope=scope, decision=decision_id)
+            self._append(
+                db,
+                run_id,
+                "control.released",
+                key,
+                payload.model_dump(mode="json"),
+                spec_id=request.spec_id,
+                operation_id=operation_id,
+                causation_id=consumed.event_id,
+                typed_payload=payload,
+            )
+            return True
 
     def _recover_tool_quarantine(
         self, run_id: UUID, operation: OperationRecord
@@ -3202,6 +3355,29 @@ class Ledger:
                     EvidenceLink(kind=kind, ref=refs[0], producer_event_id=event_id),
                 ),
             )
+        elif isinstance(typed_payload, ModelTerminationObserved):
+            row = self._find_row(db, run_id, "model.reserved", event.key)
+            assert row is not None
+            reservation = decode_ledger_event(row[0])
+            assert isinstance(reservation, CommittedEvent)
+            committed = CommittedEvent.seal(
+                event_type=event.type,
+                sequence_number=event.sequence,
+                timestamp=event.timestamp,
+                project_id=reservation.project_id,
+                run_id=run_id,
+                key=event.key,
+                config_ref=reservation.config_ref,
+                payload=typed_payload,
+                previous_hash=event.previous_hash,
+                spec_id=reservation.spec_id,
+                task_id=reservation.task_id,
+                agent_id=reservation.agent_id,
+                execution_id=reservation.execution_id,
+                attempt_id=reservation.attempt_id,
+                operation_id=reservation.operation_id,
+                causation_id=reservation.event_id,
+            )
         elif isinstance(
             typed_payload, RetryPlanRecorded | RetryWaitRecorded | RetryDenied
         ):
@@ -3266,7 +3442,13 @@ class Ledger:
                 execution_id=(
                     typed_payload.execution_id
                     if isinstance(typed_payload, RetryClassified)
-                    else None
+                    else (
+                        UUID(typed_payload.scope)
+                        if isinstance(typed_payload, ControlReleased)
+                        and operation is not None
+                        and operation.kind == "model"
+                        else None
+                    )
                 ),
                 attempt_id=(
                     typed_payload.attempt_id
@@ -5157,6 +5339,7 @@ class Ledger:
         )
         state, previous_hash = RunProjection(), ""
         seen: dict[UUID, LedgerEvent] = {}
+        model_reservations: dict[UUID, CommittedEvent] = {}
         for sequence, event_id, raw in rows:
             try:
                 committed = decode_ledger_event(raw.decode("utf-8"))
@@ -5198,6 +5381,25 @@ class Ledger:
                     "Canonical scope or predecessor disagrees with history"
                 )
             if isinstance(committed, CommittedEvent):
+                if isinstance(committed.payload, ModelStepReserved):
+                    model_reservations[event.event_id] = committed
+                elif isinstance(committed.payload, ModelTerminationObserved):
+                    reservation = model_reservations.get(committed.causation_id)
+                    scope = (
+                        "spec_id",
+                        "task_id",
+                        "agent_id",
+                        "execution_id",
+                        "attempt_id",
+                        "operation_id",
+                    )
+                    if reservation is None or any(
+                        getattr(committed, field) != getattr(reservation, field)
+                        for field in scope
+                    ):
+                        raise IntegrityFailure(
+                            "Termination observation disagrees with its dispatch"
+                        )
                 for link in committed.evidence_refs:
                     if link.producer_event_id != event.event_id and (
                         (producer := seen.get(link.producer_event_id)) is None

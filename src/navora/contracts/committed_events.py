@@ -676,6 +676,14 @@ class ModelStepSettled(ModelStep):
     settlement: Settlement
 
 
+class ModelTerminationObserved(Record):
+    dispatch: Annotated[int, Field(strict=True, gt=0)]
+    reason: Literal[
+        "completed", "crashed", "protocol", "deadline", "cancelled", "output_limit"
+    ]
+    confirmed_gone: Annotated[bool, Field(strict=True)]
+
+
 MODEL_STEP_TYPES = {
     "model.requested": ModelStepRequested,
     "model.responded": ModelStepResponded,
@@ -753,6 +761,7 @@ _PAYLOAD_TYPES = {
     "agent.failed": InvocationFinished,
     **INVOCATION_AUDIT_TYPES,
     **MODEL_STEP_TYPES,
+    "model.termination_observed": ModelTerminationObserved,
     **TOOL_STEP_TYPES,
     **DIAGNOSIS_TYPES,
     **INTEGRATION_TYPES,
@@ -898,6 +907,8 @@ class CommittedEvent(Record):
             | WatchdogDecision
             | TimerRecorded
             | ModelStep
+            | ModelTerminationObserved
+            | ControlReleased
             | DiagnosisStarted
             | DiagnosticRoundStarted
             | DiagnosticConclusion
@@ -952,6 +963,22 @@ class CommittedEvent(Record):
             self._validate_invocation()
         elif isinstance(self.payload, InvocationAudit):
             self._validate_invocation_audit()
+        elif isinstance(self.payload, ModelTerminationObserved):
+            if (
+                self.execution_id is None
+                or self.agent_id is None
+                or self.task_id is None
+                or self.operation_id is None
+                or self.key != f"{self.operation_id}:{self.payload.dispatch}"
+                or self.causation_id != derive(self.run_id, "model.reserved", self.key)
+                or self.operation_attempt_id is not None
+                or self.diagnosis_id is not None
+                or self.decision_id is not None
+                or self.evidence_refs
+            ):
+                raise ValueError(
+                    "Termination observation requires its dispatch reservation"
+                )
         elif isinstance(self.payload, ModelStep):
             expected = (
                 (
@@ -1365,9 +1392,18 @@ class CommittedEvent(Record):
                 or (
                     released
                     and (
-                        self.spec_id is None
-                        or self.payload.scope != str(self.operation_id)
+                        (self.execution_id is None and self.spec_id is None)
+                        or self.payload.scope
+                        != str(self.execution_id or self.operation_id)
                         or self.payload.decision != self.decision_id
+                        or any(
+                            (
+                                self.task_id,
+                                self.agent_id,
+                                self.attempt_id,
+                                self.diagnosis_id,
+                            )
+                        )
                     )
                 )
                 or (not released and self.decision_id is not None)

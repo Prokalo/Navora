@@ -75,6 +75,7 @@ WRITERS = {
     "_stage",
     "_cancel",
     "_renew",
+    "_release_model_quarantine",
     "_record_signals",
     "_tool",
     "_await",
@@ -106,6 +107,7 @@ AUTHORITY = {
     "bound",
     "action",
     "decision_type",
+    "defer_lift",
 }
 # Kept even when literal: these switch authority on or off.
 ALWAYS = {"workflow_authorized", "bound", "resume"}
@@ -121,6 +123,7 @@ POSITION = {
     "_record_watchdog": 1,
     "_record_tool_fact": 1,
     "_record_model_outcome": 1,
+    "_release_model_quarantine": 2,
     "_record_invocation_fact": 1,
     "_record_validated_attempt": 1,
     "_append": 2,
@@ -273,6 +276,7 @@ CALLERS = {
         MasterGraph._parent_tests>_stage MasterGraph._parent_tests>operation
         MasterGraph._recovered>move MasterGraph._recovered>record
         MasterGraph._recovered>release MasterGraph._renew>move
+        MasterGraph._recovered>_release_model_quarantine MasterGraph._recovered>run_status
         MasterGraph._reserve>record MasterGraph._rework>record
         MasterGraph._spec_boundary>_record_error
         MasterGraph._spec_boundary>run_status MasterGraph._stage>move
@@ -339,6 +343,7 @@ CALLERS = {
         Ledger._record_classification>_append Ledger._record_control>_append
         Ledger._record_error>_append Ledger._record_execution_progress>_append
         Ledger._record_invocation_fact>_append Ledger._record_model_outcome>_append
+        Ledger._record_model_termination>_append Ledger._release_model_quarantine>_append
         Ledger._record_operation_recovery>_append Ledger._record_plan>_append
         Ledger._record_reconciliation>_append
         Ledger._record_retry_classification>_append
@@ -413,6 +418,7 @@ ORIGINS = {
     "graph/master.py::MasterGraph._halt -> move": {"status=status", "cause=cause"},
     "graph/master.py::MasterGraph._halt -> run_status": {"cause=cause"},
     "graph/master.py::MasterGraph._human -> _await": {
+        "defer_lift=model_release",
         "decision_type={'input': DecisionType.INPUT, 'runtime': DecisionType.RUNTIME_RECOVERY, 'quarantine': DecisionType.QUARANTINE_RELEASE, 'cancel': DecisionType.CANCELLATION}.get(gate['kind'], DecisionType.INTERVENTION)",
         "action=self.s.ledger.quarantine_release_action(run_id, gate['operation_id']) if gate['kind'] == 'quarantine' else f\"resume:{gate['round_key']}\" if recovery else f\"cancel:{gate['round_key']}\" if gate['kind'] == 'cancel' else gate['kind']",
     },
@@ -425,6 +431,12 @@ ORIGINS = {
     },
     "graph/master.py::MasterGraph._merge -> operation": {"approval_id=approval"},
     "graph/master.py::MasterGraph._recovered -> move": {
+        "lift=str(decision.decision_id)"
+    },
+    "graph/master.py::MasterGraph._recovered -> _release_model_quarantine": {
+        "what=decision.decision_id"
+    },
+    "graph/master.py::MasterGraph._recovered -> run_status": {
         "lift=str(decision.decision_id)"
     },
     "graph/master.py::MasterGraph._recovered -> release": {
@@ -443,7 +455,8 @@ ORIGINS = {
         "what=decision.decision_id"
     },
     "graph/runtime.py::Runtime._cancel_paused_run -> request": {
-        "action=f'cancel:{halt_key}'"
+        "action=self.ledger.quarantine_release_action(run_id, operation) if operation is not None else f'cancel:{halt_key}'",
+        "decision_type=decision_type",
     },
     "graph/runtime.py::Runtime._lift_reconciliation_pause -> _cancel": {
         "what=str(decision.decision_id)"
