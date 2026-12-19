@@ -60,7 +60,13 @@ def call(job: dict, cancel) -> str:
             raise ProviderFailure(
                 f"the adapter's {field} is not what was declared", unbilled=True
             )
+    if (getattr(adapter, "count_input", None) is not None) != job["counts_input"]:
+        raise ProviderFailure(
+            "the adapter's count_input is not what was declared", unbilled=True
+        )
     request = ModelRequest.model_validate_json(job["request"])
+    if job["op"] == "count":
+        return adapter.count_input(request, cancel=cancel, seconds=job["seconds"])
     return adapter.complete(
         request, cancel=cancel, seconds=job["seconds"]
     ).model_dump_json()
@@ -75,7 +81,9 @@ def main() -> None:
         target=lambda: (sys.stdin.read(), token.cancel()), daemon=True
     ).start()
     try:
-        body = {"ok": call(json.loads(frame["request"]), token)}
+        job = json.loads(frame["request"])
+        result = call(job, token)
+        body = {"count": result} if job["op"] == "count" else {"ok": result}
     except Exception as error:  # noqa: BLE001
         body = {"error": describe(error)}
     reply.write(json.dumps({"nonce": frame["nonce"], "reply": json.dumps(body)}) + "\n")

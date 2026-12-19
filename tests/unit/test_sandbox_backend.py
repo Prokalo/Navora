@@ -7,7 +7,8 @@ import sys
 
 import pytest
 
-from navora.sandbox import REQUIRED, Sandbox, admits, backend, issue
+from navora.sandbox import REQUIRED, Sandbox, admits, backend
+from navora.sandbox.admission import _mint as issue
 from navora.sandbox.backend import SandboxUnavailable, command, probe
 
 

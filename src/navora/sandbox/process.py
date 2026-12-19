@@ -36,6 +36,7 @@ from navora.ledger.redaction import REDACTED, redact_text
 from navora.sandbox import backend
 from navora.sandbox.admission import Sandbox, admits
 
+EXIT_GRACE = 2.0  # seconds a child that has replied gets to exit by itself (within the total deadline)
 CANCEL_GRACE = 0.5  # seconds a child gets to answer a cancellation before it is killed
 KILL_GRACE = 2.0  # seconds to wait for a killed group to disappear
 POLL = 0.05
@@ -228,7 +229,7 @@ def run_isolated(
             raise WorkerNotStarted(scrub(repr(error), env)) from None
         try:
             state, out, err = _converse(proc, frame, end, cancel, max_output)
-            return _settle(proc, state, bytes(out), bytes(err), nonce, env)
+            return _settle(proc, state, bytes(out), bytes(err), nonce, env, end)
         finally:
             if proc.returncode is None or _alive(proc.pid):
                 _reap(proc, "protocol")  # an unexpected exception: never leave a child
@@ -236,7 +237,9 @@ def run_isolated(
                 stream.close()
 
 
-def _settle(proc, state: str, out: bytes, err: bytes, nonce: str, env) -> bytes:
+def _settle(
+    proc, state: str, out: bytes, err: bytes, nonce: str, env, end: float
+) -> bytes:
     tail = scrub(err.decode(errors="replace"), env)[-300:]
     if state == "deadline":
         raise WorkerTimeout("the worker passed its deadline", _reap(proc, "deadline"))
@@ -261,16 +264,38 @@ def _settle(proc, state: str, out: bytes, err: bytes, nonce: str, env) -> bytes:
                 f"the worker exited with {code}: {tail}", termination, code
             )
         raise ProtocolError(f"the worker ended without a reply: {tail}", termination)
+    first, _, rest = out.partition(b"\n")
     try:
-        reply = json.loads(out.split(b"\n", 1)[0])
+        reply = json.loads(first)
         valid = reply["nonce"] == nonce and isinstance(reply["reply"], str)
     except ValueError, KeyError, TypeError:
         valid = False
-    termination = _reap(proc, "completed" if valid else "protocol")
     if not valid:
         raise ProtocolError(
-            "the worker's reply is malformed or answers another dispatch", termination
+            "the worker's reply is malformed or answers another dispatch",
+            _reap(proc, "protocol"),
         )
+    # A reply is final only from a worker that then exits cleanly and says nothing more.
+    try:
+        proc.wait(min(EXIT_GRACE, max(end - time.monotonic(), 0.05)))
+    except subprocess.TimeoutExpired:
+        raise ProtocolError(
+            "the worker did not exit after its reply", _reap(proc, "protocol")
+        ) from None
+    code = proc.returncode
+    try:
+        rest += os.read(proc.stdout.fileno(), MAX_OUTPUT)
+    except BlockingIOError:  # nothing more is buffered
+        pass
+    termination = _reap(
+        proc, "crashed" if code else "completed" if not rest.strip() else "protocol"
+    )
+    if code:
+        raise WorkerCrashed(
+            f"the worker exited with {code} after replying: {tail}", termination, code
+        )
+    if rest.strip():
+        raise ProtocolError("the worker sent more than one frame", termination)
     if not termination.confirmed_gone:
         raise WorkerCrashed(
             "the worker's process group is not confirmed gone", termination

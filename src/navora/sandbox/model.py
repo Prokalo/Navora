@@ -32,6 +32,7 @@ from navora.graph.models import (
     ProviderCancelled,
     ProviderFailure,
 )
+from navora.ledger.redaction import REDACTED
 from navora.sandbox.admission import Sandbox, admits
 from navora.sandbox.process import (
     WorkerCancelled,
@@ -41,6 +42,18 @@ from navora.sandbox.process import (
     scrub,
 )
 from navora.tools.contracts import TransientFailure
+
+
+def _strings(value) -> list[str]:
+    """Every string of 8 characters or more inside a JSON-like value."""
+    if isinstance(value, str):
+        return [value] if len(value) >= 8 else []
+    items = (
+        value.values()
+        if isinstance(value, dict)
+        else value if isinstance(value, list | tuple) else ()
+    )
+    return [s for item in items for s in _strings(item)]
 
 
 class IsolatedModelAdapter:
@@ -54,26 +67,42 @@ class IsolatedModelAdapter:
         provider: str,
         model_name: str,
         mock: bool = False,
+        counts_input: bool = False,
         kwargs: dict | None = None,
         credentials: dict[str, str] | None = None,
         env: dict[str, str] | None = None,
         scratch: str | None = None,
     ):
+        """`counts_input` declares that the real adapter has the optional non-billed `count_input` (003.2 section 1);
+        the child refuses to run if that is not so. Every string in `kwargs` (8 characters or more) is treated as
+        a secret like `credentials`: keep non-secret configuration in the factory, not in `kwargs`.
+        """
         if not admits(sandbox):
             raise ValueError("an admitted sandbox is required")
         self.sandbox, self.factory, self.scratch = sandbox, factory, scratch
         self.capacity, self.output_reserve, self.mock = capacity, output_reserve, mock
-        self.provider, self.model_name = provider, model_name
+        self.provider, self.model_name, self._counts = (
+            provider,
+            model_name,
+            counts_input,
+        )
         self._kwargs = json.dumps(kwargs or {})
         self._credentials = dict(credentials or {})
         self._env = {**(env or {}), **self._credentials}
+        # Credentials are scrubbed from every reply and message; the strings handed to the factory only from
+        # failures and provider metadata (decision text may legitimately contain a configured word).
+        self._config = {f"kwarg{i}": v for i, v in enumerate(_strings(kwargs))}
+        if (
+            counts_input
+        ):  # an instance attribute: the optional method exists only when declared
+            self.count_input = self._count_input
 
     def __repr__(self) -> str:
         return (
             f"IsolatedModelAdapter({self.factory!r}, {self.provider}/{self.model_name})"
         )
 
-    def _job(self, request: ModelRequest, seconds: float) -> bytes:
+    def _job(self, op: str, request: ModelRequest, seconds: float) -> bytes:
         declared = {
             "capacity": self.capacity,
             "output_reserve": self.output_reserve,
@@ -83,22 +112,24 @@ class IsolatedModelAdapter:
         }
         return json.dumps(
             {
+                "op": op,
                 "factory": self.factory,
                 "kwargs": json.loads(self._kwargs),
                 "declared": declared,
+                "counts_input": self._counts,
                 "request": request.model_dump_json(),
                 "seconds": seconds,
             }
         ).encode()
 
-    def complete(
-        self, request: ModelRequest, *, cancel: Cancellation, seconds: float
-    ) -> ModelResponse:
+    def _call(
+        self, op: str, request: ModelRequest, cancel: Cancellation, seconds: float
+    ):
         try:
             raw = run_isolated(
                 self.sandbox,
                 [sys.executable, "-s", "-P", "-m", "navora.sandbox.child"],
-                self._job(request, seconds),
+                self._job(op, request, seconds),
                 seconds=seconds,
                 cancel=cancel,
                 env=self._env,
@@ -107,31 +138,63 @@ class IsolatedModelAdapter:
         except WorkerError as error:
             raise self._failure(error) from None
         try:
-            body = json.loads(raw)
-            result = (
-                ModelResponse.model_validate_json(body["ok"])
-                if "ok" in body
-                else self._rebuild(body["error"])
-            )
+            body = json.loads(self._clean(raw.decode(), self._credentials))
+            failure = self._rebuild(body["error"]) if "error" in body else None
         except KeyError, TypeError, ValueError:
             raise ProviderFailure("the isolated adapter's reply is malformed") from None
-        if isinstance(result, Exception):
-            raise result
-        return result
+        if failure is not None:
+            raise failure
+        return body
+
+    def _clean(self, text: str, secrets: dict[str, str] | None = None) -> str:
+        """Every secret value out of `text` (also as JSON text); by default credentials and configured strings."""
+        for value in sorted(
+            (self._all() if secrets is None else secrets).values(),
+            key=len,
+            reverse=True,
+        ):
+            for form in {value, json.dumps(value)[1:-1]}:
+                text = text.replace(form, REDACTED)
+        return text
+
+    def _all(self) -> dict[str, str]:
+        return {**self._config, **self._credentials}
+
+    def complete(
+        self, request: ModelRequest, *, cancel: Cancellation, seconds: float
+    ) -> ModelResponse:
+        body = self._call("complete", request, cancel, seconds)
+        try:
+            response = ModelResponse.model_validate_json(body["ok"])
+            if response.provider is not None:  # metadata may echo configuration
+                clean = self._clean(response.provider.model_dump_json())
+                response = response.model_copy(
+                    update={"provider": ProviderRecord.model_validate_json(clean)}
+                )
+            return response
+        except KeyError, ValueError:
+            raise ProviderFailure("the isolated adapter's reply is malformed") from None
+
+    def _count_input(
+        self, request: ModelRequest, *, cancel: Cancellation, seconds: float
+    ) -> int:
+        """The adapter's non-billed count, through the same isolated path and total deadline."""
+        return self._call("count", request, cancel, seconds)["count"]
 
     def _failure(self, error: WorkerError) -> ProviderFailure:
         never_started = error.termination is None
+        message = self._clean(str(error))
         if isinstance(error, WorkerTimeout):
-            failure = DeadlineExceeded(str(error), unbilled=never_started)
+            failure = DeadlineExceeded(message, unbilled=never_started)
         elif isinstance(error, WorkerCancelled):
-            failure = ProviderCancelled(str(error), unbilled=never_started)
+            failure = ProviderCancelled(message, unbilled=never_started)
         else:  # not started, crashed, or a protocol breach: the outcome is ambiguous unless nothing ran
-            failure = ProviderFailure(str(error), unbilled=never_started)
+            failure = ProviderFailure(message, unbilled=never_started)
         failure.termination = error.termination  # type: ignore  # evidence rides on the typed exception
         return failure
 
     def _rebuild(self, error: dict) -> Exception:
-        message = scrub(error["message"], self._credentials)
+        message = self._clean(scrub(error["message"], self._credentials))
         usage = Usage.model_validate(error["usage"]) if error["usage"] else None
         provider = (
             ProviderRecord.model_validate(error["provider"])

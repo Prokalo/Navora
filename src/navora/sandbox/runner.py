@@ -94,6 +94,11 @@ def _checked(scratch: Path) -> Path:
         raise ValueError("scratch must be an existing directory")
     if work.is_relative_to(repository) or repository.is_relative_to(work):
         raise ValueError("scratch must be outside the repository and not contain it")
+    # Wherever the repository is checked out: never the home directory, one of its parents, or the root.
+    if Path(os.path.realpath(Path.home())).is_relative_to(work):
+        raise ValueError(
+            "scratch must not be the home directory, a parent of it, or the root"
+        )
     return work
 
 
@@ -123,7 +128,11 @@ def run_fixture_tests(
             cancel=cancel,
             scratch=str(work),
         )
-        result, cause = "completed", None
+        result, cause, returncode = (
+            "completed",
+            None,
+            0,
+        )  # run_isolated returns only after a clean exit
     except WorkerError as error:
         result, cause, termination = type(error).__name__, str(error), error.termination
         if isinstance(error, WorkerCrashed):

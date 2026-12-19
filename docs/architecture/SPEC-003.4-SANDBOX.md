@@ -33,7 +33,7 @@ its limits (readable system and interpreter trees, no CPU or memory limit, 32 Mi
 answer within 0.5 s, or on oversized output, the process group is killed and the parent checks that no member is left. The
 `Termination` record (pid, process group, reason, signal, confirmed gone, wait) proves only that the **local** processes are gone. It
 is never evidence that a remote provider did not execute a request the child had sent, so `IsolatedModelAdapter` reports a killed call
-as billed (not `unbilled`) and 003.2 charges at least the reservation. Descendants cannot exist under the profile (no fork, no exec).
+as billed (not `unbilled`) and 003.2 charges at least the reservation. Fork is denied and exec is limited to files under the Python base prefix, so a child cannot create a descendant (an exec replaces it).
 
 ## 4. Admission
 

@@ -28,7 +28,8 @@ from navora.graph.models import (
     ProviderCancelled,
     ProviderFailure,
 )
-from navora.sandbox import REQUIRED, backend, issue, process
+from navora.sandbox import REQUIRED, backend, process
+from navora.sandbox.admission import _mint as issue
 from navora.sandbox.backend import SandboxUnavailable, probe
 from navora.sandbox.model import IsolatedModelAdapter
 from navora.tools.contracts import TransientFailure
@@ -61,8 +62,8 @@ class Fake:
     provider = "fake"
     model_name = "fake-1"
 
-    def __init__(self, mode, reserve=100):
-        self.mode, self.output_reserve = mode, reserve
+    def __init__(self, mode, reserve=100, secret=None):
+        self.mode, self.output_reserve, self.secret = mode, reserve, secret
 
     def complete(self, request, *, cancel, seconds):
         mode = self.mode
@@ -74,6 +75,18 @@ class Fake:
                 usage=Usage(input_tokens=3, output_tokens=4),
                 provider=ProviderRecord(provider="fake", model="fake-1", request_id="req-1"),
             )
+        if mode == "echo_id":
+            return ModelResponse(
+                final={"echo": os.environ["CRED"]},
+                provider=ProviderRecord(provider="fake", model="fake-1", request_id=os.environ["CRED"]),
+            )
+        if mode == "echo_kwarg":
+            return ModelResponse(
+                final={"word": self.secret},
+                provider=ProviderRecord(provider="fake", model="fake-1", request_id=self.secret),
+            )
+        if mode == "kwarg_leak":
+            raise ProviderFailure("boom " + self.secret)
         if mode == "invalid":
             raise InvalidDecision("not a decision", usage=Usage(input_tokens=5, output_tokens=6))
         if mode == "transient":
@@ -100,8 +113,19 @@ class Fake:
         raise AssertionError(mode)
 
 
-def make(mode, reserve=100):
-    return Fake(mode, reserve)
+def make(mode, reserve=100, secret=None):
+    return Fake(mode, reserve, secret)
+
+
+class Counting(Fake):
+    def count_input(self, request, *, cancel, seconds):
+        if self.mode == "count_sleep":  # ignores the token and the deadline
+            time.sleep(30)
+        return 42
+
+
+def make_counting(mode, reserve=100, secret=None):
+    return Counting(mode, reserve, secret)
 """
 
 
@@ -193,7 +217,8 @@ def test_s04_the_child_sees_only_what_was_passed(sandbox, scratch, monkeypatch):
     seen = call(adapter(sandbox, scratch, "ok", credentials={"CRED": CRED})).final[
         "seen"
     ]
-    assert seen["cred"] == CRED and seen["parent"] is None
+    # The child held the credential (a value, not None); the parent scrubbed it from the reply it returned.
+    assert seen["cred"] == "[REDACTED]" and seen["parent"] is None
     assert "ANTHROPIC_API_KEY" not in seen["env"] and "PATH" not in seen["env"]
     assert set(seen["env"]) >= {"CRED", "PYTHONPATH", *backend.BASE_ENV}
 
@@ -378,3 +403,112 @@ def test_s08_the_other_typed_failures_are_rebuilt_from_a_child_reply(
             call(adapter(sandbox, scratch, "ok"))
         assert str(caught.value) == "m"
     assert caught.value.retry_after == 1.5
+
+
+def test_s04_a_credential_in_a_successful_reply_and_its_provider_metadata_is_scrubbed(
+    sandbox, scratch
+):
+    response = call(adapter(sandbox, scratch, "echo_id", credentials={"CRED": CRED}))
+    assert (
+        CRED not in response.model_dump_json()
+        and response.provider.request_id == "[REDACTED]"
+    )
+    assert response.final == {"echo": "[REDACTED]"}
+
+
+def test_s04_a_secret_passed_as_a_kwarg_is_scrubbed_from_a_failure(sandbox, scratch):
+    secret = "kwarg-sentinel-55aa91c3"
+    model = IsolatedModelAdapter(
+        sandbox,
+        "fake_provider:make",
+        capacity=1000,
+        output_reserve=100,
+        provider="fake",
+        model_name="fake-1",
+        mock=True,
+        kwargs={"mode": "kwarg_leak", "secret": secret},
+        scratch=str(scratch),
+        env={"PYTHONPATH": str(scratch)},
+    )
+    with pytest.raises(ProviderFailure) as caught:
+        call(model)
+    assert secret not in str(caught.value) and secret not in repr(caught.value.__dict__)
+
+
+def counting(sandbox, scratch, mode, *, declared=True):
+    return IsolatedModelAdapter(
+        sandbox,
+        "fake_provider:make_counting",
+        capacity=1000,
+        output_reserve=100,
+        provider="fake",
+        model_name="fake-1",
+        mock=True,
+        counts_input=declared,
+        kwargs={"mode": mode},
+        scratch=str(scratch),
+        env={"PYTHONPATH": str(scratch)},
+    )
+
+
+def test_s05_count_input_runs_in_the_child_and_exists_only_when_declared(
+    sandbox, scratch
+):
+    assert not hasattr(adapter(sandbox, scratch, "ok"), "count_input")
+    model = counting(sandbox, scratch, "ok")
+    assert model.count_input(request(), cancel=NEVER, seconds=10) == 42
+
+
+def test_s05_a_count_that_ignores_its_deadline_is_killed(sandbox, scratch):
+    start = time.monotonic()
+    with pytest.raises(DeadlineExceeded) as caught:
+        counting(sandbox, scratch, "count_sleep").count_input(
+            request(), cancel=NEVER, seconds=1
+        )
+    assert caught.value.termination.confirmed_gone and time.monotonic() - start < 6
+
+
+def test_s05_a_count_declaration_that_the_adapter_does_not_match_is_refused(
+    sandbox, scratch
+):
+    with pytest.raises(ProviderFailure, match="count_input"):
+        counting(sandbox, scratch, "ok", declared=False).complete(
+            request(), cancel=NEVER, seconds=10
+        )
+    with pytest.raises(ProviderFailure, match="count_input"):
+        adapter_with_false_claim = IsolatedModelAdapter(
+            sandbox,
+            "fake_provider:make",
+            capacity=1000,
+            output_reserve=100,
+            provider="fake",
+            model_name="fake-1",
+            mock=True,
+            counts_input=True,
+            kwargs={"mode": "ok"},
+            scratch=str(scratch),
+            env={"PYTHONPATH": str(scratch)},
+        )
+        adapter_with_false_claim.count_input(request(), cancel=NEVER, seconds=10)
+
+
+def test_s04_a_kwarg_string_is_scrubbed_from_provider_metadata_but_not_from_decision_text(
+    sandbox, scratch
+):
+    secret = "kwarg-sentinel-55aa91c3"
+    model = IsolatedModelAdapter(
+        sandbox,
+        "fake_provider:make",
+        capacity=1000,
+        output_reserve=100,
+        provider="fake",
+        model_name="fake-1",
+        mock=True,
+        kwargs={"mode": "echo_kwarg", "secret": secret},
+        scratch=str(scratch),
+        env={"PYTHONPATH": str(scratch)},
+    )
+    response = call(model)
+    assert response.provider.request_id == "[REDACTED]" and response.final == {
+        "word": secret
+    }

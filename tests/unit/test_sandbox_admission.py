@@ -1,4 +1,5 @@
-from navora.sandbox import REQUIRED, Sandbox, admits, issue
+from navora.sandbox import REQUIRED, Sandbox, admits
+from navora.sandbox.admission import _mint as issue
 
 
 def test_only_an_issued_sandbox_with_every_denial_admits():

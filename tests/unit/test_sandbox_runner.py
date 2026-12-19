@@ -15,8 +15,9 @@ import pytest
 import navora
 from navora.control import CancelToken
 from navora.graph.models import NEVER
-from navora.sandbox import REQUIRED, backend, issue, runner
+from navora.sandbox import REQUIRED, backend, runner
 from navora.sandbox.admission import Sandbox
+from navora.sandbox.admission import _mint as issue
 from navora.sandbox.backend import SandboxUnavailable, probe
 from navora.sandbox.runner import run_fixture_tests
 
@@ -194,7 +195,6 @@ repository = Path(navora.__file__).resolve().parent.parent.parent
         repository / "src",
         Path(navora.__file__).parent,
         repository.parent,
-        Path.home(),
         repository / "no-such-directory",
     ],
 )
@@ -206,6 +206,23 @@ def test_s11_a_scratch_in_or_above_the_repository_or_missing_is_refused(
     )
     with pytest.raises(ValueError, match="scratch"):
         run(sandbox, path, None, ("test_a",))
+
+
+def test_s11_home_its_parents_and_the_root_are_refused_wherever_the_repository_is(
+    tmp_path, monkeypatch
+):
+    """The checkout may live outside home: home is refused on its own account, not through the repository."""
+    checkout, home = tmp_path / "checkout" / "repo", tmp_path / "users" / "me"
+    checkout.mkdir(parents=True)
+    home.mkdir(parents=True)
+    monkeypatch.setattr(runner, "_repository", lambda: checkout)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for refused in (home, home.parent, Path("/")):
+        with pytest.raises(ValueError, match="scratch"):
+            runner._checked(refused)
+    fine = tmp_path / "scratch"
+    fine.mkdir()
+    assert runner._checked(fine) == fine.resolve()
 
 
 def test_s11_a_scratch_that_is_a_symlink_into_the_repository_is_refused(

@@ -40,7 +40,8 @@ from navora.graph.mocks import MockModel
 from navora.graph.models import ModelResponse
 from navora.ledger.locks import RunLocked, run_lock
 from navora.policy import Policy
-from navora.sandbox import REQUIRED, backend, issue
+from navora.sandbox import REQUIRED, backend
+from navora.sandbox.admission import _mint as issue
 from navora.sandbox.backend import SandboxUnavailable, probe
 from navora.sandbox.model import IsolatedModelAdapter
 from navora.tools.contracts import ToolRegistry

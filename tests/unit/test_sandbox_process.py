@@ -18,7 +18,8 @@ import pytest
 import navora.sandbox
 from navora.control import CancelToken
 from navora.graph.models import NEVER
-from navora.sandbox import REQUIRED, backend, issue, process
+from navora.sandbox import REQUIRED, backend, process
+from navora.sandbox.admission import _mint as issue
 from navora.sandbox.backend import SandboxUnavailable, probe
 from navora.sandbox.handler import CommandHandler
 from navora.sandbox.process import (
@@ -520,5 +521,37 @@ def test_the_package_exports_only_the_admission_contract():
         "IsolatedHandler",
         "Sandbox",
         "admits",
-        "issue",
     }
+
+
+def test_s08_a_valid_reply_from_a_worker_that_exits_nonzero_is_not_accepted(sandbox):
+    code = (
+        READ
+        + "print(json.dumps({'nonce': frame['nonce'], 'reply': 'ok'}), flush=True); os._exit(7)"
+    )
+    with pytest.raises(WorkerCrashed) as caught:
+        run_isolated(sandbox, child(code), b"x", seconds=5, cancel=NEVER)
+    assert caught.value.returncode == 7 and caught.value.termination.reason == "crashed"
+
+
+def test_s08_data_after_the_reply_frame_is_a_protocol_error(sandbox):
+    frame = "print(json.dumps({'nonce': frame['nonce'], 'reply': 'ok'}), flush=True)\n"
+    for extra in (
+        "print('more', flush=True)",
+        "print(json.dumps({'nonce': 'x', 'reply': 'late'}))",
+    ):
+        with pytest.raises(ProtocolError, match="more than one frame"):
+            run_isolated(
+                sandbox, child(READ + frame + extra), b"x", seconds=5, cancel=NEVER
+            )
+
+
+def test_s08_a_worker_that_replies_and_keeps_running_is_killed_and_refused(sandbox):
+    code = (
+        READ
+        + "print(json.dumps({'nonce': frame['nonce'], 'reply': 'ok'}), flush=True); time.sleep(30)"
+    )
+    start = time.monotonic()
+    with pytest.raises(ProtocolError, match="did not exit") as caught:
+        run_isolated(sandbox, child(code), b"x", seconds=5, cancel=NEVER)
+    assert caught.value.termination.confirmed_gone and time.monotonic() - start < 8
