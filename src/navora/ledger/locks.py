@@ -2,7 +2,7 @@
 
 import fcntl
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from uuid import UUID
 
@@ -15,13 +15,19 @@ class RunLocked(PersistenceFailure):
 
 @contextmanager
 def _file_lock(path: str, mode: int) -> Generator[None]:
-    with open(path, "a") as handle:
+    with ExitStack() as opened:
+        try:
+            handle = opened.enter_context(open(path, "a"))
+        except OSError as error:
+            raise PersistenceFailure("Could not open the database lock") from error
         try:
             fcntl.flock(handle, mode | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RunLocked(
                 "The database or run is owned by another executor"
             ) from None
+        except OSError as error:
+            raise PersistenceFailure("Could not acquire the database lock") from error
         yield
 
 
@@ -38,5 +44,16 @@ def run_lock(database: Path, run_id: UUID) -> Generator[None]:
     with (
         maintenance_lock(database),
         _file_lock(f"{database}.{run_id}.lock", fcntl.LOCK_EX),
+    ):
+        yield
+
+
+@contextmanager
+def execution_lock(database: Path, run_id: UUID, execution_id: UUID) -> Generator[None]:
+    """Keep a live dispatch from being mistaken for a restart's orphan."""
+    database = Path(database).resolve()
+    with (
+        maintenance_lock(database),
+        _file_lock(f"{database}.{run_id}.{execution_id}.lock", fcntl.LOCK_EX),
     ):
         yield

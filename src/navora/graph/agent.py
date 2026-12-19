@@ -72,6 +72,7 @@ from navora.graph.models import (
 from navora.graph.supervised import Context, Outcome, run_supervised
 from navora.graph.timing import durable_watchdog
 from navora.identifiers import derive
+from navora.ledger.locks import RunLocked, execution_lock
 from navora.ledger.projection import RunProjection
 from navora.ledger.redaction import redact
 from navora.ledger.store import (
@@ -242,6 +243,39 @@ class AgentGraph:
         binding: InvocationBinding | None = None,
     ) -> AgentResult:
         request = AgentInput.model_validate(request.model_dump(mode="python"))
+        ids = request.identity
+        try:
+            with execution_lock(self.ledger.path, ids.run_id, ids.execution_id):
+                return self._run_locked(
+                    request, task_name, stage, diagnosis_id, binding
+                )
+        except RunLocked:
+            return self._failed(
+                request,
+                _failure(
+                    ErrorCategory.PERSISTENCE_FAILURE,
+                    "invocation_busy",
+                    "Invocation is owned by another executor",
+                ),
+            )
+        except PersistenceFailure:
+            return self._failed(
+                request,
+                _failure(
+                    ErrorCategory.UNEXPECTED_FAILURE,
+                    "evidence_write_failed",
+                    "Evidence could not be persisted",
+                ),
+            )
+
+    def _run_locked(
+        self,
+        request: AgentInput,
+        task_name: str | None,
+        stage: Stage | None,
+        diagnosis_id: UUID | None,
+        binding: InvocationBinding | None,
+    ) -> AgentResult:
         identity = request.identity
         run = self.ledger.state(identity.run_id)
         config_ref = run.config_version
@@ -256,8 +290,11 @@ class AgentGraph:
         )
         stage = stage or STAGES[request.role]
         task_name = task_name or f"{request.role.value} invocation"
+        # Bind the effective request without retaining its conversation.
+        invocation_input = {"request": request, "diagnosis_id": diagnosis_id}
+        input_ref = evidence_ref(invocation_input)
         try:
-            self._sweep(request, binding, run)
+            self._sweep(request, binding, run, input_ref)
             if problem := self._scope_problem(request, binding, run):
                 return self._failed(request, problem)
             task = run.tasks.get(str(identity.task_id))
@@ -271,8 +308,6 @@ class AgentGraph:
                     "Task belongs to another specification or stage",
                 )
             key = str(identity.execution_id)
-            # The start event binds the effective request without retaining its conversation.
-            invocation_input = {"request": request, "diagnosis_id": diagnosis_id}
             start = {
                 "execution_id": identity.execution_id,
                 "agent_id": identity.agent_id,
@@ -281,7 +316,7 @@ class AgentGraph:
                 "task_name": task_name,
                 "stage": stage,
                 "binding": binding,
-                "input_ref": evidence_ref(invocation_input),
+                "input_ref": input_ref,
             }
             started = key in run.executions or key in run.results
             if started:
@@ -358,15 +393,6 @@ class AgentGraph:
                     ErrorCategory.UNEXPECTED_FAILURE,
                     "record_conflict",
                     "Recorded state conflicts with this invocation",
-                ),
-            )
-        except PersistenceFailure:
-            return self._failed(
-                request,
-                _failure(
-                    ErrorCategory.UNEXPECTED_FAILURE,
-                    "evidence_write_failed",
-                    "Evidence could not be persisted",
                 ),
             )
         except ValueError:
@@ -1022,12 +1048,16 @@ class AgentGraph:
         )
 
     def _sweep(
-        self, request: AgentInput, binding: InvocationBinding, run: RunProjection
+        self,
+        request: AgentInput,
+        binding: InvocationBinding,
+        run: RunProjection,
+        input_ref: str,
     ) -> None:
         """Settle every dispatch of this execution that a crash left unsettled (A-4), before anything can fail.
 
-        Each may have reached the provider, so it is audited as a transient failure (one runtime retry through
-        the gate) and then stays charged at its reservation. Audit first, then settle: a crash between the two
+        Each may have reached the provider, so it stays charged at its reservation. A dispatch under
+        containment cannot retry; other orphans consume a runtime retry. Audit first, then settle: a crash between the two
         resumes here without a second audit. Only the recorded binding may sweep; an ended execution cannot
         be settled (the ledger refuses), so its orphans stay charged and listed by unsettled_dispatches.
         """
@@ -1040,18 +1070,37 @@ class AgentGraph:
             or execution.status != Status.RUNNING
             or started is None
             or started.data.get("binding") != redact(plain(binding))
+            or started.data.get("input_ref") != input_ref
         ):
             return
-        for operation_id, lost in self.ledger.lost_dispatches(
-            identity.run_id, identity.execution_id
-        ):
+        dispatches = self.ledger.lost_dispatches(identity.run_id, identity.execution_id)
+        if not dispatches:
+            return
+        control = self.engine.control_for(identity.run_id)
+        for operation_id, lost in dispatches:
+            child = f"{key}:{operation_id}:{lost.dispatch}"
+            held = control.blocked(child)
+            if held and not control.quarantined(key):
+                parent = self.engine._dispatch_scope(
+                    control, identity.run_id, identity.spec_id, identity.execution_id
+                )
+                control.quarantine(parent, "worker_stop_unconfirmed")
             if (
                 self.ledger.find(
                     identity.run_id, "retry.decided", f"{operation_id}:{lost.dispatch}"
                 )
                 is None
             ):
-                self._audit(identity.run_id, operation_id, lost.dispatch, _transient())
+                error = (
+                    _failure(
+                        ErrorCategory.INTERRUPTED,
+                        "quarantined",
+                        "A model call has an unresolved stop request",
+                    )
+                    if held or control.blocked(key)
+                    else _transient()
+                )
+                self._audit(identity.run_id, operation_id, lost.dispatch, error)
             self._settle(identity.run_id, operation_id, lost, DispatchOutcome.ABANDONED)
 
     def _settle(
