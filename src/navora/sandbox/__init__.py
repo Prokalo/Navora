@@ -12,6 +12,7 @@ _LAZY = {
     "backend": ("SandboxUnavailable", "probe"),
     "handler": ("CommandHandler",),
     "model": ("IsolatedModelAdapter",),
+    "runner": ("RunnerEvidence", "RunnerResult", "run_fixture_tests"),
     "process": (
         "ProtocolError",
         "Termination",
