@@ -15,10 +15,18 @@ This catches a rollback past a recorded event. Legacy ledgers provide no
 elapsed-clock evidence for time that passed between their last event and the
 first open. The anchor leaves the event log and its hashes intact.
 
-Time-dependent operations fail with `PersistenceFailure` if the boot epoch
-changes or cannot be verified. Recovery spans process restarts within the same
-host boot. Reopening timed authorizations after a host reboot or transfer to
-another host requires a separately designed reconciliation procedure.
+After a host reboot, the first opener atomically records a new anchor and an
+authorization cutoff. The new clock starts at the wall reading or just past
+recorded history, whichever is later. Earlier approval requests and unused
+retry grant capacity expire at admission. New requests can be issued and
+answered. Run writes resume with the new clock. Replaying earlier history
+still produces the same state, including consumed decisions, retry charges
+and model reservations. A lost model dispatch keeps its existing charge.
+
+If the epoch cannot be verified or its anchor is corrupt, writes fail with
+`PersistenceFailure`. When the host clock is behind recorded history, recovery
+cannot reconstruct elapsed downtime. The cutoff invalidates the prior timed
+authorizations even in that case.
 
 ## Symptoms
 

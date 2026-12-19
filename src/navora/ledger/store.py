@@ -109,6 +109,7 @@ from navora.contracts.event_payloads import (
 from navora.contracts.execution import (
     BudgetKind,
     OperationRecord,
+    HumanRetryGrant,
     ReplayPolicy,
     RetryDecision,
     ToolStatus,
@@ -151,7 +152,12 @@ from navora.contracts.state import (
 )
 from navora.control import Action as ControlAction
 from navora.identifiers import derive
-from navora.ledger.authority import authorize, authorize_lifecycle, pending_decision
+from navora.ledger.authority import (
+    authorize,
+    authorize_lifecycle,
+    expired,
+    pending_decision,
+)
 from navora.ledger.migration import format_v1_projection
 from navora.ledger.projection import (
     MODEL_CHARGE_EVENTS,
@@ -159,6 +165,7 @@ from navora.ledger.projection import (
     BudgetExhausted,
     LedgerEvent,
     RunProjection,
+    DecisionBinding,
     StaleCounter,
     apply,
     model_charges,
@@ -190,6 +197,9 @@ CREATE TABLE IF NOT EXISTS clock_anchor (
 );
 CREATE TABLE IF NOT EXISTS projections (run_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projection_metadata (
+CREATE TABLE IF NOT EXISTS clock_reboot (
+    id INTEGER PRIMARY KEY CHECK (id = 1), cutoff TEXT NOT NULL
+);
     run_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, cursor INTEGER NOT NULL,
     head_hash TEXT NOT NULL, state_hash TEXT NOT NULL, outcome TEXT NOT NULL
 );
@@ -302,46 +312,138 @@ class Ledger:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
             if clock is utc_now:
-                self.clock = self._durable_clock(db)
+                self.clock, self._reboot_cutoff = self._durable_clock(db)
 
     @staticmethod
-    def _durable_clock(db: sqlite3.Connection) -> Clock:
+    def _clock_cutoff(db: sqlite3.Connection) -> datetime | None:
+        row = db.execute("SELECT cutoff FROM clock_reboot WHERE id=1").fetchone()
+        if row is None:
+            return None
+        return Ledger._clock_stamp(row[0])
+
+    @staticmethod
+    def _clock_stamp(value: str) -> datetime:
         try:
-            boot, tick = system_clock.boot_session(), system_clock.elapsed_ns()
+            stamp = datetime.fromisoformat(value)
+            if stamp.utcoffset() == timedelta(0):
+                return stamp
+        except TypeError, ValueError:
+            pass
+        raise PersistenceFailure("Ledger clock anchor is invalid")
+
+    @staticmethod
+    def _clock_anchor(db: sqlite3.Connection) -> tuple[str, datetime, int] | None:
+        row = db.execute(
+            "SELECT boot, stamp, tick FROM clock_anchor WHERE id=1"
+        ).fetchone()
+        if row is None:
+            return None
+        boot, stamp, tick = row
+        try:
+            UUID(boot)
+        except AttributeError, TypeError, ValueError:
+            raise PersistenceFailure("Ledger clock anchor is invalid") from None
+        if not isinstance(tick, int) or tick < 0:
+            raise PersistenceFailure("Ledger clock anchor is invalid")
+        return boot, Ledger._clock_stamp(stamp), tick
+            self._reboot_cutoff = self._clock_cutoff(db)
+
+    @staticmethod
+    def _durable_clock(db: sqlite3.Connection) -> tuple[Clock, datetime | None]:
+        try:
+            boot = system_clock.boot_session()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise PersistenceFailure("Ledger clock epoch is unavailable") from error
-        row = db.execute("SELECT boot, stamp, tick FROM clock_anchor").fetchone()
-        if row is None:
-            stamp = system_clock.wall_now()
-            # A pre-upgrade process could have stamped a deadline one slew ahead.
-            if db.execute("SELECT 1 FROM event_log LIMIT 1").fetchone() is not None:
-                stamp += system_clock.SLEW
-                # A clock step could make even a later sequence older than a prior fact.
-                for (value,) in db.execute(
-                    "SELECT json_extract(event, '$.timestamp') FROM event_log "
-                    "WHERE json_valid(event)"
-                ):
-                    try:
-                        recorded = datetime.fromisoformat(value)
-                    except TypeError, ValueError:
-                        continue  # The affected run's replay handles malformed events.
-                    if recorded.tzinfo is not None and recorded > stamp:
-                        raise PersistenceFailure("Host clock is behind ledger history")
-            db.execute(
-                "INSERT OR IGNORE INTO clock_anchor VALUES (1, ?, ?, ?)",
-                (boot, stamp.isoformat(), tick),
-            )
-            row = db.execute("SELECT boot, stamp, tick FROM clock_anchor").fetchone()
-        saved_boot, saved_stamp, saved_tick = row
-        anchor = datetime.fromisoformat(saved_stamp)
+        saved = Ledger._clock_anchor(db)
+        if saved is None or saved[0] != boot:
+            db.execute("BEGIN IMMEDIATE")
+            saved = Ledger._clock_anchor(db)
+            if saved is None or saved[0] != boot:
+                saved = Ledger._reanchor_clock(db, boot, saved)
+        _, anchor, saved_tick = saved
 
         def now() -> datetime:
-            elapsed = system_clock.elapsed_ns() - saved_tick
-            if saved_boot != boot or elapsed < 0:
-                raise PersistenceFailure("Ledger clock epoch changed")
-            return anchor + timedelta(microseconds=elapsed // 1000)
+            try:
+                elapsed = system_clock.elapsed_ns() - saved_tick
+                if elapsed >= 0:
+                    return anchor + timedelta(microseconds=elapsed // 1000)
+            except (OSError, OverflowError) as error:
+                raise PersistenceFailure("Ledger clock epoch is unavailable") from error
+            raise PersistenceFailure("Ledger clock epoch changed")
 
-        return now
+        now()
+        return now, Ledger._clock_cutoff(db)
+
+    @staticmethod
+    def _reanchor_clock(
+        db: sqlite3.Connection, boot: str, saved: tuple[str, datetime, int] | None
+    ) -> tuple[str, datetime, int]:
+        try:
+            tick = system_clock.elapsed_ns()
+            stamp = system_clock.wall_now()
+            latest = max(
+                (
+                    parsed
+                    for row in db.execute(
+                        "SELECT json_extract(event, '$.timestamp'), "
+                        "COALESCE(json_extract(event, '$.payload.decision.requested_at'), "
+                        "json_extract(event, '$.data.decision.requested_at')), "
+                        "COALESCE(json_extract(event, '$.payload.grant.granted_at'), "
+                        "json_extract(event, '$.data.grant.granted_at')) "
+                        "FROM event_log WHERE json_valid(event)"
+                    )
+                    for value in row
+                    if (parsed := Ledger._historical_stamp(value)) is not None
+                ),
+                default=None,
+            )
+            cutoff = Ledger._clock_cutoff(db)
+            if saved is None and cutoff is None and latest is not None:
+                stamp += system_clock.SLEW
+                if latest > stamp:
+                    raise PersistenceFailure("Host clock is behind ledger history")
+            if saved is not None or cutoff is not None:
+                if saved is not None:
+                    stamp = max(stamp, saved[1] + timedelta(microseconds=1))
+                if latest is not None:
+                    stamp = max(stamp, latest + timedelta(microseconds=1))
+                if cutoff is not None:
+                    stamp = max(stamp, cutoff)
+                db.execute(
+                    "INSERT OR REPLACE INTO clock_reboot VALUES (1, ?)",
+                    (stamp.isoformat(),),
+                )
+            db.execute(
+                "INSERT OR REPLACE INTO clock_anchor VALUES (1, ?, ?, ?)",
+                (boot, stamp.isoformat(), tick),
+            )
+            return boot, stamp, tick
+        except (OSError, OverflowError) as error:
+            raise PersistenceFailure("Ledger clock epoch is unavailable") from error
+
+    @staticmethod
+    def _historical_stamp(value: str | None) -> datetime | None:
+        try:
+            stamp = datetime.fromisoformat(value) if value is not None else None
+        except TypeError, ValueError:
+            return None  # The affected run's replay handles malformed events.
+        return stamp if stamp is not None and stamp.tzinfo is not None else None
+
+    def decision_expired(
+        self,
+        decision: HumanDecisionState,
+        binding: DecisionBinding,
+        now: datetime | None = None,
+    ) -> bool:
+        return expired(decision, binding, now or self.clock(), self._reboot_cutoff)
+
+    def grant_usable(self, grant: HumanRetryGrant, now: datetime | None = None) -> bool:
+        return not self.from_earlier_boot(grant.granted_at) and grant.usable(
+            now or self.clock()
+        )
+
+    def from_earlier_boot(self, timestamp: datetime) -> bool:
+        return self._reboot_cutoff is not None and timestamp < self._reboot_cutoff
 
     @contextmanager
     def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -1064,7 +1166,7 @@ class Ledger:
             binding is None
             or decision is None
             or not binding.consumed
-            or now >= binding.expires_at
+            or self.decision_expired(decision, binding, now)
             or self._revoked(db, state.run.run_id, key)
             or decision.spec_id != operation.spec_id
             or decision.selected_action != Action.APPROVE
@@ -1487,7 +1589,7 @@ class Ledger:
                         spec is not None
                         and any(
                             grant.spec_id == scope_id
-                            and grant.usable(now)
+                            and self.grant_usable(grant, now)
                             and not self._revoked(
                                 db, run_id, grant.decision_id or grant.grant_id
                             )
@@ -1752,7 +1854,7 @@ class Ledger:
             or decision.spec_id != operation.spec_id
             or decision.decision_type != DecisionType.QUARANTINE_RELEASE
             or decision.selected_action != Action.RELEASE_QUARANTINE
-            or now >= binding.expires_at
+            or self.decision_expired(decision, binding, now)
         ):
             raise TransitionRejected(
                 "Quarantine release requires a current scoped decision"
@@ -2803,7 +2905,7 @@ class Ledger:
             "evidence_refs": refs,
         }
         event = LedgerEvent.model_validate({**body, "hash": self._hash(body)})
-        authorize(state, event)
+        authorize(state, event, self._reboot_cutoff)
         transition_cause = (
             self._authorize_gate_transition(db, state, event) if is_transition else None
         )
@@ -3231,7 +3333,12 @@ class Ledger:
                     )
                 )
                 lift_cause = authorize_lifecycle(
-                    state, event, payload.transition, payload.lift_ref, history
+                    state,
+                    event,
+                    payload.transition,
+                    payload.lift_ref,
+                    history,
+                    self._reboot_cutoff,
                 )
             except ValueError as error:
                 raise TransitionRejected(str(error)) from None

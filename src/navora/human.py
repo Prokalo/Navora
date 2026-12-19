@@ -135,7 +135,7 @@ def gate_status(ledger: Ledger, run_id: UUID, decision_id: UUID) -> GateStatus:
         state.decisions[str(decision_id)],
         state.bindings[str(decision_id)],
     )
-    expired = ledger.clock() >= binding.expires_at
+    expired = ledger.decision_expired(decision, binding)
     if decision.status == DecisionStatus.PENDING:
         expired = expired or _revoked(ledger, run_id, decision_id)
         return GateStatus.EXPIRED if expired else GateStatus.PENDING
@@ -177,7 +177,7 @@ class HumanGate:
             if existing is None:
                 break
             binding = state.bindings[str(decision_id)]
-            expired = self.ledger.clock() >= binding.expires_at or _revoked(
+            expired = self.ledger.decision_expired(existing, binding) or _revoked(
                 self.ledger, run_id, decision_id
             )
             # A recorded rejection is final even if recovery happens after expiry.
@@ -186,7 +186,13 @@ class HumanGate:
                 and existing.selected_action != Action.APPROVE
                 and (
                     existing.selected_action == Action.REJECT
-                    or binding.consumed
+                    or (
+                        binding.consumed
+                        and (
+                            existing.selected_action == Action.CANCEL
+                            or not self.ledger.from_earlier_boot(existing.requested_at)
+                        )
+                    )
                     or not expired
                 )
             )
@@ -303,7 +309,9 @@ class HumanGate:
     ) -> str | None:
         if decision.status != DecisionStatus.PENDING:
             return "The request has already been used"
-        if self.ledger.clock() >= state.bindings[str(decision.decision_id)].expires_at:
+        if self.ledger.decision_expired(
+            decision, state.bindings[str(decision.decision_id)]
+        ):
             return "The request has expired"
         if (reply.project_id, reply.run_id, reply.spec_id) != (
             state.run.project_id,
@@ -336,7 +344,7 @@ class HumanGate:
         binding = state.bindings[str(decision_id)]
         if binding.consumed:
             return decision
-        if self.ledger.clock() >= binding.expires_at or _revoked(
+        if self.ledger.decision_expired(decision, binding) or _revoked(
             self.ledger, run_id, decision_id
         ):
             raise PersistenceFailure("The authorization expired or was revoked")

@@ -320,10 +320,15 @@ def test_ps01_a_live_writer_cannot_extend_legacy_history(ledger, intake, histori
         else:
             ledger.record(run_id, "run.created", "run", data)
 
-    reopened = Ledger(ledger.path, clock=ledger.clock)
+    reopened = Ledger(ledger.path)
     assert reopened.replay(run_id) == reopened.state(run_id)
     with closing(sqlite3.connect(ledger.path)) as db:
-        assert tuple(db.iterdump()) == before
+        after = tuple(db.iterdump())
+    assert sum(row.startswith('INSERT INTO "clock_anchor"') for row in after) == 1
+    assert (
+        tuple(row for row in after if not row.startswith('INSERT INTO "clock_anchor"'))
+        == before
+    )
 
 
 def test_ps03_concurrent_committed_notifications_share_one_outbox_receipt(

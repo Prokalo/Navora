@@ -1906,7 +1906,9 @@ class ToolEngine:
                 )
             key = str(context.approval_id)
             # The revocation fact too: the clock may read earlier than it.
-            if self.ledger.clock() >= state.bindings[key].expires_at or (
+            if self.ledger.decision_expired(
+                state.decisions[key], state.bindings[key]
+            ) or (
                 self.ledger.find(context.run_id, "human.invalidated", key) is not None
             ):
                 return _deny(

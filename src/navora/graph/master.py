@@ -1456,7 +1456,7 @@ class MasterGraph:
 
     def _open_grant(self, run_id: UUID, spec_id: UUID) -> bool:
         return any(
-            grant.spec_id == spec_id and grant.usable(self.s.ledger.clock())
+            grant.spec_id == spec_id and self.s.ledger.grant_usable(grant)
             for grant in self.s.state(run_id).grants.values()
         )
 
