@@ -8,12 +8,16 @@ against the role's real output contract. Nothing here sends a request.
 import hashlib
 import json
 import math
+from base64 import urlsafe_b64encode
 from collections.abc import Callable
+from importlib.metadata import files as distribution_files
 from importlib.metadata import version
 from pathlib import Path
 
+from langsmith import tracing_context
 from pydantic import JsonValue, ValidationError
 
+from navora.baml_client.inlinedbaml import get_baml_files
 from navora.baml_client.sync_client import b as _generated
 from navora.baml_client.types import ContextTurn
 from navora.context.builder import Kind
@@ -34,9 +38,10 @@ from navora.graph.models import (
 from navora.tools.contracts import ToolCall
 
 BAML_SOURCE = Path(__file__).parents[3] / "baml_src"
-# BAML 0.226.3 reads these to ship traces to a hosted service. A per-call `env` override with
-# `None` hides them from the runtime without touching `os.environ`.
-OFFLINE_ENV: dict[str, str | None] = {"BOUNDARY_API_KEY": None, "BOUNDARY_SECRET": None}
+# BAML reads these for trace sinks. Per-call overrides leave the host environment intact.
+OFFLINE_ENV: dict[str, str | None] = dict.fromkeys(
+    ("BOUNDARY_API_KEY", "BOUNDARY_SECRET", "BAML_TRACE_FILE")
+)
 b = _generated.with_options(env=OFFLINE_ENV)
 FUNCTIONS = {
     role: f"{role.name.capitalize()}Step" for role in Role if role in ROLE_SCHEMAS
@@ -64,9 +69,35 @@ def prompt_digest(messages: list[dict[str, str]]) -> str:
 
 
 def source_digest() -> str:
-    files = sorted(BAML_SOURCE.glob("*.baml"))
+    source = get_baml_files()
+    if not source:
+        raise RuntimeError("BAML prompt assets are missing")
+    # The generated client embeds the exact source files it renders and parses.
+    embedded = next(
+        (
+            path
+            for path in distribution_files("navora") or ()
+            if path.as_posix() == "navora/baml_client/inlinedbaml.py"
+            and Path(path.locate())
+            == Path(__file__).parents[1] / "baml_client/inlinedbaml.py"
+        ),
+        None,
+    )
+    if embedded is not None:
+        digest = hashlib.sha256(Path(embedded.locate()).read_bytes()).digest()
+        encoded = urlsafe_b64encode(digest).decode().rstrip("=")
+        if (
+            embedded.hash is None
+            or embedded.hash.mode != "sha256"
+            or embedded.hash.value != encoded
+        ):
+            raise RuntimeError("Installed BAML prompt assets failed integrity check")
+    elif {path.name: path.read_bytes() for path in BAML_SOURCE.glob("*.baml")} != {
+        name: value.encode() for name, value in source.items()
+    }:
+        raise RuntimeError("BAML prompt assets are missing or differ from the client")
     return hashlib.sha256(
-        b"".join(f.name.encode() + f.read_bytes() for f in files)
+        b"".join(name.encode() + source[name].encode() for name in sorted(source))
     ).hexdigest()
 
 
@@ -161,6 +192,7 @@ class BamlModelAdapter:
     def identity(self, role: Role) -> dict[str, str]:
         return identity(role)
 
+    @tracing_context(enabled=False)
     def complete(
         self,
         request: ModelRequest,

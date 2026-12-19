@@ -135,9 +135,10 @@ the file is missing or malformed, every tool call is denied. The file is
 the one in this source checkout, wherever the process starts; pass an absolute
 `Runtime(revocations=...)` to use another.
 
-An installed package ships no `config/` and no revocation file. Run it from a directory that
-holds your `config/`, and give the graph demo the owner's file:
-`python -m navora.graph.demo --revocations /absolute/path/revocations.yaml`.
+For an installed package, give the graph demo the owner's policy directory:
+`python -m navora.graph.demo --policy /absolute/path/config`. The demo reads
+`revocations.yaml` from that directory on each tool operation. Use
+`--revocations /absolute/path/revocations.yaml` to select a different file.
 
 ### Answering a request
 
@@ -190,6 +191,8 @@ Prompts live in `baml_src/` as one typed function per role (`OrchestratorStep`,
 `ResearcherStep`, `PlannerStep`, `BuilderStep`, `ReviewerStep`) with shared
 templates and `test` cases. The generated client in `src/navora/baml_client/` is
 checked in and never hand-edited. `baml-py` is pinned to the generator version.
+The wheel includes the exact BAML source embedded by the generator. Prompt
+identity uses the same source digest in an installed wheel and a checkout.
 
 - Regenerate: `uv run baml-cli generate` (`tests/unit/test_baml.py` fails on drift).
 - List the prompt tests: `uv run baml-cli test --list`. Do not run them without

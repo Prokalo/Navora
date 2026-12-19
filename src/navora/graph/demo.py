@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from navora.config import ConfigurationError
 from navora.contracts.monitor import project_tasks
 from navora.contracts.state import AcceptanceCriterion, Action, Requirement
 from navora.graph.mocks import MockModel, MockWorld
@@ -31,9 +32,9 @@ _CHILDREN = tuple(
 )
 
 
-def _demo_policy(config: Path) -> Policy:
+def _demo_policy(config: Path | None) -> Policy:
     """The shipped policy allows no human responder; the demo adds a mock one."""
-    data = (load_policy(config) if config.is_dir() else Policy()).model_dump()
+    data = (load_policy(config) if config is not None else Policy()).model_dump()
     data["security"]["human_approval"] |= {
         "allowed_actors": ["demo-owner"],
         "allowed_chats": ["demo-chat"],
@@ -44,9 +45,18 @@ def _demo_policy(config: Path) -> Policy:
 def run_demo(
     path: Path,
     *,
-    config: Path = Path("config"),
-    revocations: Path = OWNER_REVOCATIONS,
+    config: Path | None = None,
+    revocations: Path | None = None,
 ) -> tuple[str, ...]:
+    if revocations is None:
+        revocations = (
+            OWNER_REVOCATIONS
+            if config is None
+            else config.resolve() / "revocations.yaml"
+        )
+    if config is None and Path("config").is_dir():
+        config = Path("config")
+    policy = _demo_policy(config)
     world = MockWorld(
         score=85,
         children=_CHILDREN,
@@ -68,7 +78,7 @@ def run_demo(
         database=path / "navora.db",
         repository=path / "repository",
         workspaces=path / "workspaces",
-        policy=_demo_policy(config),
+        policy=policy,
         model=MockModel(world),
         backend=world,
         transport=transport,
@@ -146,17 +156,28 @@ def run_demo(
 
 def main() -> None:
     parser = ArgumentParser(description="Run the core graph demo offline.")
+    parser.add_argument("--policy", type=Path, help="owner policy directory")
     parser.add_argument(
         "--revocations",
         type=Path,
-        default=OWNER_REVOCATIONS,
-        help="absolute path to the owner's revocations.yaml (needed when installed)",
+        help="absolute path to revocations.yaml (defaults to the selected policy directory)",
     )
-    revocations = parser.parse_args().revocations
-    if not revocations.is_absolute():
+    options = parser.parse_args()
+    if options.revocations is not None and not options.revocations.is_absolute():
         parser.error("--revocations must be an absolute path")
     with TemporaryDirectory(prefix="navora-graph-") as directory:
-        print("\n".join(run_demo(Path(directory), revocations=revocations)))
+        try:
+            print(
+                "\n".join(
+                    run_demo(
+                        Path(directory),
+                        config=options.policy,
+                        revocations=options.revocations,
+                    )
+                )
+            )
+        except ConfigurationError as error:
+            parser.error(str(error))
 
 
 if __name__ == "__main__":
