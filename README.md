@@ -135,6 +135,11 @@ the file is missing or malformed, every tool call is denied. The file is
 the one in this source checkout, wherever the process starts; pass an absolute
 `Runtime(revocations=...)` to use another.
 
+Navora checks current revocations for both the caller and the result-producing tool
+before disclosing stored evidence. Direct reads, lists, searches, cached answers,
+and tool results in resumed model context use that check. The ledger retains results
+and audit records for replay.
+
 For an installed package, give the graph demo the owner's policy directory:
 `python -m navora.graph.demo --policy /absolute/path/config`. The demo reads
 `revocations.yaml` from that directory on each tool operation. Use
