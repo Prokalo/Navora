@@ -4,13 +4,53 @@ from uuid import uuid4
 
 import pytest
 from factory import Factory
+from int_executor_support import Clock
 from test_int_agent_retry import Crash
 
 from navora import clock
 from navora.contracts.committed_events import ReconciliationReport
 from navora.contracts.model import DispatchOutcome
 from navora.contracts.state import Action, Status
+from navora.graph.mocks import MockModel
+from navora.ledger.locks import RunLocked
 from navora.ledger.store import Ledger, LedgerConflict
+
+
+def test_runtime_lock_excludes_a_second_driver_during_master_model_dispatch(
+    tmp_path, monkeypatch
+):
+    factory = Factory(tmp_path, monotonic=Clock())
+    contender = factory.runtime
+    owner = factory.restart()
+    entered, release = Event(), Event()
+    requests = []
+    complete = MockModel.complete
+
+    def hold(model, request, **kwargs):
+        if not requests:
+            requests.append(request)
+            entered.set()
+            assert release.wait(10)
+        return complete(model, request, **kwargs)
+
+    monkeypatch.setattr(MockModel, "complete", hold)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        active = pool.submit(factory.start)
+        try:
+            assert entered.wait(10)
+            run_id = requests[0].run_id
+            before = contender.ledger.events(run_id)
+            with pytest.raises(RunLocked):
+                contender.resume(run_id)
+            assert contender.ledger.events(run_id) == before
+        finally:
+            release.set()
+        waiting = active.result(timeout=10)
+    assert waiting.status == Status.WAITING and waiting.pending.type == "APPROVAL"
+    assert contender.resume(run_id).pending == waiting.pending
+    assert (
+        owner.ledger.find(run_id, "agent.failed", str(requests[0].execution_id)) is None
+    )
 
 
 def test_startup_recovers_an_independent_run_while_another_is_held(
