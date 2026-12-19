@@ -4,6 +4,8 @@ SPEC-002.3 names: `ToolPolicy` is the policy fields of `ToolDefinition`, agent e
 `model_callable`, graph eligibility is a Controller grant, and `ConfigSnapshot` is `navora.policy.Policy`.
 """
 
+from __future__ import annotations
+
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, replace
@@ -193,6 +195,9 @@ class ToolContext:
     )
     # Set by the engine for each dispatch; never part of the recorded binding.
     cancel: Cancellation | None = field(default=None, compare=False)
+    current_revocations: Callable[[], Revocations | None] = field(
+        default=lambda: None, compare=False, repr=False
+    )
 
 
 def _strict(model: type[BaseModel], value) -> BaseModel:

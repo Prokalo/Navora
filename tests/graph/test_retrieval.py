@@ -34,3 +34,94 @@ def test_artifacts_are_scoped(ledger, run_id, intake, tmp_path, own_scope):
         assert result.output["content"] == "a long log"
     else:
         assert result.status == ToolStatus.FAILED and result.output is None
+
+
+def test_revocation_covers_cached_and_indirect_disclosure(
+    ledger, run_id, intake, tmp_path
+):
+    from navora.ledger.redaction import canonical
+    from navora.ledger.store import Ledger
+    from navora.tools.contracts import Revocation, Revocations, ToolDefinition
+    from navora.tools.retrieval import Content, NoArguments
+
+    spec_id = initialize_root(ledger, run_id, intake)
+    context = ToolContext(
+        run_id=run_id, spec_id=spec_id, actor=Actor.BUILDER, repository=tmp_path
+    )
+    tools = retrieval_tools(ledger)
+    source = ToolDefinition(
+        **{
+            **vars(tools[0]),
+            "name": "source_tool",
+            "input_model": NoArguments,
+            "output_model": Content,
+            "handler": lambda *_: Content(ref="external", content="private result"),
+        }
+    )
+    current = Revocations()
+
+    def engine(db):
+        return ToolEngine(
+            db,
+            ToolRegistry((*retrieval_tools(db), source)),
+            Policy(),
+            revocations=lambda: current,
+        )
+
+    executor = engine(ledger)
+
+    def call(name, arguments, *, key=None, actor=Actor.BUILDER):
+        from dataclasses import replace
+
+        return executor.execute(
+            replace(context, actor=actor),
+            ToolCall(call_id=key or name, name=name, arguments=arguments),
+            operation_key=key or name,
+        )
+
+    result = call("source_tool", {})
+    assert result.status == ToolStatus.COMPLETED
+    ref = result.result_ref
+    copied = archived_event(
+        ledger,
+        run_id,
+        spec_id,
+        "context.compacted",
+        "copied",
+        {},
+        evidence=(canonical(result.output), "unrelated private result"),
+    )
+    args = {"ref": ref}
+    retrieval = call("get_tool_result", args)
+    assert retrieval.status == ToolStatus.COMPLETED
+    assert call("read_artifact", {"ref": copied.evidence_refs[0]}).output
+    assert ref in call("list_artifacts", {}).output["refs"]
+    assert ref in call("search_artifacts", {"query": "private result"}).output["refs"]
+
+    current = Revocations(
+        entries=(Revocation(actor=Actor.BUILDER, tool="source_tool"),)
+    )
+    for _ in range(2):
+        assert call("get_tool_result", args).output is None
+        assert call("get_tool_result", args, key=f"fresh-{uuid4()}").output is None
+        for blocked in (ref, retrieval.result_ref, copied.evidence_refs[0]):
+            assert (
+                call(
+                    "read_artifact",
+                    {"ref": blocked},
+                    key=f"read-{uuid4()}",
+                    actor=Actor.REVIEWER,
+                ).output
+                is None
+            )
+        for name, arguments in (
+            ("list_artifacts", {}),
+            ("search_artifacts", {"query": "private result"}),
+        ):
+            assert call(name, arguments).output is None
+            visible = call(name, arguments, key=f"fresh-{uuid4()}").output["refs"]
+            assert copied.evidence_refs[1] in visible
+            assert ref not in visible
+            assert retrieval.result_ref not in visible
+            assert copied.evidence_refs[0] not in visible
+        executor = engine(Ledger(ledger.path))
