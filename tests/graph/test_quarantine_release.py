@@ -11,8 +11,8 @@ import tool_harness as harness
 from helpers import archived_event
 from int_executor_support import Clock as MonotonicClock
 from int_executor_support import tuned, world
-from test_ry_quarantine_process import limits, stuck
-from tool_harness import Spy, read_tool, run, write_tool
+from test_ry_quarantine_process import limits
+from tool_harness import Done, Spy, read_tool, run, write_tool
 
 from navora.contracts.committed_events import CommittedEvent, OperationSettled
 from navora.contracts.execution import ToolStatus
@@ -77,12 +77,14 @@ def stalled(
     On the real clock a loaded host could expire the deadline before the handler ran.
     """
     clock = MonotonicClock()
-    work = stuck(spy, release)
 
     def blocked(context, arguments):
         clock.now += 1
         try:
-            return work(context, arguments)
+            spy.calls.append(context)
+            if len(spy.calls) == 1:
+                release.wait()
+            return Done()
         finally:
             if finished:
                 finished.set()

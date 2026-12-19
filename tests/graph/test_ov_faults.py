@@ -14,7 +14,7 @@ from factory import INTEGRATION, THREE, Factory
 from int_executor_support import Clock
 from test_recovery import MUTATIONS, drive, summary
 
-from navora.contracts.committed_events import _PAYLOAD_TYPES
+from navora.contracts.committed_events import _PAYLOAD_TYPES, ModelTerminationObserved
 from navora.contracts.state import Status
 from navora.graph.recovery import rebuild_projections
 from navora.ledger.store import PersistenceFailure
@@ -194,8 +194,9 @@ def test_ov13_a_lost_rework_reservation_is_charged_on_resume_not_escalated(
     assert len(factory.state(done).reservations) == 1
 
 
-def test_ov16_there_are_87_committed_event_families():
-    assert len(_PAYLOAD_TYPES) == 87
+def test_ov16_there_are_88_committed_event_families():
+    assert len(_PAYLOAD_TYPES) == 88
+    assert _PAYLOAD_TYPES["model.termination_observed"] is ModelTerminationObserved
 
 
 def test_ov16_rebuilding_a_current_ledger_keeps_every_historical_byte(tmp_path):

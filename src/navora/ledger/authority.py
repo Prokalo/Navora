@@ -96,9 +96,13 @@ def authorize_lifecycle(
         None,
     )
     binding = state.bindings.get(str(approval.decision_id)) if approval else None
+    renewing = (
+        intent.cause == Cause.APPROVAL_RENEWAL
+        and intent.next_stage == Stage.HUMAN_APPROVAL
+    )
     if approval is not None and (
         binding is None
-        or expired(approval, binding, event.timestamp, cutoff)
+        or (not renewing and expired(approval, binding, event.timestamp, cutoff))
         or binding.action != "merge"
         or (approval.commit_sha, approval.pr_url)
         != (state.delivery.commit_sha, state.delivery.pr_url)

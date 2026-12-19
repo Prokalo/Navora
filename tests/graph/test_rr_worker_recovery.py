@@ -47,7 +47,10 @@ def test_startup_recovers_an_independent_run_while_another_is_held(
         )
 
 
-@pytest.mark.parametrize("handoff", ["release", "reboot", "cancel"])
+@pytest.mark.parametrize(
+    "handoff",
+    ["release", "reboot", "cancel", "cancel-after-reboot", "cancel-after-unconfirmed"],
+)
 def test_runtime_releases_only_the_verified_dispatch_and_uses_one_retry(
     tmp_path, monkeypatch, handoff
 ):
@@ -101,11 +104,27 @@ def test_runtime_releases_only_the_verified_dispatch_and_uses_one_retry(
         assert not factory.events(paused, "control.released")
         assert factory.world.invocations == []
         return
+    if handoff == "cancel-after-unconfirmed":
+        runtime.ledger._record_model_termination(
+            **dispatched, reason="deadline", confirmed_gone=False
+        )
+    if handoff == "cancel-after-reboot":
+        boot = str(uuid4())
+        monkeypatch.setattr(clock, "boot_session", lambda: boot)
+        runtime = factory.restart()
+        paused = runtime.resume(run_id)
     again = factory.reply(paused, Action.RELEASE_QUARANTINE)
     assert (
         again.status == Status.PAUSED
         and again.pending.decision_id != paused.pending.decision_id
     )
+    if handoff in {"cancel-after-reboot", "cancel-after-unconfirmed"}:
+        assert factory.reply(again, Action.CANCEL).status == Status.CANCELLED
+        assert not factory.events(paused, "control.released")
+        (settled,) = factory.events(paused, "model.settled")
+        assert settled.data["settlement"]["outcome"] == DispatchOutcome.ABANDONED
+        assert factory.world.invocations == []
+        return
     ledger = runtime.ledger
     with pytest.raises(ValueError, match="dispatch reservation"):
         ledger._record_model_termination(
