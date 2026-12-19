@@ -21,6 +21,7 @@ from navora.config import ConfigurationError, NonEmptyString, read_yaml
 from navora.contracts.execution import ReplayPolicy, ToolStatus
 from navora.contracts.state import ErrorCategory, ExecutionError, Record, Role
 from navora.ledger.redaction import canonical
+from navora.sandbox.admission import IsolatedHandler
 
 ToolName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")]
 # Stable releases only.
@@ -493,7 +494,10 @@ def _validate(tool: ToolDefinition) -> None:
     )
     # Real merge or deployment also requires O-28 (docs/architecture/SPEC-002-ROADMAP.md).
     _require(
-        read_only or tool.mock,
+        # Real controlled execution is registrable only as an IsolatedHandler (the engine admits it per dispatch).
+        read_only
+        or tool.mock
+        or (tool.risk == Risk.T3 and isinstance(tool.handler, IsolatedHandler)),
         "Unsafe operations must be mocked until isolation is verified",
     )
     for model in (tool.input_model, tool.output_model):
