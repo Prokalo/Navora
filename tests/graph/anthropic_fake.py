@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 
 import httpx2
 
@@ -20,6 +21,7 @@ def stream(
     blocks=None,
     cut_after=None,
     extra_usage=None,
+    delay=0.0,
 ):
     """A Messages server-sent-event stream. `blocks` replaces the one text block; `cut_after` drops the connection."""
     usage = {"input_tokens": input_tokens, "output_tokens": 1} | (extra_usage or {})
@@ -48,6 +50,7 @@ def stream(
         for number, chunk in enumerate(chunks):
             if cut_after is not None and number >= cut_after:
                 raise httpx2.RemoteProtocolError("peer closed the stream")
+            time.sleep(delay)
             yield chunk
 
     return httpx2.Response(
