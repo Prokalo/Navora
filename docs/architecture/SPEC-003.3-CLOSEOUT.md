@@ -10,7 +10,7 @@ Offline only: a fake HTTP transport stands in for the provider, no request left 
 |---|---|
 | `AnthropicModelAdapter`: BAML render and parse, Pydantic validation, one streamed Messages request per dispatch | `src/navora/providers/anthropic_messages.py` |
 | Optional `anthropic` extra (`uv sync --extra anthropic`); the core imports no SDK | `pyproject.toml`, `uv.lock` |
-| In-memory Anthropic and 81 adapter tests; the contract suite also runs the real adapter | `tests/graph/anthropic_fake.py`, `test_anthropic_adapter.py`, `test_provider_contract.py` |
+| In-memory Anthropic and 84 adapter tests; the contract suite also runs the real adapter | `tests/graph/anthropic_fake.py`, `test_anthropic_adapter.py`, `test_provider_contract.py` |
 | Two edits to existing guards: the SDK may be imported by the adapter module only, and `max_retries=0` is not a hidden retry | `test_provider_sdk.py`, `test_rp_hidden_retries.py` |
 
 ## How it maps the 003.2 contract

@@ -616,3 +616,30 @@ def test_p15_a_connection_that_failed_before_sending_is_free_and_retried(rig):
         ChargeBasis.UNBILLED,
     )
     assert refused.usage == Usage() and done.outcome == DispatchOutcome.RESPONDED
+
+
+def test_p10_a_silent_read_is_bounded_even_with_no_deadline():
+    adapter, transport = make(answer())
+    adapter.complete(request(note()))
+    adapter.complete(request(note()), seconds=5)
+    reads = [r.extensions["timeout"]["read"] for r in transport.requests]
+    assert reads == [60.0, 5.0]
+
+
+def test_p10_a_worker_that_dies_of_a_base_exception_surfaces_it_not_an_index_error():
+    class Stop(BaseException):
+        pass
+
+    def die(http):
+        raise Stop
+
+    adapter, _ = make(die)
+    with pytest.raises(Stop):
+        adapter.complete(request(note()))
+
+
+def test_p01_the_client_factory_refuses_when_not_activated():
+    adapter, transport = make(answer(), activated=False)
+    with pytest.raises(LiveInferenceDisabled):
+        adapter.client()
+    assert transport.requests == []
