@@ -55,18 +55,19 @@ def anthropic_adapter(transport):
     )
 
 
-BAML = pytest.param(
-    lambda transport: BamlModelAdapter(100_000, 1_000, offline_transport=transport),
-    id="baml",
-)
+def baml(transport):
+    return BamlModelAdapter(100_000, 1_000, offline_transport=transport)
+
+
+BAML = pytest.param(baml, id="baml")
 ADAPTERS = [BAML, pytest.param(anthropic_adapter, id="anthropic")]
 # These script a failure object or read the transport's keywords: only a transport that is a Python callable can.
 CALLABLE_TRANSPORT = [BAML]
 
 
-def tokens(usage):
-    """What a provider reports: the Messages API has no cost field, so only the token counts are compared."""
-    return usage.input_tokens, usage.output_tokens
+def reported(make, usage):
+    """BAML passes the whole usage through; the Messages API has no cost field, so only its token counts compare."""
+    return usage if make is baml else (usage.input_tokens, usage.output_tokens)
 
 
 CALL = {"call_id": "call-1", "name": "not_a_tool", "arguments_json": '{"path": "/"}'}
@@ -181,7 +182,9 @@ UNUSABLE = {
 @pytest.mark.parametrize("make", ADAPTERS)
 def test_pc06_a_usable_reply_carries_the_usage_the_transport_reported(make):
     transport, _ = scripted(TransportReply(text=reply(tool_calls=[CALL]), usage=USAGE))
-    assert tokens(make(transport).complete(request()).usage) == tokens(USAGE)
+    assert reported(make, make(transport).complete(request()).usage) == reported(
+        make, USAGE
+    )
 
 
 @pytest.mark.parametrize("make", ADAPTERS)
@@ -190,7 +193,7 @@ def test_pc06_an_unusable_reply_still_carries_its_usage(make, raw):
     transport, _ = scripted(TransportReply(text=raw, usage=USAGE))
     with pytest.raises(InvalidDecision) as caught:
         make(transport).complete(request())
-    assert tokens(caught.value.usage) == tokens(USAGE)
+    assert reported(make, caught.value.usage) == reported(make, USAGE)
 
 
 @pytest.mark.parametrize("make", ADAPTERS)
