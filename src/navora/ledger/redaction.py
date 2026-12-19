@@ -27,9 +27,16 @@ _PREFIXED_TELEGRAM_TOKEN = re.compile(
     rf"(?<!-[0-9a-f]{{4}}-)(?<!{_UUID4}:merge:)(?<!{_UUID4}:deploy:)\b[0-9]{{6,}}:{_UUID4}(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
-_CREDENTIAL_CONTAINERS = re.compile(
-    r"(?i)^(?:.*[_-])?(?:credentials?|api[_-]?key|private[_-]?key|access[_-]?token)$"
+_CREDENTIAL_KEYS = re.compile(
+    r"(?i)^(?:.*[_-])?(?:password|passwd|secret|token|auth[ _-]?token|"
+    r"access[_-]?token|authorization|credentials?|api[_-]?key|private[_-]?key)$"
 )
+_AUTHORIZATION_POLICY = {
+    "default_policy": "deny",
+    "allow_unrestricted_shell": False,
+    "allow_agent_policy_changes": False,
+}
+
 _CREDENTIAL_ASSIGNMENT = re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?token)=[^\s&;]+")
 _SECRET_VALUES = (
     re.compile(r"\b(?:sk|gsk|rk)[-_][A-Za-z0-9_\-]{16,}"),
@@ -43,6 +50,20 @@ _SECRET_VALUES = (
     ),
     re.compile(r"(?i)(?<=password=)[^\s&;]+"),
 )
+
+
+def _is_authorization_policy(key: str, value: JsonValue) -> bool:
+    # The built-in deny-only policy uses this name for settings, without credentials.
+    return (
+        key == "authorization"
+        and isinstance(value, dict)
+        and all(
+            name in _AUTHORIZATION_POLICY
+            and type(setting) is type(_AUTHORIZATION_POLICY[name])
+            and setting == _AUTHORIZATION_POLICY[name]
+            for name, setting in value.items()
+        )
+    )
 
 
 def redact_text(value: str, *, historical: bool = False) -> str:
@@ -65,8 +86,8 @@ def redact(value: JsonValue, *, historical: bool = False) -> JsonValue:
                 if (isinstance(item, str) and _SENSITIVE_KEYS.match(key))
                 or (
                     not historical
-                    and isinstance(item, (dict, list, tuple))
-                    and _CREDENTIAL_CONTAINERS.match(key)
+                    and _CREDENTIAL_KEYS.match(key)
+                    and not _is_authorization_policy(key, item)
                 )
                 else redact(item, historical=historical)
             )

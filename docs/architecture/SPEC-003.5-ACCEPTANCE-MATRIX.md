@@ -89,3 +89,22 @@ trusted injected client.
 Round 2 code checkpoint `065c590` passed 108 focused dispatch, demo, BAML and
 committed-event tests, plus 43 export and installed-package tests. All eight
 GitHub CI test shards and the quality check passed on that checkpoint.
+
+
+### Round 3 redaction
+
+Current rules redact values under credential keys regardless of their JSON type.
+Historical verification keeps the original rules and addresses. Token counts
+and the deny-only authorization policy retain their values.
+
+The free-text rule recognizes `password=value`. It does not recognize
+`password: value` or `{"password": "value"}` embedded in a plain-text string.
+This limit also applies to generic `token=` and `client_secret=` assignments
+and `Authorization: Basic …` headers.
+
+A historical effective-configuration pin can differ under current redaction.
+`AgentConfig.agent_reasoning` admits arbitrary JSON, so a historical pin can
+contain a nested value such as `{"token": {"v": "fixture"}}`. The historical
+and current digests differ for that value. The configuration compatibility
+check still uses the current digest. This round changes credential redaction
+and its evidence, without changing configuration-pin authority.

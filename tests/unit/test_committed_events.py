@@ -23,7 +23,7 @@ from navora.contracts.state import (
     Requirement,
     SpecState,
 )
-from navora.ledger.redaction import REDACTED, redact_text
+from navora.ledger.redaction import REDACTED, redact, redact_text
 from navora.ledger.store import IntegrityFailure, Ledger, LedgerConflict
 from navora.ledger.wire import decode_ledger_event
 
@@ -56,6 +56,33 @@ def test_transition_keys_with_numeric_components_preserve_identity(key):
 )
 def test_standalone_numeric_uuid4_credential_is_redacted(secret):
     assert "4f8a2b3c" not in redact_text(secret)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("password", ["plain fixture"]),
+        ("passwd", ["plain fixture"]),
+        ("token", {"v": "plain fixture"}),
+        ("auth_token", {"v": "plain fixture"}),
+        ("auth token", {"v": "plain fixture"}),
+        ("authorization", {"default_policy": "fixture credential"}),
+        ("authorization", {"allow_unrestricted_shell": 0}),
+        ("secret", 4242424242),
+    ],
+)
+def test_sensitive_keys_redact_non_string_values_only_under_current_rules(key, value):
+    record = {key: value, "input_tokens": 17, "output_tokens": 8, "token_count": 25}
+    assert redact(record) == {**record, key: REDACTED}
+    assert redact(record, historical=True) == record
+
+
+def test_deny_only_authorization_policy_is_preserved():
+    from navora.policy import Policy
+
+    policy = Policy().model_dump(mode="json")
+    assert redact(policy) == policy
+    assert redact(policy, historical=True) == policy
 
 
 @pytest.fixture
