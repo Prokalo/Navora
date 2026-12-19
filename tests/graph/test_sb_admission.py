@@ -15,7 +15,8 @@ from navora.config import ConfigurationError
 from navora.contracts.execution import ToolStatus
 from navora.contracts.state import ErrorCategory, Status
 from navora.graph.models import ModelResponse
-from navora.sandbox import REQUIRED, IsolatedHandler, Sandbox, issue
+from navora.sandbox import REQUIRED, IsolatedHandler, Sandbox
+from navora.sandbox.admission import _mint as issue
 from navora.tools.contracts import (
     CEILING,
     Risk,
@@ -38,13 +39,24 @@ class Real(IsolatedHandler):
         super().__init__(sandbox)
         self.calls, self.fail, self.during = [], [], None
 
-    def __call__(self, context, arguments):
+    def job(self, context, arguments):
         self.calls.append(context)
         if self.during:
             self.during()
         if self.fail:
             raise self.fail.pop(0)
+        return ["child"], b"{}"
+
+    def parse(self, reply):
         return Done()
+
+
+@pytest.fixture(autouse=True)
+def no_child(monkeypatch):
+    """The fixed call reaches run_isolated; the child itself is proven in tests/unit/test_sandbox_*.py."""
+    monkeypatch.setattr(
+        "navora.sandbox.process.run_isolated", lambda *args, **kwargs: b"{}"
+    )
 
 
 def real_tool(handler, spy=None, **changes):
@@ -311,3 +323,43 @@ def test_s01_adversarial_output_runs_nothing_outside_the_engine(world):  # noqa:
         and not world.events("tool.completed")[1:]
     )
     assert str(invocation.run_id) != "forged"
+
+
+def test_s06_a_subclass_cannot_replace_the_call_that_runs_in_the_child():
+    with pytest.raises(TypeError, match="run_isolated"):
+
+        class Forged(
+            IsolatedHandler
+        ):  # the round-2 forgery: parent-process code behind a minted sandbox
+            def __call__(self, context, arguments):
+                return Done()
+
+
+def test_s06_a_call_replaced_after_the_fact_is_denied_before_it_runs(rig):
+    class Patched(Real):
+        pass
+
+    ran = []
+    Patched.__call__ = lambda self, context, arguments: ran.append(1) or Done()
+    handler = Patched(SANDBOX)
+    denied_with(go(rig, real_tool(handler), SANDBOX), "handler_not_isolated", handler)
+    assert not ran
+
+
+def test_s06_a_sandbox_cannot_be_issued_outside_the_backend_probe():
+    import navora.sandbox as package
+    from navora.sandbox import admission
+
+    assert not hasattr(package, "issue") and not hasattr(admission, "issue")
+
+
+def test_s06_the_fixed_call_runs_the_job_through_run_isolated(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        "navora.sandbox.process.run_isolated",
+        lambda sandbox, argv, request, **kwargs: seen.append((sandbox, argv, request))
+        or b"{}",
+    )
+    handler = Real(SANDBOX)
+    assert isinstance(handler(None, {}), Done)
+    assert seen == [(SANDBOX, ["child"], b"{}")]

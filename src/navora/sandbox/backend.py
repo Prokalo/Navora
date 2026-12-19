@@ -12,7 +12,8 @@ Policy (deny by default; `profile()` is the exact text):
   the directory that contains it (listing only), system libraries (/usr/lib, /System, dyld cache) and
   Homebrew library trees (/opt/homebrew, /usr/local). Metadata (stat) of any path is readable.
 - Write: the scratch directory and /dev/null.
-- Execute: only files under the base interpreter prefix (the initial exec). No fork, no other exec.
+- Execute: only files under the Python base prefix (the interpreter and anything installed there). Fork is denied,
+  so an executed program replaces the child instead of creating a descendant; nothing outside the prefix runs.
 - Network: none. Signals: none (not allowed). Resource limit: files larger than 32 MiB cannot be written
   (RLIMIT_FSIZE through `ulimit -f` before the exec).
 
@@ -36,7 +37,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from navora.sandbox.admission import REQUIRED, Sandbox, admits, issue
+from navora.sandbox.admission import REQUIRED, Sandbox, _mint, admits
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 FSIZE = 32 << 20  # bytes; macOS /bin/sh counts `ulimit -f` in 1 KiB blocks
@@ -202,7 +203,7 @@ def _seatbelt() -> Sandbox:
         }
     if missing := REQUIRED - observed:
         raise SandboxUnavailable(f"the probe did not observe: {sorted(missing)}")
-    return issue("seatbelt", frozenset(observed))
+    return _mint("seatbelt", frozenset(observed))
 
 
 def probe() -> Sandbox:

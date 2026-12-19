@@ -1872,7 +1872,10 @@ class ToolEngine:
             return _deny("no_sandbox", "Real execution requires a verified sandbox")
         handler = self.registry.bindings[tool.name, tool.version].handler
         if not (
-            isinstance(handler, IsolatedHandler) and handler.sandbox is self.sandbox
+            isinstance(handler, IsolatedHandler)
+            and type(handler).__call__
+            is IsolatedHandler.__call__  # the call that always runs in the child
+            and handler.sandbox is self.sandbox
         ):
             return _deny(
                 "handler_not_isolated", "The handler is not bound to this sandbox"
