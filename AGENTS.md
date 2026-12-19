@@ -14,6 +14,7 @@ deferred work.
 
 ## Specifications and implementation
 
+- For SPEC-003.3, 003.4, 003.5 and 003.R, read [the parallel execution agreement](docs/architecture/SPEC-003-PARALLEL-EXECUTION.md) and the assigned acceptance matrix before editing. Coordinate overlapping changes with their primary owner; ownership is advisory, not a file-access restriction.
 - Read the relevant spec and check the active code path before changing workflow
   behavior. Local specs live under `specs/` when present. The tracked roadmap and
   closeout notes in `docs/architecture/` describe implementation status.
