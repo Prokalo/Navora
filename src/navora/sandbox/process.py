@@ -150,10 +150,7 @@ def _converse(proc, frame: bytes, end: float, cancel: Cancellation, limit: int):
     buffers = {"out": bytearray(), "err": bytearray()}
     pending, grace_end = frame, None
     try:
-        while True:
-            now = time.monotonic()
-            if now >= end:
-                return "deadline", *buffers.values()
+        while (now := time.monotonic()) < end:
             if grace_end is None and cancel.cancelled:
                 grace_end = now + CANCEL_GRACE
                 if pending:
@@ -184,6 +181,7 @@ def _converse(proc, frame: bytes, end: float, cancel: Cancellation, limit: int):
                     return "output_limit", *buffers.values()
                 elif b"\n" in buffer:
                     return "line", *buffers.values()
+        return "deadline", *buffers.values()
     finally:
         sel.close()
 

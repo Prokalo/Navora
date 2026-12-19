@@ -514,7 +514,11 @@ def test_s06_run_isolated_refuses_a_sandbox_that_was_not_issued():
             run_isolated(forged, child(ECHO), b"x", seconds=5, cancel=NEVER)
 
 
-def test_the_package_exposes_only_what_it_lists():
-    assert navora.sandbox.run_isolated is run_isolated
-    with pytest.raises(ImportError):
-        from navora.sandbox import nothing_here  # noqa: F401
+def test_the_package_exports_only_the_admission_contract():
+    assert set(navora.sandbox.__all__) == {
+        "REQUIRED",
+        "IsolatedHandler",
+        "Sandbox",
+        "admits",
+        "issue",
+    }
