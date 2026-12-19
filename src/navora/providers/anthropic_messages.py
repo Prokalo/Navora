@@ -195,7 +195,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
             return value
         raise classify(value, record) from None
 
-    def record(self, messages: list[dict[str, str]]) -> ProviderRecord:
+    def provenance(self, messages: list[dict[str, str]]) -> ProviderRecord:
         return ProviderRecord(
             provider=PROVIDER,
             model=self.model or "",
@@ -204,7 +204,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
         )
 
     def send(self, messages, *, cancel: Cancellation, seconds: float) -> TransportReply:
-        deadline, record = Deadline(seconds), self.record(messages)
+        deadline, record = Deadline(seconds), self.provenance(messages)
         system, turns = split(messages)
         timeout = min(seconds, READ_BACKSTOP)
 
@@ -273,7 +273,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
             ),
             cancel,
             deadline,
-            self.record(messages),
+            self.provenance(messages),
         )
         return counted.input_tokens
 
