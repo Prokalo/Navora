@@ -296,6 +296,25 @@ def python(code, env):
     )
 
 
+def test_sec07_direct_render_suppresses_host_tracing(monkeypatch):
+    from types import SimpleNamespace
+
+    from navora.graph import baml_adapter
+
+    def render_prompt(*args):
+        assert not tracing_is_enabled()
+        return SimpleNamespace(body=SimpleNamespace(json=lambda: {"messages": []}))
+
+    monkeypatch.setattr(
+        baml_adapter,
+        "b",
+        SimpleNamespace(request=SimpleNamespace(BuilderStep=render_prompt)),
+    )
+    with tracing_context(enabled=True):
+        assert render(request(Role.BUILDER)) == []
+        assert tracing_is_enabled()
+
+
 @pytest.mark.parametrize("env", [ISOLATED, {"PATH": "/usr/bin:/bin"}])
 def test_ac15_importing_the_adapter_leaves_the_environment_alone(env):
     code = (

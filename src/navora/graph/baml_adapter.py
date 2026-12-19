@@ -110,6 +110,7 @@ def identity(role: Role) -> dict[str, str]:
     }
 
 
+@tracing_context(enabled=False)
 def render(request: ModelRequest) -> list[dict[str, str]]:
     """The exact chat messages BAML would send. Trusted text is system, everything else data."""
     instructions = ""

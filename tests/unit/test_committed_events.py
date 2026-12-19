@@ -47,6 +47,9 @@ def test_transition_keys_with_numeric_components_preserve_identity(key):
     "secret",
     [
         "12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c",
+        pytest.param(
+            "x-12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c", id="dash-prefixed"
+        ),
         "key=12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c",
         '"id": "12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c"',
     ],

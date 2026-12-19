@@ -48,14 +48,16 @@ def run_demo(
     config: Path | None = None,
     revocations: Path | None = None,
 ) -> tuple[str, ...]:
+    if config is None and Path("config").is_dir():
+        config = Path("config")
+    if config is None and OWNER_REVOCATIONS.parent.is_dir():
+        config = OWNER_REVOCATIONS.parent
     if revocations is None:
         revocations = (
             OWNER_REVOCATIONS
             if config is None
             else config.resolve() / "revocations.yaml"
         )
-    if config is None and Path("config").is_dir():
-        config = Path("config")
     policy = _demo_policy(config)
     world = MockWorld(
         score=85,
