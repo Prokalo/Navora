@@ -17,6 +17,9 @@ make graphs                          # redraw docs/architecture/GRAPHS.md from t
 make graph-images                    # also write local PNGs to docs/architecture/graphs/ (git-ignored)
 ```
 
+The Anthropic Messages adapter (SPEC-003.3, [closeout](docs/architecture/SPEC-003.3-CLOSEOUT.md)) is an optional extra,
+`uv sync --extra anthropic`. It is closed until activated and neither demo uses it.
+
 Neither demo needs a provider, credentials or a network. The runtime never live-traces a run,
 whatever `LANGSMITH_TRACING` says, and leaves a host application's own tracing alone. Sending a run to
 LangSmith is a separate, explicit step: see [Evaluation](#evaluation).

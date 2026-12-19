@@ -6,6 +6,8 @@ SPEC-003 adapter relies on, so an SDK upgrade that changes one fails here.
 
 import ast
 import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -119,6 +121,9 @@ PROVIDER_PACKAGES = {
 }
 # Required before SPEC-003 and imported by nothing under src/.
 UNUSED_DEPENDENCIES = {"langchain_groq"}
+ADAPTER_MODULES = {
+    Path("providers/anthropic_messages.py")
+}  # the only code that may import its SDK
 
 
 def test_the_core_runtime_loads_no_provider_sdk():
@@ -128,6 +133,8 @@ def test_the_core_runtime_loads_no_provider_sdk():
     """
     imported = set()
     for path in (ROOT / "src" / "navora").rglob("*.py"):
+        if path.relative_to(ROOT / "src" / "navora") in ADAPTER_MODULES:
+            continue
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Import):
                 imported |= {name.name.split(".")[0] for name in node.names}
@@ -140,3 +147,21 @@ def test_the_core_runtime_loads_no_provider_sdk():
         for d in project["dependencies"]
     }
     assert not required & (PROVIDER_PACKAGES - UNUSED_DEPENDENCIES)
+    # The SDK stays an optional extra (D4, P02).
+    assert project["optional-dependencies"]["anthropic"][0].startswith("anthropic")
+
+
+def test_the_core_runs_without_the_sdk_and_the_adapter_says_which_extra_it_needs():
+    """P02: with the SDK unimportable, the core still loads, and only the adapter refuses, by name."""
+    code = (
+        "import sys; sys.modules['anthropic'] = None; sys.modules['httpx2'] = None\n"
+        "import navora.demo, navora.graph.runtime, navora.graph.baml_adapter\n"
+        "try:\n"
+        "    import navora.providers.anthropic_messages\n"
+        "except ImportError as error:\n"
+        "    print(error)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code], capture_output=True, text=True, check=True
+    )
+    assert "'anthropic' extra" in done.stdout

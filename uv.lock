@@ -687,6 +687,11 @@ dependencies = [
     { name = "pyyaml" },
 ]
 
+[package.optional-dependencies]
+anthropic = [
+    { name = "anthropic" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "anthropic" },
@@ -701,6 +706,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=2.22.0" },
     { name = "baml-py", specifier = "==0.226.3" },
     { name = "langchain-core", specifier = ">=1.8.5" },
     { name = "langchain-groq", specifier = ">=1.2.1" },
@@ -711,6 +717,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.16.4" },
     { name = "pyyaml", specifier = ">=6.0.4" },
 ]
+provides-extras = ["anthropic"]
 
 [package.metadata.requires-dev]
 dev = [
