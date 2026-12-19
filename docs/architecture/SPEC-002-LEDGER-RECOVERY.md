@@ -11,9 +11,10 @@ and recovery, including after a process restart or host suspend. Wall-clock
 adjustments after initialization leave elapsed authorization time unchanged.
 The first open of an existing ledger allows for its previous clock's maximum
 one-second lead and rejects a wall reading further behind recorded history.
-This catches a rollback past a recorded event. Legacy ledgers provide no
-elapsed-clock evidence for time that passed between their last event and the
-first open. The anchor leaves the event log and its hashes intact.
+This catches a rollback past a recorded event. A ledger with no previous boot
+anchor cannot tell whether a reboot preceded that first open. Its existing
+approvals keep their original expiry. The anchor leaves the event log and its
+hashes intact.
 
 After a host reboot, the first opener atomically records a new anchor and an
 authorization cutoff. The new clock starts at the wall reading or just past
@@ -37,6 +38,9 @@ Opening an old run raises one of:
 
 `Runtime.recover()` reports each such run as `BLOCKED` and carries on with the rest.
 Nothing is executed or written for a reported run.
+
+`Runtime.recover()` runs up to four recoveries at once. If all four workers
+are stuck, queued runs wait until a worker becomes available.
 
 The second message also appears for real damage. The procedure below tells the two
 apart: it verifies each log and does not write the state of one that fails.

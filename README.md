@@ -116,11 +116,13 @@ a recovery verdict that an interrupted operation took no effect is trusted befor
 SPEC-003.2 hardens the provider boundary, still offline ([interface contract](docs/architecture/SPEC-003.2-PROVIDER-INTERFACE.md)).
 SPEC-003.R offers an authenticated cancellation request when a model pause cannot safely resume.
 Recovery keeps ambiguous dispatches charged and shares authorization expiry between processes.
-After a host reboot, the ledger resumes with a new clock anchor and requires fresh timed authority.
+After a host reboot, a ledger with a recorded boot anchor requires fresh timed authority.
+If the ledger has never stored an anchor, existing approvals keep their original expiry.
 See [ledger recovery](docs/architecture/SPEC-002-LEDGER-RECOVERY.md#persisted-recovery-time-in-spec-003r).
 Every model dispatch, retries included, reserves its worst case (counted input plus margin, and the output cap) in the
-ledger before it is sent, and is settled afterwards; unknown usage stays charged at the reservation, never zero, and a
-crash leaves the dispatch charged and counts as one retry (repeated crashes can exhaust the retries). Adapters receive a cancel token and the time left.
+ledger before it is sent and is settled afterward. Unknown usage stays charged at the reservation. A lost dispatch
+under containment stays charged and spends no retry while held. To send again after release, the run must pass
+the retry gate and obtain a new reservation. Adapters receive a cancel token and the time left.
 Token and cost ceilings are per task, so a clarified invocation continues its predecessor's totals. Optional policy:
 `factory.prices` (USD per million tokens, per `provider/model`; a live adapter without one is refused),
 `factory.budgets.reservation_margin` and `factory.budgets.max_controller_calls`; unset, policy digests are unchanged.
