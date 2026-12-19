@@ -228,10 +228,10 @@ def test_ov16_rebuilding_a_current_ledger_keeps_every_historical_byte(tmp_path):
     assert ledger.state(done.run_id) == state == ledger.replay(done.run_id)
 
 
-def test_ov18_a_quarantined_model_call_stays_held_with_no_recovery_action(
+def test_ov18_a_quarantined_model_call_stays_held_with_only_cancellation(
     tmp_path, monkeypatch
 ):
-    """Known limitation (O-34, O-28): an abandoned model thread leaves no way to resume."""
+    """A held model call can be cancelled without allowing another dispatch."""
     data = offline.policy().model_dump()
     data["tools"]["timeouts"]["model_inference"] = {
         "inactivity_seconds": 0.5,
@@ -257,7 +257,8 @@ def test_ov18_a_quarantined_model_call_stays_held_with_no_recovery_action(
                 clear_controls()
                 factory.restart()
             outcome = factory.runtime.resume(held.run_id)
-            assert (outcome.status, outcome.pending) == (Status.PAUSED, None)
+            assert (outcome.status, outcome.pending) == (Status.PAUSED, held.pending)
+            assert outcome.pending.type == "CANCELLATION"
         assert len(calls) == 1
         ledger = factory.runtime.ledger
         assert ledger.replay(held.run_id) == ledger.state(held.run_id)

@@ -2,12 +2,14 @@
 
 from uuid import UUID, uuid4
 
+import pytest
 from dg_rig import COLLECTORS, RIG, origin, rig, rounds
 from factory import THREE, Factory
 from helpers import archived_event
 
 from navora.contracts.execution import ToolStatus
 from navora.contracts.state import ErrorCategory, ExecutionError, Role, Status
+from navora.graph.diagnostic import DiagnosisPaused
 from navora.graph.models import ModelResponse, Usage
 from navora.identifiers import derive
 from navora.tools.contracts import Actor, ToolCall, ToolContext, ToolResult
@@ -59,9 +61,13 @@ def test_an_exhausted_agent_budget_stops_the_investigation_at_once(
         patch=monkeypatch,
         researcher__root=[spent],
     )
-    report = r.run()
-    assert origin(report) == "unknown" and not report.verified
-    assert report.round_count == 2 and "budget_exceeded" in report.root_cause
+    with pytest.raises(DiagnosisPaused) as paused:
+        r.run()
+    assert (
+        paused.value.model and paused.value.error.kind == ErrorCategory.BUDGET_EXCEEDED
+    )
+    assert r.types().count("diagnosis.round_started") == 2
+    assert "diagnosis.concluded" not in r.types()
     assert r.count(Role.RESEARCHER) == 1  # round 2 was refused, round 3 never began
 
 
