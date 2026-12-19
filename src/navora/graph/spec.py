@@ -714,26 +714,19 @@ class SpecGraph:
     def _halt(self, state, reason: str, path: Route | None = None) -> dict:
         run_id, spec_id = UUID(state["run_id"]), UUID(state["spec_id"])
         attempt_id = state["attempt_id"]
-        self.s.record(
-            run_id,
-            "attempt.finished",
-            attempt_id,
-            {
-                "attempt_id": attempt_id,
-                "status": Status.FAILED,
-                "failure_stage": "technical",
-            },
-            spec_id=spec_id,
-        )
-        self.s.ledger._record_error(
+        error = self.s.ledger._record_error(
             run_id,
             attempt_id,
             {"reason": reason, **({"route": path} if path else {})},
             spec_id=spec_id,
+            finish_attempt=True,
         )
         return {
             "outcome": SpecOutcome(
-                kind="halted", attempt_id=attempt_id, reason=reason, route=path
+                kind="halted",
+                attempt_id=attempt_id,
+                reason=str(error.data["reason"]),
+                route=path,
             )
         }
 
@@ -742,7 +735,7 @@ class SpecGraph:
             event = self.s.ledger.find(
                 run_id, "error.detected", str(attempt.attempt_id)
             )
-            if event is None:  # crashed between `attempt.finished` and its cause
+            if event is None:  # Legacy history could omit the cause.
                 event = self.s.ledger._record_error(
                     run_id,
                     str(attempt.attempt_id),

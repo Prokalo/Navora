@@ -354,20 +354,6 @@ class HumanGate:
         """Withdraw an unspent authorization, and the retry grant made from it. Spent effects stay."""
         state = self.ledger.state(run_id)
         decision = state.decisions[str(decision_id)]
-        self.ledger._invalidate_human(run_id, decision_id, decision.spec_id)
-        grant = state.grants.get(str(decision_id))
-        if grant is not None and grant.revoked_at is None:
-            self.ledger.record(
-                run_id,
-                "retry.grant_changed",
-                f"revoked:{decision_id}",
-                {
-                    "grant": grant.model_copy(
-                        update={
-                            "revoked_at": self.ledger.clock(),
-                            "revocation_reason": reason,
-                        }
-                    )
-                },
-                spec_id=decision.spec_id,
-            )
+        self.ledger._invalidate_human(
+            run_id, decision_id, decision.spec_id, grant_reason=reason
+        )

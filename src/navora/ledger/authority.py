@@ -24,7 +24,7 @@ from navora.contracts.state import (
     Stage,
     Status,
 )
-from navora.ledger.projection import LedgerEvent, RunProjection
+from navora.ledger.projection import LedgerEvent, RunProjection, StaleCounter
 from navora.policy import Policy
 
 # The answers that release a paused scope: each asks the human to let work go on.
@@ -220,12 +220,13 @@ def authorize(state: RunProjection, event: LedgerEvent) -> None:
                 )
                 if (
                     grant is None
+                    or grant.revoked_at is not None
                     or binding is None
                     or not binding.consumed
                     or event.timestamp >= binding.expires_at
                     or grant.used + charge.amount > grant.granted
                 ):
-                    raise ValueError("Reservation requires an active, unspent grant")
+                    raise StaleCounter("Reservation requires an active, unspent grant")
             elif policy is not None:
                 limit = {
                     BudgetKind.RUNTIME: policy.factory.retries.runtime,
