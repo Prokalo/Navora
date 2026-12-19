@@ -4,7 +4,7 @@ from graphlib import CycleError, TopologicalSorter
 
 from navora.contracts.execution import ReplayPolicy
 from navora.contracts.state import Record
-from navora.ledger.redaction import canonical
+from navora.ledger.redaction import canonical, redact
 from navora.ledger.store import Ledger, evidence_ref
 from navora.tools.contracts import (
     EVERYONE,
@@ -119,8 +119,9 @@ def visible_evidence(ledger: Ledger, context: ToolContext) -> tuple[str, ...]:
         origins.setdefault(ref, []).append(parents)
         # Agent context offloads persist the JSON rendering as separate evidence.
         if offloaded:
-            alias = evidence_ref(canonical(ledger.evidence(ref)))
-            if alias in offloaded:
+            rendered = canonical(ledger.evidence(ref))
+            aliases = {evidence_ref(rendered), evidence_ref(rendered, historical=True)}
+            for alias in aliases & offloaded:
                 origins.setdefault(alias, []).append((ref,))
 
     dependencies: TopologicalSorter[str] = TopologicalSorter()
@@ -152,7 +153,9 @@ def retrieval_tools(ledger: Ledger) -> tuple[ToolDefinition, ...]:
     def read(context, arguments):
         if arguments.ref not in scoped(context):
             raise ValueError("Artifact is outside the caller's scope")
-        return Content(ref=arguments.ref, content=str(ledger.evidence(arguments.ref)))
+        return Content(
+            ref=arguments.ref, content=str(redact(ledger.evidence(arguments.ref)))
+        )
 
     def tool_result(context, arguments):
         if not any(
@@ -169,7 +172,7 @@ def retrieval_tools(ledger: Ledger) -> tuple[ToolDefinition, ...]:
             refs=tuple(
                 ref
                 for ref in scoped(context)
-                if arguments.query.lower() in str(ledger.evidence(ref)).lower()
+                if arguments.query.lower() in str(redact(ledger.evidence(ref))).lower()
             )
         )
 

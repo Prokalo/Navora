@@ -6,6 +6,7 @@ The graph keeps no checkpoint of its own: every model response and tool result
 is in the ledger, so re-running it reproduces the same path without new calls.
 """
 
+import json
 import time
 from collections.abc import Callable, Mapping
 from functools import partial
@@ -74,7 +75,7 @@ from navora.graph.supervised import Context, Outcome, run_supervised
 from navora.graph.timing import durable_watchdog
 from navora.identifiers import derive
 from navora.ledger.projection import RunProjection
-from navora.ledger.redaction import redact
+from navora.ledger.redaction import redact, redact_text
 from navora.ledger.store import (
     Ledger,
     LedgerConflict,
@@ -1269,18 +1270,37 @@ class AgentGraph:
         )
         visible = set(self.engine.readable_evidence(context))
         operations = self.ledger.state(call.run_id).operations
+        withheld = set()
+        for item in call.context:
+            if item.kind != Kind.TOOL_RESULT or not item.content:
+                continue
+            call_id = (item.group or "").partition(":")[2]
+            operation = operations.get(
+                str(derive(call.run_id, "tool", f"{call.execution_id}:{call_id}"))
+            )
+            if operation is None or (
+                operation.result_ref is not None and operation.result_ref not in visible
+            ):
+                withheld.add(item.group)
+
         items = []
         for item in call.context:
-            if item.kind == Kind.TOOL_RESULT and item.content:
-                call_id = (item.group or "").partition(":")[2]
-                operation = operations.get(
-                    str(derive(call.run_id, "tool", f"{call.execution_id}:{call_id}"))
-                )
-                if operation is None or (
-                    operation.result_ref is not None
-                    and operation.result_ref not in visible
-                ):
-                    item = item.model_copy(update={"content": ""})
+            if (
+                item.kind in {Kind.TOOL_CALL, Kind.TOOL_RESULT}
+                and item.group in withheld
+            ):
+                item = item.model_copy(update={"content": ""})
+            elif item.kind == Kind.TOOL_RESULT and item.content:
+                text = item.content
+                try:
+                    value = json.loads(text)
+                except ValueError:
+                    content = redact_text(text)
+                else:
+                    safe = redact(value)
+                    content = canonical(safe) if safe != value else text
+                if content != text:
+                    item = item.model_copy(update={"content": content})
             items.append(item)
         return call.model_copy(update={"context": tuple(items)})
 

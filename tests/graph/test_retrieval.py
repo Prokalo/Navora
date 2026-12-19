@@ -209,3 +209,56 @@ def test_revocation_after_result_is_committed_prevents_disclosure(
     assert result.status == ToolStatus.DENIED
     assert result.output is None and result.result_ref is None
     assert any(event.type == "tool.completed" for event in ledger.events(run_id))
+
+
+def test_historical_evidence_replays_and_is_sanitized_for_read_and_search(
+    ledger,
+    run_id,
+    intake,
+    tmp_path,
+    monkeypatch,
+):
+    import legacy_ledger
+
+    from navora.ledger.store import evidence_ref
+
+    spec_id = initialize_root(ledger, run_id, intake)
+    old_value = {"credentials": {"value": "opaque fixture secret"}, "text": "visible"}
+    with monkeypatch.context() as historical:
+        historical.setattr(
+            legacy_ledger,
+            "evidence_ref",
+            lambda value: evidence_ref(value, historical=True),
+        )
+        entry = archived_event(
+            ledger,
+            run_id,
+            spec_id,
+            "context.compacted",
+            "historical",
+            {},
+            evidence=(old_value,),
+        )
+    ref = entry.evidence_refs[0]
+    assert ledger.evidence(ref) == old_value
+    assert ledger.replay(run_id) == ledger.state(run_id)
+    engine = ToolEngine(ledger, ToolRegistry(retrieval_tools(ledger)), Policy())
+    context = ToolContext(
+        run_id=run_id, spec_id=spec_id, actor=Actor.BUILDER, repository=tmp_path
+    )
+    read = engine.execute(
+        context,
+        ToolCall(call_id="read", name="read_artifact", arguments={"ref": ref}),
+        operation_key="read",
+    )
+    assert read.output["content"] == "{'credentials': '[REDACTED]', 'text': 'visible'}"
+    search = engine.execute(
+        context,
+        ToolCall(
+            call_id="search",
+            name="search_artifacts",
+            arguments={"query": "opaque fixture secret"},
+        ),
+        operation_key="search",
+    )
+    assert search.output["refs"] == []

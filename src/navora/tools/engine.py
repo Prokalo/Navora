@@ -2077,7 +2077,9 @@ class ToolEngine:
         operation = self._operation(context, operation_id)
         assert operation is not None  # a result is only built for a recorded operation
         output = (
-            self.ledger.evidence(operation.result_ref) if operation.result_ref else None
+            redact(self.ledger.evidence(operation.result_ref))
+            if operation.result_ref
+            else None
         )
         request = self.ledger.find(context.run_id, "tool.requested", str(operation_id))
         assert request is not None
