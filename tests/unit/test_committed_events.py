@@ -35,6 +35,7 @@ NOW = datetime(2026, 1, 1, tzinfo=UTC)
     [
         "1af0464b-3cef-430f-b000-364394093539:5e0b5b61-a525-4e0f-b36a-f4978ab176a6:BUILD",
         "ad2f46d9-1874-4260-868a-7f2ec94950e8:merge:295469018596:e7c8ac71-d04c-44a6-9d44-fd89cb3151a4",
+        "ad2f46d9-1874-4260-868a-7f2ec94950e8:deploy:295469018596:e7c8ac71-d04c-44a6-9d44-fd89cb3151a4",
     ],
 )
 def test_transition_keys_with_numeric_components_preserve_identity(key):
@@ -96,6 +97,17 @@ def test_canonical_intake_hash_and_wire(accepted):
     assert sha256(body.encode()).hexdigest() == digest
     assert decode_ledger_event(accepted.to_bytes()) == accepted
     assert decode_event(accepted.to_bytes()) == accepted
+
+
+def test_historical_v3_event_retains_its_original_bytes(accepted):
+    raw = accepted.model_dump(mode="json")
+    old_credential = "x:12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c"
+    raw["payload"]["intake"]["objective"] = old_credential
+    historical = CommittedEvent.model_validate(raw)
+    historical = historical.model_copy(update={"hash": historical.expected_hash()})
+    snapshot = historical.to_bytes()
+    assert old_credential.encode() in snapshot
+    assert decode_ledger_event(snapshot).to_bytes() == snapshot
 
 
 @pytest.mark.parametrize(

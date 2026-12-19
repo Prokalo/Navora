@@ -6,8 +6,10 @@ The graph keeps no checkpoint of its own: every model response and tool result
 is in the ledger, so re-running it reproduces the same path without new calls.
 """
 
+import json
 import time
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -73,7 +75,7 @@ from navora.graph.supervised import Context, Outcome, run_supervised
 from navora.graph.timing import durable_watchdog
 from navora.identifiers import derive
 from navora.ledger.projection import RunProjection
-from navora.ledger.redaction import redact
+from navora.ledger.redaction import redact, redact_text
 from navora.ledger.store import (
     Ledger,
     LedgerConflict,
@@ -86,6 +88,7 @@ from navora.ledger.store import (
 from navora.policy import Policy, Timeout
 from navora.tools.contracts import AGENT_SCOPES, Actor, ToolContext, TransientFailure
 from navora.tools.engine import ToolEngine, hold
+from navora.tools.retrieval import redact_tool_output
 from navora.watchdog import (
     TIMEOUTS,
     Evidence,
@@ -1254,6 +1257,59 @@ class AgentGraph:
             "output_tokens": state["output_tokens"] + response.usage.output_tokens,
         }
 
+    def _authorized_model_context(self, call: ModelRequest) -> ModelRequest:
+        if not any(
+            item.kind == Kind.TOOL_RESULT and item.content for item in call.context
+        ):
+            return call
+        context = ToolContext(
+            run_id=call.run_id,
+            spec_id=call.spec_id,
+            actor=Actor.of(call.role),
+            repository=self.repository,
+            execution_id=call.execution_id,
+        )
+        visible = set(self.engine.readable_evidence(context))
+        operations = self.ledger.state(call.run_id).operations
+        withheld = set()
+        tools = {}
+        for item in call.context:
+            if item.kind != Kind.TOOL_RESULT or not item.content:
+                continue
+            call_id = (item.group or "").partition(":")[2]
+            operation = operations.get(
+                str(derive(call.run_id, "tool", f"{call.execution_id}:{call_id}"))
+            )
+            if operation is None or (
+                operation.result_ref is not None and operation.result_ref not in visible
+            ):
+                withheld.add(item.group)
+            elif operation.result_ref is not None:
+                tools[item.group] = operation.name
+
+        items = []
+        for item in call.context:
+            if (
+                item.kind in {Kind.TOOL_CALL, Kind.TOOL_RESULT}
+                and item.group in withheld
+            ):
+                item = item.model_copy(update={"content": ""})
+            elif item.kind == Kind.TOOL_RESULT and item.content:
+                text = item.content
+                try:
+                    value = json.loads(text)
+                except ValueError:
+                    content = redact_text(text)
+                else:
+                    safe = redact_tool_output(
+                        self.ledger, tools.get(item.group, ""), value
+                    )
+                    content = canonical(safe) if safe != value else text
+                if content != text:
+                    item = item.model_copy(update={"content": content})
+            items.append(item)
+        return call.model_copy(update={"context": tuple(items)})
+
     def _complete(
         self, call: ModelRequest, state: AgentState, operation_id: UUID, requested: bool
     ) -> tuple[ModelResponse | None, ExecutionError | None]:
@@ -1379,7 +1435,13 @@ class AgentGraph:
                     state, signals, f"{parent}:{state['steps'] + 1}:retry"
                 )
 
-            def work(ctx: Context, scope=scope, watchdog=watchdog):
+            def work(
+                ctx: Context,
+                *,
+                dispatch_call: ModelRequest,
+                scope=scope,
+                watchdog=watchdog,
+            ):
                 with ctx.guard():
                     signals = agent.poll(admission=True)
                     while not ctx.entered:
@@ -1409,7 +1471,7 @@ class AgentGraph:
                 return (
                     ModelResponse.model_validate(
                         self.model.complete(
-                            call,
+                            self._authorized_model_context(dispatch_call),
                             cancel=ctx.token,
                             seconds=remaining_seconds(watchdog),
                         )
@@ -1450,13 +1512,14 @@ class AgentGraph:
                     token = control.register(
                         scope, parent=parent, status=Status.RUNNING
                     )
-                counted = self._counted(call, token, watchdog)
+                dispatch_call = self._authorized_model_context(call)
+                counted = self._counted(dispatch_call, token, watchdog)
                 taken = self._reserve(state, operation_id, failures + 1, counted)
                 if isinstance(taken, ExecutionError):
                     return None, taken  # refused: nothing is sent
                 held.append(taken)
                 done = run_supervised(
-                    work,
+                    partial(work, dispatch_call=dispatch_call),
                     control=control,
                     scope=scope,
                     parent_scope=parent,

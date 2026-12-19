@@ -219,6 +219,7 @@ CALLERS = {
         notify_safely.deliver>record
     """,
     "graph/agent.py": """
+        AgentGraph._authorized_model_context>ToolContext
         AgentGraph._complete>_record_signals
         AgentGraph._complete.report>_record_signals AgentGraph._config_problem>record
         AgentGraph._context>record AgentGraph._context.record>record

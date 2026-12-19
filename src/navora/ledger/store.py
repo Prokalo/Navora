@@ -276,8 +276,13 @@ def _content_ref(content: str) -> str:
     return "sha256:" + sha256(content.encode()).hexdigest()
 
 
-def evidence_ref(value) -> str:
-    return _content_ref(canonical(redact(plain(value))))
+def evidence_ref(value, *, historical: bool = False) -> str:
+    return stored_evidence_ref(redact(plain(value), historical=historical))
+
+
+def stored_evidence_ref(value: JsonValue) -> str:
+    """Verify stored content against its address without applying today's redaction."""
+    return _content_ref(canonical(value))
 
 
 class RunCreatedPayload(Record):
@@ -4926,7 +4931,7 @@ class Ledger:
             raise IntegrityFailure("Referenced evidence is missing")
         try:
             content = json.loads(row[0].decode("utf-8"))
-            computed = evidence_ref(content)
+            computed = stored_evidence_ref(content)
         except ValueError, TypeError, RecursionError:
             raise IntegrityFailure("Evidence content is not valid JSON") from None
         if computed != ref:
