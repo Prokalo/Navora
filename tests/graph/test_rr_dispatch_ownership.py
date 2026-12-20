@@ -132,9 +132,16 @@ def test_changed_request_cannot_settle_another_invocations_dispatch(rig, monkeyp
         (0, None, "retries_exhausted", 0, 0),
         (1, None, None, 1, 1),
         (1, "expired", "agent_timeout", 0, 0),
+        (1, "backoff", "deadline_exhausted", 1, 0),
         (1, "spend_limit", "budget", 1, 0),
     ],
-    ids=["exhausted", "retry", "deadline-passed", "spend-refused"],
+    ids=[
+        "exhausted",
+        "retry",
+        "deadline-passed",
+        "deadline-in-backoff",
+        "spend-refused",
+    ],
 )
 def test_crash_during_containment_keeps_dispatch_held_and_charged(
     rig, monkeypatch, stop_fact, retry_budget, after_release, error, retries_used, calls
@@ -245,6 +252,15 @@ def test_crash_during_containment_keeps_dispatch_held_and_charged(
     )
     if after_release == "expired":
         rig.ledger.clock.advance(101)
+    if after_release == "backoff":
+        sleep = rig.clock.sleep
+
+        def sleep_past_deadline(seconds):
+            assert rig.used(BudgetKind.RUNTIME, rig.operation) == 1
+            sleep(seconds)
+            rig.clock.now += 100
+
+        monkeypatch.setattr(rig.clock, "sleep", sleep_past_deadline)
     for _ in range(2):
         clear_controls()
         result = rig_run(rig, contender, policy)
@@ -264,6 +280,8 @@ def test_crash_during_containment_keeps_dispatch_held_and_charged(
     assert settlements(rig)[0] == settlement
     if not calls:
         assert totals(rig) == before[1]
+    if after_release == "backoff":
+        assert rig.clock.sleeps == [2]
     if after_release == "spend_limit":
         assert result.error.message == "Cumulative resource budget is exhausted"
 
