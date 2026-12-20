@@ -15,7 +15,9 @@ from langchain_core.tracers.langchain import wait_for_all_tracers
 from langsmith import Client, evaluate, tracing_context
 from langsmith.schemas import Example
 from langsmith.utils import get_env_var, tracing_is_enabled
+from pydantic import ValidationError
 
+from navora.config import ObservabilityConfig
 from navora.contracts.state import AcceptanceCriterion, Requirement
 from navora.evals.evaluators import (
     RUBRIC,
@@ -24,7 +26,7 @@ from navora.evals.evaluators import (
     status_match,
     trajectory_match,
 )
-from navora.evals.export import export_run, main
+from navora.evals.export import _ExportSession, export_run, main
 from navora.evals.trajectory import trajectory
 from navora.graph.mocks import MockModel
 
@@ -38,6 +40,11 @@ def sink():
         def do_GET(self):
             body = self.rfile.read(int(self.headers.get("content-length") or 0))
             seen.append((self.command, self.path, body))
+            if self.path == "/redirect":
+                self.send_response(307)
+                self.send_header("Location", "/elsewhere")
+                self.end_headers()
+                return
             reply = b"{}"
             if self.path.startswith("/sessions"):
                 reply = json.dumps(
@@ -212,6 +219,8 @@ def test_a_changed_trajectory_scores_zero(tmp_path):
 
 
 class FakeClient:
+    api_url = "https://export.example.com"
+
     def __init__(self, fail=None):
         self.runs, self.feedback, self.fail = [], [], fail
 
@@ -228,6 +237,9 @@ class FakeClient:
 
 
 SECRET = "sk-abcdefghijklmnop1234"
+APPROVED = ObservabilityConfig(
+    export_endpoint="https://export.example.com", export_project="p"
+)
 
 
 def secret_run(path, monkeypatch, prompts):
@@ -263,40 +275,59 @@ def secret_run(path, monkeypatch, prompts):
     return factory, waiting
 
 
-def test_the_export_command_sends_only_the_redacted_projection(
-    tmp_path, monkeypatch, sink
+@pytest.mark.parametrize("override", ["dotenv", "environment", "both"])
+def test_the_export_command_sends_only_allowlisted_metrics(
+    tmp_path, monkeypatch, sink, override
 ):
     url, seen = sink
     prompts = []
     factory, waiting = secret_run(tmp_path, monkeypatch, prompts)
     database = factory.runtime.ledger.path
     before = factory.runtime.ledger.events(waiting.run_id)
-    monkeypatch.setenv("LANGSMITH_ENDPOINT", url)
+    config = tmp_path / "observability.toml"
+    config.write_text(
+        f'[observability]\nexport_endpoint = "{url}"\nexport_project = "navora-test"\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    if override in {"dotenv", "both"}:
+        (tmp_path / ".env").write_text(
+            "NAVORA_OBSERVABILITY__EXPORT_ENDPOINT=http://127.0.0.1:1\n"
+            "NAVORA_OBSERVABILITY__EXPORT_PROJECT=dotenv-project\n"
+        )
+    if override in {"environment", "both"}:
+        monkeypatch.setenv(
+            "NAVORA_OBSERVABILITY__EXPORT_ENDPOINT", "http://127.0.0.1:2"
+        )
+        monkeypatch.setenv("NAVORA_OBSERVABILITY__EXPORT_PROJECT", "env-project")
+    monkeypatch.setenv("LANGSMITH_ENDPOINT", "http://127.0.0.1:1")
     monkeypatch.setenv("LANGSMITH_API_KEY", "dummy")
     monkeypatch.setenv("LANGSMITH_HOST_NOTE", "ambient-marker")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     get_env_var.cache_clear()
     arguments = ["--database", str(database), "--run-id", str(waiting.run_id)]
     try:
-        main([*arguments, "--project", "navora-test"])
+        main(
+            [
+                *arguments,
+                "--project",
+                "navora-test",
+                "--config",
+                str(config),
+                "--approve-export",
+            ]
+        )
     finally:
         get_env_var.cache_clear()
 
     posted = [body for method, _, body in seen if method == "POST"]
     wire = b"".join(posted).decode()
-    assert "[REDACTED]" in wire and SECRET not in wire
+    assert SECRET not in wire and "Add billing" not in wire
     assert prompts and not any(prompt[:80] in wire for prompt in prompts)
     for local in (str(tmp_path), "ambient-marker", "runtime_version", "mock-token"):
         assert local not in wire
     run, *feedback = (json.loads(body) for body in posted)
-    assert set(run["inputs"]) == {
-        "spec_name",
-        "objective",
-        "requirements",
-        "acceptance_criteria",
-        "constraints",
-    }
-    assert set(run["outputs"]) == {"status", "steps", "outputs"}
+    assert run["inputs"] == {}
+    assert run["outputs"] == {"status": "WAITING"}
     assert {item["key"] for item in feedback} == {
         item["key"]
         for item in efficiency(trajectory(factory.runtime.ledger, waiting.run_id))
@@ -308,10 +339,98 @@ def test_the_export_is_off_without_an_api_key(tmp_path, monkeypatch, sink):
     url, seen = sink
     monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
     monkeypatch.setenv("LANGSMITH_ENDPOINT", url)
-    arguments = ["--database", str(tmp_path / "x.db"), "--run-id", str(uuid.uuid4())]
+    config = tmp_path / "observability.toml"
+    config.write_text(
+        f'[observability]\nexport_endpoint = "{url}"\nexport_project = "navora-test"\n'
+    )
+    arguments = [
+        "--database",
+        str(tmp_path / "x.db"),
+        "--run-id",
+        str(uuid.uuid4()),
+        "--config",
+        str(config),
+        "--approve-export",
+    ]
     with pytest.raises(SystemExit):
         main([*arguments, "--project", "navora-test"])
     assert seen == [] and not (tmp_path / "x.db").exists()
+
+
+def test_export_transport_rejects_redirects_before_following_them(sink):
+    url, seen = sink
+    with _ExportSession(url) as session, pytest.raises(ValueError, match="redirects"):
+        session.post(f"{url}/redirect", data=b"metrics")
+    assert seen == [("POST", "/redirect", b"metrics")]
+
+
+@pytest.mark.parametrize(
+    ("policy", "project", "approved", "endpoint", "problem"),
+    [
+        (ObservabilityConfig(), "p", True, FakeClient.api_url, "disabled"),
+        (APPROVED, "p", False, FakeClient.api_url, "requires approval"),
+        (APPROVED, "other", True, FakeClient.api_url, "requires approval"),
+        (APPROVED, "p", True, "https://elsewhere.example.com", "destination"),
+    ],
+)
+def test_export_policy_rejects_before_reading_a_ledger(
+    tmp_path, policy, project, approved, endpoint, problem
+):
+    client = FakeClient()
+    client.api_url = endpoint
+    database = tmp_path / "missing.db"
+    with pytest.raises(ValueError, match=problem):
+        export_run(
+            database,
+            uuid.uuid4(),
+            client=client,
+            project=project,
+            policy=policy,
+            approved=approved,
+        )
+    assert client.runs == [] and not database.exists()
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"export_project": "p"},
+        {"export_endpoint": "https://example.com"},
+        {"export_project": "p", "export_endpoint": "http://example.com"},
+        {"export_project": "p", "export_endpoint": "https://user:pass@example.com"},
+        {"export_project": "p", "export_endpoint": "https://example.com?key=value"},
+    ],
+)
+def test_invalid_export_configuration_is_rejected(settings):
+    with pytest.raises(ValidationError):
+        ObservabilityConfig.model_validate(settings)
+
+
+def test_slow_export_does_not_hold_up_runtime(tmp_path):
+    factory = Factory(tmp_path)
+    waiting = factory.start()
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowClient(FakeClient):
+        def create_run(self, **run):
+            entered.set()
+            assert release.wait(10)
+            super().create_run(**run)
+
+    client = SlowClient()
+    worker = threading.Thread(
+        target=export_run,
+        args=(factory.runtime.ledger.path, waiting.run_id),
+        kwargs={"client": client, "project": "p", "policy": APPROVED, "approved": True},
+    )
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert factory.finish(waiting).status == "COMPLETED"
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive() and len(client.runs) == 1
 
 
 def test_a_failed_export_leaves_the_run_as_it_was(tmp_path):
@@ -326,6 +445,8 @@ def test_a_failed_export_leaves_the_run_as_it_was(tmp_path):
             waiting.run_id,
             client=FakeClient(fail=ConnectionError("down")),
             project="p",
+            policy=APPROVED,
+            approved=True,
         )
 
     assert ledger.events(waiting.run_id) == before
@@ -347,6 +468,8 @@ def test_a_failure_after_the_run_left_says_the_data_was_sent(tmp_path):
             waiting.run_id,
             client=client,
             project="p",
+            policy=APPROVED,
+            approved=True,
         )
 
     assert len(client.runs) == 1
@@ -360,7 +483,14 @@ def test_only_a_recorded_finished_or_waiting_run_is_exported(tmp_path, ledger, r
         (ledger.path, run_id),  # accepted, not yet run
     ):
         with pytest.raises(ValueError):
-            export_run(database, wanted, client=client, project="p")
+            export_run(
+                database,
+                wanted,
+                client=client,
+                project="p",
+                policy=APPROVED,
+                approved=True,
+            )
     assert client.runs == [] and not (tmp_path / "missing.db").exists()
 
 
@@ -369,24 +499,17 @@ def verdict(**change):
     return {**dict.fromkeys(RUBRIC, mark), **change}
 
 
-def test_judge_scores_are_attached_to_the_exported_run(tmp_path):
+def test_local_judge_scores_include_redacted_comments(tmp_path):
     factory = Factory(tmp_path)
     done = factory.finish(factory.start())
-    asked, client = [], FakeClient()
+    asked = []
 
     def judge(request):
         asked.append(request)
         return verdict(faithfulness={"score": 0.5, "reason": f"quotes {SECRET}"})
 
-    export_run(
-        factory.runtime.ledger.path,
-        done.run_id,
-        client=client,
-        project="p",
-        judge=judge,
-    )
-
-    scores = {item["key"]: item for item in client.feedback}
+    run = trajectory(factory.runtime.ledger, done.run_id)
+    scores = {item["key"]: item for item in llm_judge(judge)(run)}
     assert scores["faithfulness"]["score"] == 0.5
     assert scores["faithfulness"]["comment"] == "quotes [REDACTED]"
     assert set(RUBRIC) <= set(scores)

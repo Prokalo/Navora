@@ -495,6 +495,61 @@ def test_a_restart_after_the_reservation_settles_the_dispatch_and_retries_once(
     assert rig.ledger.unsettled_dispatches(rig.run_id, rig.operation) == ()
 
 
+def test_a_historical_input_can_resume_and_sweep_only_its_own_dispatch(
+    rig, monkeypatch
+):
+    from navora.graph import agent
+    from navora.ledger import store
+    from navora.ledger.redaction import redact
+    from navora.ledger.store import evidence_ref
+
+    original = rig.request.model_copy(
+        update={
+            "payload": rig.request.payload.model_copy(
+                update={"step_specification": "Build it api_key=abc123"}
+            )
+        }
+    )
+    rig.request = original
+    with monkeypatch.context() as historical:
+        historical.setattr(
+            store, "redact", lambda value, **kw: redact(value, historical=True)
+        )
+        historical.setattr(
+            agent,
+            "evidence_ref",
+            lambda value, **kw: evidence_ref(value, historical=True),
+        )
+        crash_once(historical, rig, "reserve_model_call", after=True)
+        with pytest.raises(Crash):
+            rig.run(Provider(final()), live())
+    (started,) = rig.events("agent.started")
+    inputs = {"request": original, "diagnosis_id": None}
+    assert started.data["input_ref"] == evidence_ref(inputs, historical=True)
+    assert started.data["input_ref"] != evidence_ref(inputs)
+
+    rig.request = original.model_copy(
+        update={
+            "payload": original.payload.model_copy(
+                update={"step_specification": "Build something else"}
+            )
+        }
+    )
+    model = Provider(final())
+    assert rig.run(model, live()).error.code == "binding_mismatch"
+    assert not settlements(rig) and not model.requests
+    assert len(rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)) == 1
+
+    rig.request = original
+    assert rig.run(model, live()).status == Status.COMPLETED
+    assert (
+        len(model.requests) == 1
+        and settlements(rig)[0].outcome == DispatchOutcome.ABANDONED
+    )
+    assert not rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)
+    assert rig.events("agent.started") == [started]
+
+
 @pytest.mark.parametrize(
     "point",
     ["inside the call", "after the call before settling", "between audit and settle"],
