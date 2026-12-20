@@ -2609,14 +2609,32 @@ class Ledger:
                     candidate = {**candidate, "status": None}
                 return canonical(candidate)
 
-            def matches_historical_data() -> bool:
+            def comparison_refs(candidate: tuple[str, ...]) -> tuple[str, ...]:
+                ordered = (
+                    tuple(sorted(candidate))
+                    if audit_schema is ContextCompacted
+                    else candidate
+                )
+                return ordered + tuple(link.ref for link in reused_evidence)
+
+            stored_data = canonical(existing.data)
+            current_comparison = comparison_data(data)
+
+            def matches_historical_record() -> bool:
+                historical_refs = (
+                    tuple(evidence_ref(value, historical=True) for value in evidence)
+                    if evidence
+                    else refs
+                )
+                if existing.evidence_refs != comparison_refs(historical_refs):
+                    return False
                 historical = cast(
                     dict[str, JsonValue], redact(raw_data, historical=True)
                 )
                 if historical == current_data:
-                    return False
+                    return stored_data == current_comparison
                 try:
-                    return canonical(existing.data) == comparison_data(
+                    return stored_data == comparison_data(
                         transition_defaults | historical
                     )
                 except ValidationError:
@@ -2626,16 +2644,16 @@ class Ledger:
                 existing.spec_id,
                 existing.operation_id,
                 None if derived_cause else existing.causation_id,
-                existing.evidence_refs,
             ) != (
                 spec_id,
                 operation_id,
                 None if derived_cause else causation_id,
-                (tuple(sorted(refs)) if audit_schema is ContextCompacted else refs)
-                + tuple(link.ref for link in reused_evidence),
             ) or (
-                canonical(existing.data) != comparison_data(data)
-                and not matches_historical_data()
+                (
+                    existing.evidence_refs != comparison_refs(refs)
+                    or stored_data != current_comparison
+                )
+                and not matches_historical_record()
             ):
                 raise LedgerConflict(
                     f"{event_type} {key} already recorded with different content"

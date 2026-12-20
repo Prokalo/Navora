@@ -123,3 +123,15 @@ original event. Its scope, cause, and evidence comparisons still apply.
 `test_credential_keys_preserve_values_without_secret_data`, and
 `test_rerecording_historical_data_keeps_original_event_and_refuses_changed_input`
 cover these boundaries.
+
+
+### Round 5 evidence addresses
+
+A repeated event can match either the current payload and evidence addresses or
+the historical pair. In both cases the original event is returned without
+writing evidence or changing its scope. New events use the current rules.
+`test_rerecording_historical_evidence_keeps_original_addresses` exercises both
+an assignment and a nested number, rejects changed evidence, and checks the
+addresses written by a new event. Typed tool errors already sanitize their
+message before the ledger comparison, so historical matching cannot recover
+message text that the typed boundary already removed.

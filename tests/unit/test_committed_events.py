@@ -24,7 +24,7 @@ from navora.contracts.state import (
     SpecState,
 )
 from navora.ledger.redaction import REDACTED, redact, redact_text
-from navora.ledger.store import IntegrityFailure, Ledger, LedgerConflict
+from navora.ledger.store import IntegrityFailure, Ledger, LedgerConflict, evidence_ref
 from navora.ledger.wire import decode_ledger_event
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -280,6 +280,92 @@ def test_duplicate_requires_matching_scope(tmp_path, intake):
         )
     assert ledger.events(run.run_id, after=1) == (event,)
     assert ledger.replay(run.run_id).cursor == 2
+
+
+def test_rerecording_historical_data_keeps_original_event_and_refuses_changed_input(
+    tmp_path, intake
+):
+    ledger = LegacyLedger(tmp_path / "navora.db", clock=lambda: NOW)
+    run_id = intake.identity.run_id
+    ledger.record(
+        run_id,
+        "run.created",
+        "run",
+        {"project_id": intake.identity.project_id, "intake": intake},
+    )
+    data = {"reason": "curl ?access_token=abc123"}
+    original = archived_event(ledger, run_id, None, "error.detected", "audit", data)
+    before = ledger.events(run_id)
+    assert ledger.record(run_id, original.type, original.key, data) == original
+    with pytest.raises(LedgerConflict):
+        ledger.record(
+            run_id,
+            original.type,
+            original.key,
+            {"reason": "curl ?access_token=changed"},
+        )
+    with pytest.raises(LedgerConflict):
+        ledger.record(run_id, original.type, original.key, data, operation_id=uuid4())
+    assert ledger.events(run_id) == before
+
+
+@pytest.mark.parametrize(
+    ("evidence", "changed"),
+    [
+        (
+            {"reason": "curl ?access_token=abc123"},
+            {"reason": "curl ?access_token=changed"},
+        ),
+        ({"reason": "x", "d": {"token": 5}}, {"reason": "x", "d": {"token": 9}}),
+    ],
+    ids=["assignment", "nested-number"],
+)
+def test_rerecording_historical_evidence_keeps_original_addresses(
+    tmp_path, intake, monkeypatch, evidence, changed
+):
+    import legacy_ledger
+
+    ledger = LegacyLedger(tmp_path / "navora.db", clock=lambda: NOW)
+    run_id = intake.identity.run_id
+    ledger.record(
+        run_id,
+        "run.created",
+        "run",
+        {"project_id": intake.identity.project_id, "intake": intake},
+    )
+    data = {"reason": "audit"}
+    with monkeypatch.context() as historical:
+        historical.setattr(
+            legacy_ledger,
+            "evidence_ref",
+            lambda value: evidence_ref(value, historical=True),
+        )
+        original = archived_event(
+            ledger, run_id, None, "error.detected", "audit", data, evidence=(evidence,)
+        )
+
+    with sqlite3.connect(ledger.path) as db:
+        before = db.execute("SELECT * FROM evidence").fetchall()
+        before_events = db.execute("SELECT * FROM event_log").fetchall()
+        assert (
+            ledger.record(
+                run_id, original.type, original.key, data, evidence=(evidence,)
+            )
+            == original
+        )
+        with pytest.raises(LedgerConflict):
+            ledger.record(
+                run_id, original.type, original.key, data, evidence=(changed,)
+            )
+        assert db.execute("SELECT * FROM evidence").fetchall() == before
+        assert db.execute("SELECT * FROM event_log").fetchall() == before_events
+
+    (old_ref,) = original.evidence_refs
+    assert ledger.evidence(old_ref) == evidence
+    fresh = ledger.record(run_id, original.type, "fresh", data, evidence=(evidence,))
+    assert fresh.evidence_refs == (evidence_ref(evidence),)
+    assert fresh.evidence_refs != original.evidence_refs
+    assert ledger.evidence(fresh.evidence_refs[0]) == redact(evidence)
 
 
 def test_direct_rebuild_refuses_to_overwrite_projection_ahead_of_log(tmp_path, intake):
