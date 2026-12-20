@@ -7,6 +7,7 @@ import factory as fx
 import pytest
 import tool_harness as harness
 from factory import Factory
+from int_executor_support import Clock
 from tool_harness import Done, Spy, read_tool, run, write_tool
 
 from navora.contracts.execution import ToolStatus
@@ -32,12 +33,18 @@ def limits(*, inactivity=None, hard=100.0, grace=0.1) -> Policy:
     return Policy.model_validate(data)
 
 
-def stuck(spy, release, *, second=None):
-    """Hangs on the first dispatch until released; a later one answers at once."""
+def stuck(spy, release, clock=None):
+    """Hangs on the first dispatch until released; a later one answers at once.
+
+    Entering it moves `clock` past the limit: on real time a loaded host could expire
+    the deadline before the handler ran, and nothing would be quarantined.
+    """
 
     def handler(context, arguments):
         spy.calls.append(context)
         if len(spy.calls) == 1:
+            if clock is not None:
+                clock.now += 1
             release.wait(10)
         return Done()
 
@@ -46,10 +53,12 @@ def stuck(spy, release, *, second=None):
 
 @pytest.mark.parametrize("kind", ["inactivity", "hard"])
 def test_ry_high1_a_new_engine_never_redispatches_a_quarantined_read(rig, kind):
-    spy, release = Spy(), threading.Event()
+    spy, release, clock = Spy(), threading.Event(), Clock()
     policy_ = limits(inactivity=0.2) if kind == "inactivity" else limits(hard=0.2)
     make = lambda: rig.engine(
-        read_tool(spy, handler=stuck(spy, release)), policy_=policy_
+        read_tool(spy, handler=stuck(spy, release, clock)),
+        policy_=policy_,
+        monotonic=clock,
     )
     try:
         first = run(make(), rig.context(), "read_thing")
@@ -67,10 +76,11 @@ def test_ry_high1_a_new_engine_never_redispatches_a_quarantined_read(rig, kind):
 def test_ry_high1_a_quarantined_mutation_is_not_redispatched_on_a_not_executed_verdict(
     rig,
 ):
-    spy, release = Spy(), threading.Event()
+    spy, release, clock = Spy(), threading.Event(), Clock()
     make = lambda: rig.engine(
-        write_tool(spy, handler=stuck(spy, release), timeout_class="read_only"),
+        write_tool(spy, handler=stuck(spy, release, clock), timeout_class="read_only"),
         policy_=limits(inactivity=0.2),
+        monotonic=clock,
     )
     try:
         assert run(make(), rig.context()).error.code == "quarantined"
@@ -86,9 +96,11 @@ def test_ry_high1_a_quarantined_mutation_is_not_redispatched_on_a_not_executed_v
 
 def test_ry_low_the_attempt_scope_itself_is_quarantined_not_only_its_operation(rig):
     # Mutation guard: deleting control.quarantine in run_supervised must fail a test.
-    spy, release = Spy(), threading.Event()
+    spy, release, clock = Spy(), threading.Event(), Clock()
     engine = rig.engine(
-        read_tool(spy, handler=stuck(spy, release)), policy_=limits(inactivity=0.2)
+        read_tool(spy, handler=stuck(spy, release, clock)),
+        policy_=limits(inactivity=0.2),
+        monotonic=clock,
     )
     try:
         result = run(engine, rig.context(), "read_thing")
@@ -101,12 +113,14 @@ def test_ry_low_the_attempt_scope_itself_is_quarantined_not_only_its_operation(r
 
 
 def test_ry_high1_two_ledgers_do_not_share_a_quarantine(rig, intake, tmp_path):
-    spy, release = Spy(), threading.Event()
+    spy, release, clock = Spy(), threading.Event(), Clock()
     (tmp_path / "other").mkdir()
     other = harness.Rig(Ledger(tmp_path / "other" / "navora.db"), intake, tmp_path)
     assert other.run_id == rig.run_id  # the same run id on a different ledger
     engine = rig.engine(
-        read_tool(spy, handler=stuck(spy, release)), policy_=limits(inactivity=0.2)
+        read_tool(spy, handler=stuck(spy, release, clock)),
+        policy_=limits(inactivity=0.2),
+        monotonic=clock,
     )
     try:
         assert run(engine, rig.context(), "read_thing").error.code == "quarantined"

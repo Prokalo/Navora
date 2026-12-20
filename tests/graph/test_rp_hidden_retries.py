@@ -73,7 +73,9 @@ def test_rv09_no_retry_library_or_framework_retry_setting_in_the_source():
             elif isinstance(node, ast.Attribute):
                 names = [node.attr]
             elif isinstance(node, ast.keyword) and node.arg:
-                names = [node.arg]
+                # Switching an SDK's own retries off is the rule here, not a violation of it.
+                off = isinstance(node.value, ast.Constant) and node.value.value == 0
+                names = [] if node.arg == "max_retries" and off else [node.arg]
             hits = (set(names) & RETRY_SETTINGS) | (set(names) & RETRY_LIBRARIES)
             found += [
                 f"{relative(path)}:{getattr(node, 'lineno', 0)} {n}" for n in hits
