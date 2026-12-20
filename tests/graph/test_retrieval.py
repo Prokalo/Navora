@@ -127,10 +127,14 @@ def test_revocation_covers_cached_and_indirect_disclosure(
         executor = engine(Ledger(ledger.path))
 
 
-def test_revocation_after_context_build_withholds_tool_result_from_model(tmp_path):
+@pytest.mark.parametrize("revoke_at", ["before-count", "during-count", "after-count"])
+def test_revocation_after_context_build_withholds_tool_result_from_model(
+    tmp_path, monkeypatch, revoke_at
+):
     from factory import Factory
 
     from navora.context.builder import Kind
+    from navora.graph.agent import AgentGraph
     from navora.graph.models import ModelResponse
 
     source = tmp_path / "revocations.yaml"
@@ -151,32 +155,66 @@ def test_revocation_after_context_build_withholds_tool_result_from_model(tmp_pat
         },
     )
     model = factory.runtime.model
-    seen = []
+    counted, sent = [], []
+    dispatch = AgentGraph._complete
+    reserve = AgentGraph._reserve
     complete = model.complete
+
+    def tool_results(request):
+        return [
+            item.content for item in request.context if item.kind == Kind.TOOL_RESULT
+        ]
+
+    def revoke_before_dispatch(graph, call, *args, **kwargs):
+        if (
+            call.role.value == "builder"
+            and call.step == 2
+            and revoke_at == "before-count"
+        ):
+            assert any(tool_results(call))
+            source.write_text("entries: [{tool: get_specification}]\n")
+        return dispatch(graph, call, *args, **kwargs)
 
     def count_input(request, **_):
         if request.role.value == "builder" and request.step == 2:
-            assert any(
-                item.content
-                for item in request.context
-                if item.kind == Kind.TOOL_RESULT
-            )
-            source.write_text("entries: [{tool: get_specification}]\n")
+            counted.append(request)
+            if revoke_at == "during-count" and len(counted) == 1:
+                assert any(tool_results(request))
+                source.write_text("entries: [{tool: get_specification}]\n")
         return 1
+
+    def revoke_after_reservation(graph, state, *args, **kwargs):
+        taken = reserve(graph, state, *args, **kwargs)
+        if (
+            revoke_at == "after-count"
+            and counted
+            and state["request"].identity.execution_id == counted[-1].execution_id
+            and state["steps"] == 1
+        ):
+            source.write_text("entries: [{tool: get_specification}]\n")
+        return taken
 
     def inspect(request, **kwargs):
         if request.role.value == "builder" and request.step == 2:
-            seen.extend(
-                item.content
-                for item in request.context
-                if item.kind == Kind.TOOL_RESULT
-            )
+            sent.append(request)
         return complete(request, **kwargs)
 
+    monkeypatch.setattr(AgentGraph, "_complete", revoke_before_dispatch)
+    monkeypatch.setattr(AgentGraph, "_reserve", revoke_after_reservation)
     model.count_input = count_input
     model.complete = inspect
-    factory.start()
-    assert seen == [""]
+    outcome = factory.start()
+    assert len(counted) == (2 if revoke_at == "during-count" else 1)
+    if revoke_at == "after-count":
+        assert any(tool_results(counted[0])) and not sent
+        assert any(
+            event.data["error"]["code"] == "context_authorization_changed"
+            for event in factory.events(outcome, "model.failed")
+        )
+        return
+    (request,) = sent
+    assert request is counted[-1]
+    assert tool_results(request) == [""]
 
 
 def test_revocation_after_result_is_committed_prevents_disclosure(

@@ -1,5 +1,6 @@
 """Validate new writes against current state inside the ledger writer transaction."""
 
+from datetime import datetime
 from uuid import UUID
 
 from navora.contracts.agent import FailureOrigin
@@ -24,7 +25,12 @@ from navora.contracts.state import (
     Stage,
     Status,
 )
-from navora.ledger.projection import LedgerEvent, RunProjection
+from navora.ledger.projection import (
+    DecisionBinding,
+    LedgerEvent,
+    RunProjection,
+    StaleCounter,
+)
 from navora.policy import Policy
 
 # The answers that release a paused scope: each asks the human to let work go on.
@@ -48,12 +54,24 @@ _RESPONSE_FIELDS = {
 }
 
 
+def expired(
+    decision: HumanDecisionState,
+    binding: DecisionBinding,
+    now: datetime,
+    cutoff: datetime | None,
+) -> bool:
+    return now >= binding.expires_at or (
+        cutoff is not None and decision.requested_at < cutoff
+    )
+
+
 def authorize_lifecycle(
     state: RunProjection,
     event: LedgerEvent,
     intent: TransitionIntent,
     lift_ref: str | None,
     history: tuple[LedgerEvent, ...],
+    cutoff: datetime | None = None,
 ) -> UUID | None:
     """Resolve the transition's authority against the same snapshot as the write."""
     scope = event.spec_id
@@ -78,8 +96,13 @@ def authorize_lifecycle(
         None,
     )
     binding = state.bindings.get(str(approval.decision_id)) if approval else None
+    renewing = (
+        intent.cause == Cause.APPROVAL_RENEWAL
+        and intent.next_stage == Stage.HUMAN_APPROVAL
+    )
     if approval is not None and (
         binding is None
+        or (not renewing and expired(approval, binding, event.timestamp, cutoff))
         or binding.action != "merge"
         or (approval.commit_sha, approval.pr_url)
         != (state.delivery.commit_sha, state.delivery.pr_url)
@@ -105,7 +128,7 @@ def authorize_lifecycle(
         merge = _consumption(history, authorization)
         if merge is None:
             raise TransitionRejected("MERGE requires the current consumed approval")
-    lift = _lift(state, history, scope, lift_ref)
+    lift = _lift(state, history, scope, lift_ref, cutoff)
     if (
         intent.previous_status == Status.WAITING
         and intent.next_status == Status.RUNNING
@@ -126,7 +149,7 @@ def authorize_lifecycle(
         ):
             waited = state.decisions.get(str(previous.data.get("authorization_ref")))
             if waited is not None and waited.decision_type == DecisionType.APPROVAL:
-                lift = _approved_wait(state, history, waited, lift_ref, event)
+                lift = _approved_wait(state, history, waited, lift_ref, event, cutoff)
                 if lift is None:
                     raise TransitionRejected(
                         "A pending decision or unspent approval still controls the wait"
@@ -149,7 +172,8 @@ def authorize_lifecycle(
         approval=approval,
         consumed=binding is not None
         and binding.consumed
-        and event.timestamp < binding.expires_at,
+        and approval is not None
+        and not expired(approval, binding, event.timestamp, cutoff),
         lift_authorized=lift is not None,
         resumed=scope is not None and _resumed_since_moved(state, history, scope),
         merged=state.delivery.merged_sha is not None,
@@ -167,7 +191,9 @@ def authorize_lifecycle(
     return cause.event_id if cause is not None else None
 
 
-def authorize(state: RunProjection, event: LedgerEvent) -> None:
+def authorize(
+    state: RunProjection, event: LedgerEvent, cutoff: datetime | None = None
+) -> None:
     data = event.data
     if event.type == "human.decided":
         decision = HumanDecisionState.model_validate(data["decision"])
@@ -177,7 +203,7 @@ def authorize(state: RunProjection, event: LedgerEvent) -> None:
             raise ValueError("A decision resolves exactly once")
         if (
             binding is None
-            or event.timestamp >= binding.expires_at
+            or expired(request, binding, event.timestamp, cutoff)
             or decision.model_dump(exclude=_RESPONSE_FIELDS)
             != request.model_dump(exclude=_RESPONSE_FIELDS)
             or event.spec_id != decision.spec_id
@@ -203,7 +229,7 @@ def authorize(state: RunProjection, event: LedgerEvent) -> None:
             or binding is None
         ):
             raise ValueError("A resolved decision is consumed once")
-        if event.timestamp >= binding.expires_at:
+        if expired(decision, binding, event.timestamp, cutoff):
             raise ValueError("The authorization expired or was revoked")
         if event.spec_id != decision.spec_id:
             raise ValueError("The decision belongs to another specification")
@@ -220,12 +246,14 @@ def authorize(state: RunProjection, event: LedgerEvent) -> None:
                 )
                 if (
                     grant is None
+                    or (cutoff is not None and grant.granted_at < cutoff)
+                    or grant.revoked_at is not None
                     or binding is None
                     or not binding.consumed
                     or event.timestamp >= binding.expires_at
                     or grant.used + charge.amount > grant.granted
                 ):
-                    raise ValueError("Reservation requires an active, unspent grant")
+                    raise StaleCounter("Reservation requires an active, unspent grant")
             elif policy is not None:
                 limit = {
                     BudgetKind.RUNTIME: policy.factory.retries.runtime,
@@ -249,7 +277,7 @@ def authorize(state: RunProjection, event: LedgerEvent) -> None:
             decision is None
             or binding is None
             or not binding.consumed
-            or event.timestamp >= binding.expires_at
+            or expired(decision, binding, event.timestamp, cutoff)
             or grant.grant_id != decision.decision_id
             or grant.expires_at != binding.expires_at
             or grant.reason != decision.instructions
@@ -303,6 +331,7 @@ def _lift(
     events: tuple[LedgerEvent, ...],
     scope: UUID | None,
     authorization: str | None,
+    cutoff: datetime | None,
 ) -> LedgerEvent | None:
     """A consumed, unspent human answer that releases a pause, for this scope (the run: any)."""
     decision = run.decisions.get(authorization or "")
@@ -317,6 +346,7 @@ def _lift(
     )
     if not dropped_child and (
         decision.selected_action not in LIFTING
+        or (cutoff is not None and decision.requested_at < cutoff)
         or (scope is not None and decision.spec_id != scope)
     ):
         return None
@@ -374,6 +404,7 @@ def _approved_wait(
     waited: HumanDecisionState,
     lift_ref: str | None,
     current: LedgerEvent,
+    cutoff: datetime | None,
 ) -> LedgerEvent | None:
     approval = next(
         (
@@ -392,7 +423,7 @@ def _approved_wait(
         or binding is None
         or not binding.consumed
         or binding.action != "merge"
-        or current.timestamp >= binding.expires_at
+        or expired(approval, binding, current.timestamp, cutoff)
         or (approval.commit_sha, approval.pr_url)
         != (state.delivery.commit_sha, state.delivery.pr_url)
     ):

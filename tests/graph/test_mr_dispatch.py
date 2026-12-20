@@ -495,8 +495,11 @@ def test_a_restart_after_the_reservation_settles_the_dispatch_and_retries_once(
     assert rig.ledger.unsettled_dispatches(rig.run_id, rig.operation) == ()
 
 
+@pytest.mark.parametrize(
+    "crash_during_sweep", [False, True], ids=["resume", "resume-after-settlement"]
+)
 def test_a_historical_input_can_resume_and_sweep_only_its_own_dispatch(
-    rig, monkeypatch
+    rig, monkeypatch, crash_during_sweep
 ):
     from navora.graph import agent
     from navora.ledger import store
@@ -538,13 +541,38 @@ def test_a_historical_input_can_resume_and_sweep_only_its_own_dispatch(
     model = Provider(final())
     assert rig.run(model, live()).error.code == "binding_mismatch"
     assert not settlements(rig) and not model.requests
-    assert len(rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)) == 1
+    (reservation,) = rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)
+    original_charge = totals(rig)
 
     rig.request = original
+    if crash_during_sweep:
+        with monkeypatch.context() as crashed:
+            crash_once(crashed, rig, "settle_model_call", after=True)
+            with pytest.raises(Crash):
+                rig.run(model, live())
+        (settlement,) = settlements(rig)
+        assert settlement.outcome == DispatchOutcome.ABANDONED
+        assert totals(rig) == original_charge
+        assert not model.requests
+
     assert rig.run(model, live()).status == Status.COMPLETED
-    assert (
-        len(model.requests) == 1
-        and settlements(rig)[0].outcome == DispatchOutcome.ABANDONED
+    final_charge = totals(rig)
+    assert rig.run(model, live()).status == Status.COMPLETED
+    assert len(model.requests) == 1
+    first, second = settlements(rig)
+    assert (first.outcome, first.basis, first.usage) == (
+        DispatchOutcome.ABANDONED,
+        ChargeBasis.RESERVED,
+        reservation.worst_case,
+    )
+    assert second.outcome == DispatchOutcome.RESPONDED
+    assert [event.key for event in rig.events("model.settled")] == [
+        f"{rig.operation}:1",
+        f"{rig.operation}:2",
+    ]
+    assert totals(rig) == final_charge
+    assert final_charge.task_tokens == original_charge.task_tokens + tokens(
+        second.usage
     )
     assert not rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)
     assert rig.events("agent.started") == [started]
@@ -883,6 +911,23 @@ def test_a_replayed_step_is_not_a_further_step(rig):
     )  # step 1 replays; step 2 was already requested
 
     assert result.status == Status.COMPLETED
+    assert len(rig.events("model.requested")) == 2
+
+
+def test_lowered_step_budget_blocks_redispatch_of_an_unfinished_step(rig):
+    def crash(_):
+        raise Crash
+
+    with pytest.raises(Crash):
+        rig.run(
+            Script(tools("get_execution_state"), crash),
+            agent_policy(execution={"max_steps": 2}),
+        )
+
+    model = Script(final())
+    result = rig.run(model, agent_policy(execution={"max_steps": 1}))
+    assert result.error.code == "config_changed"
+    assert model.requests == []
     assert len(rig.events("model.requested")) == 2
 
 

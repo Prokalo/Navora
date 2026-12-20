@@ -1,9 +1,11 @@
 """Commit a ledger prepare, save through LangGraph, then verify and link."""
 
 import re
-from collections.abc import Callable, Sequence
+import sqlite3
+from collections.abc import Callable, Generator, Sequence
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
-from typing import Any, cast
+from typing import Any, Self, cast
 from uuid import UUID
 
 from langchain_core.runnables import RunnableConfig
@@ -28,6 +30,7 @@ from navora.ledger.redaction import canonical, redact
 from navora.ledger.store import (
     IntegrityFailure,
     Ledger,
+    PersistenceFailure,
     plain,
     stored_evidence_ref,
 )
@@ -40,6 +43,38 @@ class LedgerSaver(SqliteSaver):
         super().__init__(connection)
         self.ledger = ledger
         self.crash: Callable[[str], None] = lambda point: None
+
+    @classmethod
+    def open(cls, ledger: Ledger) -> Self:
+        connection = None
+        try:
+            connection = sqlite3.connect(
+                ledger.path, check_same_thread=False, timeout=10
+            )
+            connection.execute("PRAGMA synchronous=FULL")
+            saver = cls(connection, ledger)
+            saver.setup()
+            return saver
+        except sqlite3.Error as error:
+            if connection is not None:
+                connection.close()
+            raise PersistenceFailure(
+                "Checkpoint storage could not be opened"
+            ) from error
+
+    @contextmanager
+    def cursor(self, transaction: bool = True) -> Generator[sqlite3.Cursor]:
+        with self.lock:
+            try:
+                self.setup()
+                # The upstream cursor commits even when the operation raises.
+                with (
+                    closing(self.conn.cursor()) as cursor,
+                    self.conn if transaction else nullcontext(),
+                ):
+                    yield cursor
+            except sqlite3.Error as error:
+                raise PersistenceFailure("Checkpoint storage failed") from error
 
     def put(
         self,

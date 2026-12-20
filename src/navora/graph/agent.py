@@ -74,6 +74,7 @@ from navora.graph.models import (
 from navora.graph.supervised import Context, Outcome, run_supervised
 from navora.graph.timing import durable_watchdog
 from navora.identifiers import derive
+from navora.ledger.locks import RunLocked, execution_lock
 from navora.ledger.projection import RunProjection
 from navora.ledger.redaction import redact, redact_text
 from navora.ledger.store import (
@@ -251,6 +252,41 @@ class AgentGraph:
         binding: InvocationBinding | None = None,
     ) -> AgentResult:
         request = AgentInput.model_validate(request.model_dump(mode="python"))
+        ids = request.identity
+        try:
+            with execution_lock(self.ledger.path, ids.run_id, ids.execution_id):
+                return self._run_locked(
+                    request, task_name, stage, diagnosis_id, binding
+                )
+        except RunLocked:
+            return AgentResult(
+                identity=request.identity,
+                role=request.role,
+                status=Status.PAUSED,
+                error=_failure(
+                    ErrorCategory.INTERRUPTED,
+                    "invocation_busy",
+                    "Invocation is owned by another executor",
+                ),
+            )
+        except PersistenceFailure:
+            return self._failed(
+                request,
+                _failure(
+                    ErrorCategory.UNEXPECTED_FAILURE,
+                    "evidence_write_failed",
+                    "Evidence could not be persisted",
+                ),
+            )
+
+    def _run_locked(
+        self,
+        request: AgentInput,
+        task_name: str | None,
+        stage: Stage | None,
+        diagnosis_id: UUID | None,
+        binding: InvocationBinding | None,
+    ) -> AgentResult:
         identity = request.identity
         run = self.ledger.state(identity.run_id)
         config_ref = run.config_version
@@ -265,10 +301,11 @@ class AgentGraph:
         )
         stage = stage or STAGES[request.role]
         task_name = task_name or f"{request.role.value} invocation"
+        # Bind the effective request without retaining its conversation.
         invocation_input = {"request": request, "diagnosis_id": diagnosis_id}
         input_ref = evidence_ref(invocation_input)
         try:
-            self._sweep(request, binding, run, invocation_input, input_ref)
+            held = self._sweep(request, binding, run, invocation_input, input_ref)
             if problem := self._scope_problem(request, binding, run):
                 return self._failed(request, problem)
             task = run.tasks.get(str(identity.task_id))
@@ -282,7 +319,6 @@ class AgentGraph:
                     "Task belongs to another specification or stage",
                 )
             key = str(identity.execution_id)
-            # The start event binds the effective request without retaining its conversation.
             start = {
                 "execution_id": identity.execution_id,
                 "agent_id": identity.agent_id,
@@ -339,6 +375,18 @@ class AgentGraph:
                     if isinstance(accepted, FailureIntent):
                         return self._failed(request, accepted.error)
                     return accepted
+                if held is not None:
+                    return AgentResult(
+                        identity=identity,
+                        role=request.role,
+                        status=Status.PAUSED,
+                        error=ExecutionError(
+                            code="quarantined",
+                            message="A model call has an unresolved stop request",
+                            kind=ErrorCategory.INTERRUPTED,
+                            operation_id=held,
+                        ),
+                    )
             execution = run.executions.get(key) or AgentExecutionState(
                 execution_id=identity.execution_id,
                 agent_id=identity.agent_id,
@@ -380,15 +428,6 @@ class AgentGraph:
                     ErrorCategory.UNEXPECTED_FAILURE,
                     "record_conflict",
                     "Recorded state conflicts with this invocation",
-                ),
-            )
-        except PersistenceFailure:
-            return self._failed(
-                request,
-                _failure(
-                    ErrorCategory.UNEXPECTED_FAILURE,
-                    "evidence_write_failed",
-                    "Evidence could not be persisted",
                 ),
             )
         except ValueError:
@@ -956,11 +995,8 @@ class AgentGraph:
             return None
         return self.policy.factory.prices.get(price_key(provider, name))
 
-    def _counted(self, call: ModelRequest, token, watchdog) -> int | None:
-        """The adapter's own non-billed input count, when it has one; the manifest count otherwise."""
-        count = getattr(self.model, "count_input", None)
-        if count is None:
-            return None
+    def _counted(self, count, call: ModelRequest, token, watchdog) -> int:
+        """Validate the adapter's non-billed input count."""
         try:
             tokens = count(call, cancel=token, seconds=remaining_seconds(watchdog))
         except InvalidDecision as invalid:  # a count is not a decision
@@ -1050,12 +1086,12 @@ class AgentGraph:
         run: RunProjection,
         invocation_input: dict,
         input_ref: str,
-    ) -> None:
-        """Settle every dispatch of this execution that a crash left unsettled (A-4), before anything can fail.
+    ) -> UUID | None:
+        """Settle orphaned dispatches and identify the current held model operation.
 
-        Each may have reached the provider, so it is audited as a transient failure (one runtime retry through
-        the gate) and then stays charged at its reservation. Audit first, then settle: a crash between the two
-        resumes here without a second audit. Only the recorded binding may sweep; an ended execution cannot
+        Each may have reached the provider, so it stays charged at its reservation. A dispatch under
+        containment cannot retry before release; other orphans enter the retry gate immediately. Audit the
+        retry before settling when it can proceed. Only the recorded binding may sweep; an ended execution cannot
         be settled (the ledger refuses), so its orphans stay charged and listed by unsettled_dispatches.
         """
         identity = request.identity
@@ -1072,11 +1108,18 @@ class AgentGraph:
                 started.data.get("input_ref"), invocation_input, input_ref
             )
         ):
-            return
-        for operation_id, lost in self.ledger.lost_dispatches(
-            identity.run_id, identity.execution_id
-        ):
-            if (
+            return None
+        dispatches = self.ledger.lost_dispatches(identity.run_id, identity.execution_id)
+        control = self.engine.control_for(identity.run_id)
+        for operation_id, lost in dispatches:
+            child = f"{key}:{operation_id}:{lost.dispatch}"
+            held = control.blocked(child)
+            if held and not control.quarantined(key):
+                parent = self.engine._dispatch_scope(
+                    control, identity.run_id, identity.spec_id, identity.execution_id
+                )
+                control.quarantine(parent, "worker_stop_unconfirmed")
+            if not (held or control.blocked(key)) and (
                 self.ledger.find(
                     identity.run_id, "retry.decided", f"{operation_id}:{lost.dispatch}"
                 )
@@ -1084,6 +1127,32 @@ class AgentGraph:
             ):
                 self._audit(identity.run_id, operation_id, lost.dispatch, _transient())
             self._settle(identity.run_id, operation_id, lost, DispatchOutcome.ABANDONED)
+        if control.blocked(key):
+            for operation in run.operations.values():
+                if (
+                    operation.kind != "model"
+                    or operation.status != ToolStatus.RUNNING
+                    or operation.spec_id != identity.spec_id
+                ):
+                    continue
+                operation_id = operation.operation_id
+                ordinal = (
+                    run.retry_counters.get(
+                        counter_key(BudgetKind.RUNTIME, operation_id), 0
+                    )
+                    + 1
+                )
+                settled = self.ledger.find(
+                    identity.run_id, "model.settled", f"{operation_id}:{ordinal}"
+                )
+                if (
+                    settled is not None
+                    and settled.data["execution_id"] == key
+                    and Settlement.model_validate(settled.data["settlement"]).outcome
+                    == DispatchOutcome.ABANDONED
+                ):
+                    return operation_id
+        return None
 
     def _settle(
         self,
@@ -1355,9 +1424,14 @@ class AgentGraph:
         failures = self.ledger.state(identity.run_id).retry_counters.get(
             counter_key(BudgetKind.RUNTIME, operation_id), 0
         )
+        control = self.engine.control_for(identity.run_id)
+        parent = self.engine._dispatch_scope(
+            control, identity.run_id, identity.spec_id, identity.execution_id
+        )
+        ordinal = failures + 1
         # Classification may have committed before any reservation for the next dispatch.
         classified = self.ledger.find(
-            identity.run_id, "retry.decided", f"{operation_id}:{failures + 1}"
+            identity.run_id, "retry.decided", f"{operation_id}:{ordinal}"
         )
         if classified is not None:
             receipt = RetryClassified.model_validate(classified.data)
@@ -1378,10 +1452,6 @@ class AgentGraph:
             # retries_exhausted instead of correcting); fix by recording the correction in the settle's write.
             failures += 1
             audited(_transient(), failures)
-        control = self.engine.control_for(identity.run_id)
-        parent = self.engine._dispatch_scope(
-            control, identity.run_id, identity.spec_id, identity.execution_id
-        )
 
         def stopped(reason: str):
             return None, _failure(
@@ -1394,6 +1464,17 @@ class AgentGraph:
                 "quarantined",
                 "A model call could not be stopped; the execution is quarantined",
             )
+
+        def contain(ordinal: int):
+            control.quarantine(parent, "worker_still_running")
+            self.alert(
+                run_id=identity.run_id,
+                spec_id=identity.spec_id,
+                kind="execution.quarantined",
+                dedup_key=f"quarantine:{identity.execution_id}",
+                message="Agent model call could not be stopped",
+            )
+            return audited(stopped_by_quarantine()[1], ordinal)
 
         # Bounded by construction: the gate refuses retry number runtime + 1 (RP11).
         for _ in range(self.policy.factory.retries.runtime + 2):
@@ -1494,12 +1575,21 @@ class AgentGraph:
                             raise _Stopped(unbilled=True)
                         signals = agent.poll(admission=True)
                         if not signals:
+                            if (
+                                self._authorized_model_context(dispatch_call)
+                                != dispatch_call
+                            ):
+                                return None, _failure(
+                                    ErrorCategory.AUTHORIZATION_DENIED,
+                                    "context_authorization_changed",
+                                    "Model context authorization changed before dispatch",
+                                )
                             ctx.enter()
                 # The call may use what is left of its own watchdog, which the invocation's already bounds.
                 return (
                     ModelResponse.model_validate(
                         self.model.complete(
-                            self._authorized_model_context(dispatch_call),
+                            dispatch_call,
                             cancel=ctx.token,
                             seconds=remaining_seconds(watchdog),
                         )
@@ -1532,16 +1622,55 @@ class AgentGraph:
                 if TIMEOUTS & set(signals):
                     self._record_signals(state, signals, f"{scope}:restored")
                     raise _Stopped(unbilled=True)
-                # shortcut: the count runs on the supervisor thread, so a hung count blocks it until its own
-                # 'seconds' deadline (a hard bound is SB05, SPEC-003.4); move it into the supervised worker then.
-                try:
-                    token = control.token(scope)
-                except KeyError:
-                    token = control.register(
-                        scope, parent=parent, status=Status.RUNNING
-                    )
                 dispatch_call = self._authorized_model_context(call)
-                counted = self._counted(dispatch_call, token, watchdog)
+                counted = None
+                if (count := getattr(self.model, "count_input", None)) is not None:
+                    count_scope = f"{scope}:count"
+                    if control.blocked(count_scope):
+                        return contain(failures + 1)
+
+                    def count_input(
+                        ctx: Context, dispatch_call=dispatch_call, watchdog=watchdog
+                    ):
+                        dispatch_call = self._authorized_model_context(dispatch_call)
+                        ctx.enter()
+                        tokens = self._counted(
+                            count, dispatch_call, ctx.token, watchdog
+                        )
+                        if ctx.token.cancelled:
+                            return dispatch_call, tokens
+                        refreshed = self._authorized_model_context(dispatch_call)
+                        if refreshed != dispatch_call:
+                            # A revocation during counting can only narrow the request.
+                            dispatch_call = refreshed
+                            ctx.enter()
+                            tokens = self._counted(
+                                count, dispatch_call, ctx.token, watchdog
+                            )
+                        return dispatch_call, tokens
+
+                    count_result = run_supervised(
+                        count_input,
+                        control=control,
+                        scope=count_scope,
+                        parent_scope=parent,
+                        watchdog=watchdog,
+                        operation_id=f"{dispatch}:count",
+                        report=report,
+                        cancelled=self._throttled(lambda: self._stopped(state)),
+                    )
+                    if count_result.outcome == Outcome.QUARANTINED:
+                        return contain(failures + 1)
+                    if count_result.outcome == Outcome.TIMEOUT:
+                        raise _Stopped(unbilled=True)
+                    if count_result.outcome == Outcome.CANCELLED:
+                        return None, _failure(
+                            ErrorCategory.INTERRUPTED,
+                            "cancelled",
+                            "Stopped while counting model input",
+                        )
+                    assert count_result.value is not None
+                    dispatch_call, counted = count_result.value
                 taken = self._reserve(state, operation_id, failures + 1, counted)
                 if isinstance(taken, ExecutionError):
                     return None, taken  # refused: nothing is sent
@@ -1568,15 +1697,7 @@ class AgentGraph:
                         "Stopped during a model call",
                     )
                 if done.outcome == Outcome.QUARANTINED:
-                    control.quarantine(parent, "worker_still_running")
-                    self.alert(
-                        run_id=identity.run_id,
-                        spec_id=identity.spec_id,
-                        kind="execution.quarantined",
-                        dedup_key=f"quarantine:{identity.execution_id}",
-                        message="Agent model call could not be stopped",
-                    )
-                    result = audited(stopped_by_quarantine()[1], failures + 1)
+                    result = contain(failures + 1)
                     settle(DispatchOutcome.FAILED, unbilled=not done.entered)
                     return result
                 assert done.value is not None

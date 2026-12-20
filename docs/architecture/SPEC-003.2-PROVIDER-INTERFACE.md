@@ -138,6 +138,8 @@ kills reach `retries_exhausted` (the price of never sending a possibly billed ca
 dispatch settled but whose result was lost is a retry too, never a second send of the same dispatch. A history with
 `model.requested` and no reservation (pre-003.2) re-dispatches as before.
 
+**Exception: unresolved containment (003.R).** When a lost dispatch or its execution is still under a stop request or quarantine, the sweep settles the dispatch `abandoned` at its reservation, as above, but reserves no retry and sends nothing: the run pauses. Work may continue only after containment is resolved by an authorized release. It then goes through the retry gate. If the deadline has passed or cannot fit the backoff, nothing is sent and no retry is used; with no retry left it fails `retries_exhausted`. Otherwise the gate uses one runtime retry, and the call is sent only with a new dispatch number under a new reservation. If the deadline passes during the backoff, or a spend limit refuses the reservation, nothing is sent and the retry stays used. Resolving containment never shows that the lost request was not sent or not billed.
+
 **Budgets by task.** Tokens, cost and steps are totalled over every execution of the task: a clarified invocation and
 a human RESUME of an agent whose retries were spent both continue their predecessor's totals (as the watchdog already
 carries time). The in-flight operation's own reservations are excluded from its pre-check on replay.

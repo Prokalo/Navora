@@ -1,9 +1,9 @@
 """Composition root: wire the services to a run and drive its master graph."""
 
 import logging
-import sqlite3
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID
@@ -31,7 +31,7 @@ from navora.contracts.state import (
 )
 from navora.graph.agent import AgentGraph
 from navora.graph.checkpoints import LedgerSaver
-from navora.graph.master import MasterGraph
+from navora.graph.master import AGENT_STEPS, MasterGraph
 from navora.graph.models import ModelAdapter
 from navora.graph.recovery import ReconciliationReport, reconcile, run_lock, unsettled
 from navora.graph.retry import RetryEngine
@@ -102,22 +102,13 @@ class Runtime:
             backend,
             transport,
         )
-        self.checkpointer = self._saver(self.ledger)
+        self.checkpointer = LedgerSaver.open(self.ledger)
         self.protected_paths, self.monotonic, self.sleep, self.crash = (
             protected_paths,
             monotonic,
             sleep,
             crash,
         )
-
-    @staticmethod
-    def _saver(ledger: Ledger) -> LedgerSaver:
-        """Graph checkpoints live beside the ledger; they are continuation state, not truth."""
-        connection = sqlite3.connect(ledger.path, check_same_thread=False, timeout=10)
-        connection.execute("PRAGMA synchronous=FULL")
-        saver = LedgerSaver(connection, ledger)
-        saver.setup()
-        return saver
 
     def services(
         self,
@@ -309,9 +300,15 @@ class Runtime:
         pending = None
         state = self.ledger.state(run_id)
         assert state.run is not None
-        if snapshot.interrupts:
+        if snapshot.interrupts and state.run.status not in TERMINAL:
             pending = PendingDecision.model_validate(snapshot.interrupts[0].value)
-        elif state.run.status in {
+            gate = snapshot.values.get("gate", {})
+            if pending.type == DecisionType.CANCELLATION or (
+                pending.type == DecisionType.QUARANTINE_RELEASE
+                and gate.get("model_pause")
+            ):
+                pending = None  # Recovery can renew this gate outside the graph.
+        if pending is None and state.run.status in {
             Status.PAUSED,
             Status.WAITING,
         }:  # asked outside the graph
@@ -361,6 +358,14 @@ class Runtime:
             run_id
         )  # whatever failed to send is retried, whatever comes next
         state = self.ledger.state(run_id)
+        assert state.run is not None
+        snapshot = self.graph(run_id).graph.get_state(self._config(run_id))
+        if state.run.status == Status.PAUSED:
+            cancelled = self._cancel_paused_run(
+                run_id, snapshot, unresolved=bool(report.unresolved)
+            )
+            if cancelled is not None:
+                return cancelled
         if report.unresolved:
             services = self.run_services(run_id)
             key = f"unresolved:{report.unresolved[0]}"
@@ -387,7 +392,6 @@ class Runtime:
             return RunOutcome(
                 run_id=run_id, status=self.ledger.state(run_id).run.status
             )
-        snapshot = self.graph(run_id).graph.get_state(self._config(run_id))
         if state.run.status in TERMINAL:
             return self.outcome(run_id)
         if not snapshot.values:
@@ -398,6 +402,107 @@ class Runtime:
             if not self._lift_reconciliation_pause(run_id):
                 return self.outcome(run_id)  # nothing runs past a pending decision
             return self._drive(run_id, None)
+        return self.outcome(run_id)
+
+    def _cancel_paused_run(
+        self, run_id: UUID, snapshot, *, unresolved: bool
+    ) -> RunOutcome | None:
+        """Finish a cancellation without re-entering a held or already-ended graph."""
+        services = self.run_services(run_id)
+        state = services.state(run_id)
+        assert state.run is not None
+        root = state.run.root_spec_id
+        kind = "cancel"
+        decision_type = DecisionType.CANCELLATION
+        operation = None
+        if snapshot.next == ("human",) and unresolved:
+            gate = snapshot.values.get("gate", {})
+            if gate.get("spec_id") != str(root):
+                return None
+            if gate.get("kind") == "quarantine" and gate.get("model_pause"):
+                kind = "quarantine"
+                decision_type = DecisionType.QUARANTINE_RELEASE
+                operation = gate["operation_id"]
+            elif gate.get("kind") != "cancel":
+                return None
+            halt_key, reason = gate["round_key"], gate["reason"]
+        elif not snapshot.next and not snapshot.interrupts:
+            failure = snapshot.values.get("failure", {})
+            if (
+                failure.get("node") not in AGENT_STEPS | {"diagnose"}
+                or failure.get("status") != Status.PAUSED.value
+            ):
+                return None
+            events = self.ledger.events(run_id)
+            pause = next(
+                (
+                    item
+                    for item in reversed(events)
+                    if item.type == "control.paused"
+                    and item.key.startswith("halt:")
+                    and item.sequence <= snapshot.values["cursor"]
+                    and item.data["reason"] == failure.get("reason")
+                ),
+                None,
+            )
+            if pause is None:
+                return None
+            if not failure.get("model_pause"):
+                latest_agent = next(
+                    (
+                        item
+                        for item in reversed(events)
+                        if item.type in {"agent.failed", "agent.completed"}
+                        and item.sequence < pause.sequence
+                    ),
+                    None,
+                )
+                if latest_agent is None or latest_agent.type != "agent.failed":
+                    return None
+                result = latest_agent.data.get("result")
+                if not isinstance(result, dict) or result.get("error") is None:
+                    return None
+                error = ExecutionError.model_validate(result["error"])
+                if not (
+                    failure.get("code") == error.code
+                    or failure.get("reason")
+                    == f"{result['role']}: {error.kind}: {error.message}"
+                    or (
+                        failure.get("node") in {"decompose", "diagnose"}
+                        and str(error.kind) in str(failure.get("reason"))
+                    )
+                ):
+                    return None
+            halt_key, reason = pause.key, str(pause.data["reason"])
+        else:
+            return None
+        decision = services.gate.request(
+            run_id,
+            root,
+            f"{kind}:{halt_key}:{root}",
+            decision_type=decision_type,
+            action=(
+                self.ledger.quarantine_release_action(run_id, operation)
+                if operation is not None
+                else f"cancel:{halt_key}"
+            ),
+            reason=reason,
+        )
+        if decision.status == DecisionStatus.PENDING:
+            return RunOutcome(
+                run_id=run_id,
+                status=Status.PAUSED,
+                pending=PendingDecision(
+                    decision_id=decision.decision_id,
+                    spec_id=root,
+                    type=decision.decision_type.value,
+                    reason=decision.reason,
+                ),
+            )
+        if decision.selected_action != Action.CANCEL:
+            return None
+        services.gate.consume(run_id, decision.decision_id)
+        services.cancel_run(run_id, decision.decision_id)
         return self.outcome(run_id)
 
     def _announce(self, run_id: UUID) -> None:
@@ -531,22 +636,27 @@ class Runtime:
             return self._resume(reply.run_id)
 
     def recover(self) -> tuple[RunOutcome, ...]:
-        """Startup: reconcile every unfinished run. One that cannot recover is reported, not fatal (T15)."""
-        outcomes = []
-        for run_id in self.ledger.run_ids():
-            try:
-                state = self.ledger.state(run_id)
-                # A finished run can still owe the verification of a dispatched effect.
-                if (
-                    state.run is None
-                    or state.run.status not in TERMINAL
-                    or any(map(unsettled, state.operations.values()))
-                ):
-                    outcomes.append(self.resume(run_id))
-            # A failed resume is isolated to this run.
-            except Exception as failure:  # noqa: BLE001
-                outcomes.append(self._unrecovered(run_id, failure))
-        return tuple(outcomes)
+        """Recover independent runs concurrently, retaining the ledger's result order."""
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            return tuple(
+                outcome
+                for outcome in workers.map(self._recover_run, self.ledger.run_ids())
+                if outcome is not None
+            )
+
+    def _recover_run(self, run_id: UUID) -> RunOutcome | None:
+        try:
+            state = self.ledger.state(run_id)
+            # A finished run can still owe the verification of a dispatched effect.
+            if (
+                state.run is None
+                or state.run.status not in TERMINAL
+                or any(map(unsettled, state.operations.values()))
+            ):
+                return self.resume(run_id)
+        except Exception as failure:  # noqa: BLE001
+            return self._unrecovered(run_id, failure)
+        return None
 
     @staticmethod
     def _unrecovered(run_id: UUID, failure: Exception) -> RunOutcome:

@@ -14,7 +14,7 @@ from factory import INTEGRATION, THREE, Factory
 from int_executor_support import Clock
 from test_recovery import MUTATIONS, drive, summary
 
-from navora.contracts.committed_events import _PAYLOAD_TYPES
+from navora.contracts.committed_events import _PAYLOAD_TYPES, ModelTerminationObserved
 from navora.contracts.state import Status
 from navora.graph.recovery import rebuild_projections
 from navora.ledger.store import PersistenceFailure
@@ -194,8 +194,9 @@ def test_ov13_a_lost_rework_reservation_is_charged_on_resume_not_escalated(
     assert len(factory.state(done).reservations) == 1
 
 
-def test_ov16_there_are_87_committed_event_families():
-    assert len(_PAYLOAD_TYPES) == 87
+def test_ov16_there_are_88_committed_event_families():
+    assert len(_PAYLOAD_TYPES) == 88
+    assert _PAYLOAD_TYPES["model.termination_observed"] is ModelTerminationObserved
 
 
 def test_ov16_rebuilding_a_current_ledger_keeps_every_historical_byte(tmp_path):
@@ -228,10 +229,10 @@ def test_ov16_rebuilding_a_current_ledger_keeps_every_historical_byte(tmp_path):
     assert ledger.state(done.run_id) == state == ledger.replay(done.run_id)
 
 
-def test_ov18_a_quarantined_model_call_stays_held_with_no_recovery_action(
+def test_ov18_a_quarantined_model_call_stays_held_with_only_cancellation(
     tmp_path, monkeypatch
 ):
-    """Known limitation (O-34, O-28): an abandoned model thread leaves no way to resume."""
+    """A held model call can be cancelled without allowing another dispatch."""
     data = offline.policy().model_dump()
     data["tools"]["timeouts"]["model_inference"] = {
         "inactivity_seconds": 0.5,
@@ -257,7 +258,8 @@ def test_ov18_a_quarantined_model_call_stays_held_with_no_recovery_action(
                 clear_controls()
                 factory.restart()
             outcome = factory.runtime.resume(held.run_id)
-            assert (outcome.status, outcome.pending) == (Status.PAUSED, None)
+            assert (outcome.status, outcome.pending) == (Status.PAUSED, held.pending)
+            assert outcome.pending.type == "CANCELLATION"
         assert len(calls) == 1
         ledger = factory.runtime.ledger
         assert ledger.replay(held.run_id) == ledger.state(held.run_id)

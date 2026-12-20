@@ -254,7 +254,13 @@ class RetryEngine:
                     for item in state.grants.values()
                     if kind == BudgetKind.SPECIFICATION
                     and item.spec_id == spec_id
-                    and item.usable(self.ledger.clock())
+                    and self.ledger.grant_usable(item)
+                    and self.ledger.find(
+                        run_id,
+                        "human.invalidated",
+                        str(item.decision_id or item.grant_id),
+                    )
+                    is None
                 ),
                 None,
             )
