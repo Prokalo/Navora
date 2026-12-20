@@ -120,9 +120,10 @@ After a host reboot, a ledger with a recorded boot anchor requires fresh timed a
 If the ledger has never stored an anchor, existing approvals keep their original expiry.
 See [ledger recovery](docs/architecture/SPEC-002-LEDGER-RECOVERY.md#persisted-recovery-time-in-spec-003r).
 Every model dispatch, retries included, reserves its worst case (counted input plus margin, and the output cap) in the
-ledger before it is sent and is settled afterward. Unknown usage stays charged at the reservation. A lost dispatch
-under containment stays charged and spends no retry while held. To send again after release, the run must pass
-the retry gate and obtain a new reservation. Adapters receive a cancel token and the time left.
+ledger before it is sent and is settled afterward. Unknown usage stays charged at the reservation. A crash without
+containment leaves the dispatch charged and counts as one retry (repeated crashes can exhaust the retries). A lost
+dispatch under containment stays charged and spends no retry while held. To send again after release, the run must
+pass the retry gate and obtain a new reservation. Adapters receive a cancel token and the time left.
 Token and cost ceilings are per task, so a clarified invocation continues its predecessor's totals. Optional policy:
 `factory.prices` (USD per million tokens, per `provider/model`; a live adapter without one is refused),
 `factory.budgets.reservation_margin` and `factory.budgets.max_controller_calls`; unset, policy digests are unchanged.
