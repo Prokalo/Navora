@@ -31,8 +31,8 @@ from navora.ledger.store import (
     IntegrityFailure,
     Ledger,
     PersistenceFailure,
-    evidence_ref,
     plain,
+    stored_evidence_ref,
 )
 
 _SAVER_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -135,7 +135,11 @@ class LedgerSaver(SqliteSaver):
 
     @staticmethod
     def _snapshot(
-        run_id: UUID, checkpoint: Checkpoint, metadata: CheckpointMetadata
+        run_id: UUID,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        *,
+        historical: bool = False,
     ) -> dict:
         snapshot = plain(checkpoint)
         if not isinstance(snapshot, dict) or not isinstance(
@@ -165,7 +169,7 @@ class LedgerSaver(SqliteSaver):
                 }
             ),
         }
-        if redact(safe) != safe:
+        if redact(safe, historical=historical) != safe:
             raise IntegrityFailure("Checkpoint contains sensitive state")
         return safe
 
@@ -205,7 +209,7 @@ class LedgerSaver(SqliteSaver):
     ) -> None:
         scope = found.config["configurable"]
         checkpoint = found.checkpoint
-        snapshot = self._snapshot(run_id, checkpoint, found.metadata)
+        snapshot = self._snapshot(run_id, checkpoint, found.metadata, historical=True)
         parent = (
             found.parent_config["configurable"]["checkpoint_id"]
             if found.parent_config
@@ -234,7 +238,7 @@ class LedgerSaver(SqliteSaver):
             )
         if (
             prepare.boundary_id != derive(run_id, "graph_checkpoint", checkpoint["id"])
-            or prepare.snapshot_ref != evidence_ref(snapshot)
+            or prepare.snapshot_ref != stored_evidence_ref(snapshot)
             or prepare.channel_digest
             != sha256(
                 canonical(snapshot["checkpoint"]["channel_values"]).encode()
@@ -301,9 +305,9 @@ class LedgerSaver(SqliteSaver):
         original = super().get_tuple(config)
         if original is None or self.ledger._last_graph_checkpoint(run_id) is not None:
             return
-        old = self._snapshot(run_id, original.checkpoint, original.metadata)[
-            "checkpoint"
-        ]["channel_values"]
+        old = self._snapshot(
+            run_id, original.checkpoint, original.metadata, historical=True
+        )["checkpoint"]["channel_values"]
         cursor = old.get("cursor")
         if type(cursor) is not int or not 0 < cursor <= state.cursor:
             raise IntegrityFailure("Legacy checkpoint has no verified ledger prefix")

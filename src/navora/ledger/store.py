@@ -294,8 +294,13 @@ def _content_ref(content: str) -> str:
     return "sha256:" + sha256(content.encode()).hexdigest()
 
 
-def evidence_ref(value) -> str:
-    return _content_ref(canonical(redact(plain(value))))
+def evidence_ref(value, *, historical: bool = False) -> str:
+    return stored_evidence_ref(redact(plain(value), historical=historical))
+
+
+def stored_evidence_ref(value: JsonValue) -> str:
+    """Verify stored content against its address without applying today's redaction."""
+    return _content_ref(canonical(value))
 
 
 class RunCreatedPayload(Record):
@@ -2774,10 +2779,13 @@ class Ledger:
         event_id = derive(
             run_id, "intake.accepted" if runtime_intake else event_type, key
         )
-        data = cast(dict[str, JsonValue], redact(plain(data or {})))
+        raw_data = plain(data or {})
+        current_data = cast(dict[str, JsonValue], redact(raw_data))
+        data = current_data
         is_transition = (
             event_type in {"run.transitioned", "spec.transitioned"} and "cause" in data
         )
+        transition_defaults: dict[str, JsonValue] = {}
         if is_transition:
             if operation_id is not None or evidence:
                 raise TransitionRejected(
@@ -2785,15 +2793,17 @@ class Ledger:
                 )
             if causation_id is not None:
                 raise LedgerConflict("Transition cause comes from committed history")
-            defaults: dict[str, JsonValue] = {
+            transition_defaults = {
                 "status": None,
                 "authorization_ref": None,
                 "evidence_refs": [],
             }
-            defaults["stage" if event_type == "spec.transitioned" else "reason"] = None
-            if data.keys() - defaults.keys() - {"cause", "lift_ref"}:
+            transition_defaults[
+                "stage" if event_type == "spec.transitioned" else "reason"
+            ] = None
+            if data.keys() - transition_defaults.keys() - {"cause", "lift_ref"}:
                 raise TransitionRejected("Unsupported transition payload fields")
-            data = defaults | data
+            data = transition_defaults | data
         if event_type == "human.consumed":
             consumed = HumanConsumed.model_validate(
                 {
@@ -2854,18 +2864,10 @@ class Ledger:
             stored_payload = (
                 stored.payload if isinstance(stored, CommittedEvent) else None
             )
-            if isinstance(typed_payload, ToolLifecycle):
-                data = typed_payload.model_dump(mode="json", exclude_defaults=True)
-            if isinstance(model_step, ModelStepRequested):
-                if operation_id != derive(
-                    run_id, "model", model_step.execution_id, model_step.step
-                ):
-                    raise ValueError("Model request does not match its invocation")
-                if isinstance(stored, LedgerEvent):
-                    del data["execution_id"]
-                else:
-                    data = model_step.model_dump(mode="json", exclude_none=True)
-                    del data["invocation_spec_id"]
+            if isinstance(model_step, ModelStepRequested) and operation_id != derive(
+                run_id, "model", model_step.execution_id, model_step.step
+            ):
+                raise ValueError("Model request does not match its invocation")
             is_delivery = isinstance(stored_payload, DeliveryUpdated)
             if is_delivery:
                 ids = delivery_operations or (
@@ -2886,16 +2888,10 @@ class Ledger:
             normalized_attempt = isinstance(
                 stored_payload, AttemptStarted | AttemptFinished | ReadinessGranted
             )
-            if normalized_attempt:
-                data = (
-                    type(stored_payload)
-                    .model_validate(data)
-                    .model_dump(mode="json", exclude_defaults=True)
-                )
-                if not refs and isinstance(
-                    stored_payload, AttemptFinished | ReadinessGranted
-                ):
-                    refs = existing.evidence_refs
+            if not refs and isinstance(
+                stored_payload, AttemptFinished | ReadinessGranted
+            ):
+                refs = existing.evidence_refs
             derived_cause = (
                 is_decision
                 or is_transition
@@ -2935,24 +2931,83 @@ class Ledger:
                     typed_payload, HumanRequested | ConfigurationPinned | Notification
                 )
             )
+
+            def comparison_data(candidate: dict[str, JsonValue]) -> str:
+                if isinstance(typed_payload, ToolLifecycle):
+                    candidate = typed_payload.model_dump(
+                        mode="json", exclude_defaults=True
+                    )
+                elif isinstance(model_step, ModelStepRequested):
+                    if isinstance(stored, LedgerEvent):
+                        candidate = {
+                            k: v for k, v in candidate.items() if k != "execution_id"
+                        }
+                    else:
+                        candidate = ModelStepRequested.model_validate(
+                            {**candidate, "invocation_spec_id": spec_id}
+                        ).model_dump(mode="json", exclude_none=True)
+                        del candidate["invocation_spec_id"]
+                elif isinstance(
+                    stored_payload, AttemptStarted | AttemptFinished | ReadinessGranted
+                ):
+                    candidate = (
+                        type(stored_payload)
+                        .model_validate(candidate)
+                        .model_dump(mode="json", exclude_defaults=True)
+                    )
+                if (
+                    isinstance(stored_payload, FlowTransition)
+                    and candidate.get("status")
+                    == stored_payload.transition.previous_status
+                ):
+                    candidate = {**candidate, "status": None}
+                return canonical(candidate)
+
+            def comparison_refs(candidate: tuple[str, ...]) -> tuple[str, ...]:
+                ordered = (
+                    tuple(sorted(candidate))
+                    if audit_schema is ContextCompacted
+                    else candidate
+                )
+                return ordered + tuple(link.ref for link in reused_evidence)
+
+            stored_data = canonical(existing.data)
+            current_comparison = comparison_data(data)
+
+            def matches_historical_record() -> bool:
+                historical_refs = (
+                    tuple(evidence_ref(value, historical=True) for value in evidence)
+                    if evidence
+                    else refs
+                )
+                if existing.evidence_refs != comparison_refs(historical_refs):
+                    return False
+                historical = cast(
+                    dict[str, JsonValue], redact(raw_data, historical=True)
+                )
+                if historical == current_data:
+                    return stored_data == current_comparison
+                try:
+                    return stored_data == comparison_data(
+                        transition_defaults | historical
+                    )
+                except ValidationError:
+                    return False
+
             if (
-                isinstance(stored_payload, FlowTransition)
-                and data.get("status") == stored_payload.transition.previous_status
-            ):
-                data["status"] = None
-            if (
-                canonical(existing.data),
                 existing.spec_id,
                 existing.operation_id,
                 None if derived_cause else existing.causation_id,
-                existing.evidence_refs,
             ) != (
-                canonical(data),
                 spec_id,
                 operation_id,
                 None if derived_cause else causation_id,
-                (tuple(sorted(refs)) if audit_schema is ContextCompacted else refs)
-                + tuple(link.ref for link in reused_evidence),
+            ) or (
+                (
+                    existing.evidence_refs != comparison_refs(refs)
+                    or stored_data != current_comparison
+                )
+                and not matches_historical_record()
             ):
                 raise LedgerConflict(
                     f"{event_type} {key} already recorded with different content"
@@ -5315,7 +5370,7 @@ class Ledger:
             raise IntegrityFailure("Referenced evidence is missing")
         try:
             content = json.loads(row[0].decode("utf-8"))
-            computed = evidence_ref(content)
+            computed = stored_evidence_ref(content)
         except ValueError, TypeError, RecursionError:
             raise IntegrityFailure("Evidence content is not valid JSON") from None
         if computed != ref:

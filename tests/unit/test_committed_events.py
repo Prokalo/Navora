@@ -23,8 +23,8 @@ from navora.contracts.state import (
     Requirement,
     SpecState,
 )
-from navora.ledger.redaction import REDACTED, redact_text
-from navora.ledger.store import IntegrityFailure, Ledger, LedgerConflict
+from navora.ledger.redaction import REDACTED, redact, redact_text
+from navora.ledger.store import IntegrityFailure, Ledger, LedgerConflict, evidence_ref
 from navora.ledger.wire import decode_ledger_event
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -35,6 +35,7 @@ NOW = datetime(2026, 1, 1, tzinfo=UTC)
     [
         "1af0464b-3cef-430f-b000-364394093539:5e0b5b61-a525-4e0f-b36a-f4978ab176a6:BUILD",
         "ad2f46d9-1874-4260-868a-7f2ec94950e8:merge:295469018596:e7c8ac71-d04c-44a6-9d44-fd89cb3151a4",
+        "ad2f46d9-1874-4260-868a-7f2ec94950e8:deploy:295469018596:e7c8ac71-d04c-44a6-9d44-fd89cb3151a4",
     ],
 )
 def test_transition_keys_with_numeric_components_preserve_identity(key):
@@ -46,12 +47,48 @@ def test_transition_keys_with_numeric_components_preserve_identity(key):
     "secret",
     [
         "12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c",
+        pytest.param(
+            "x-12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c", id="dash-prefixed"
+        ),
         "key=12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c",
         '"id": "12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c"',
     ],
 )
 def test_standalone_numeric_uuid4_credential_is_redacted(secret):
     assert "4f8a2b3c" not in redact_text(secret)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("password", ["plain fixture"]),
+        ("passwd", ["plain fixture"]),
+        ("token", {"v": "plain fixture"}),
+        ("auth_token", {"v": "plain fixture"}),
+        ("auth token", {"v": "plain fixture"}),
+        ("authorization", {"default_policy": "fixture credential"}),
+        ("authorization", {"allow_unrestricted_shell": 0}),
+        ("secret", 4242424242),
+    ],
+)
+def test_sensitive_keys_redact_non_string_values_only_under_current_rules(key, value):
+    record = {key: value, "input_tokens": 17, "output_tokens": 8, "token_count": 25}
+    assert redact(record) == {**record, key: REDACTED}
+    assert redact(record, historical=True) == record
+
+
+@pytest.mark.parametrize("value", [None, True, False, [], {}])
+def test_credential_keys_preserve_values_without_secret_data(value):
+    result = {"next_page_token": value}
+    assert redact(result) == result
+
+
+def test_deny_only_authorization_policy_is_preserved():
+    from navora.policy import Policy
+
+    policy = Policy().model_dump(mode="json")
+    assert redact(policy) == policy
+    assert redact(policy, historical=True) == policy
 
 
 @pytest.fixture
@@ -96,6 +133,17 @@ def test_canonical_intake_hash_and_wire(accepted):
     assert sha256(body.encode()).hexdigest() == digest
     assert decode_ledger_event(accepted.to_bytes()) == accepted
     assert decode_event(accepted.to_bytes()) == accepted
+
+
+def test_historical_v3_event_retains_its_original_bytes(accepted):
+    raw = accepted.model_dump(mode="json")
+    old_credential = "x:12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c"
+    raw["payload"]["intake"]["objective"] = old_credential
+    historical = CommittedEvent.model_validate(raw)
+    historical = historical.model_copy(update={"hash": historical.expected_hash()})
+    snapshot = historical.to_bytes()
+    assert old_credential.encode() in snapshot
+    assert decode_ledger_event(snapshot).to_bytes() == snapshot
 
 
 @pytest.mark.parametrize(
@@ -232,6 +280,92 @@ def test_duplicate_requires_matching_scope(tmp_path, intake):
         )
     assert ledger.events(run.run_id, after=1) == (event,)
     assert ledger.replay(run.run_id).cursor == 2
+
+
+def test_rerecording_historical_data_keeps_original_event_and_refuses_changed_input(
+    tmp_path, intake
+):
+    ledger = LegacyLedger(tmp_path / "navora.db", clock=lambda: NOW)
+    run_id = intake.identity.run_id
+    ledger.record(
+        run_id,
+        "run.created",
+        "run",
+        {"project_id": intake.identity.project_id, "intake": intake},
+    )
+    data = {"reason": "curl ?access_token=abc123"}
+    original = archived_event(ledger, run_id, None, "error.detected", "audit", data)
+    before = ledger.events(run_id)
+    assert ledger.record(run_id, original.type, original.key, data) == original
+    with pytest.raises(LedgerConflict):
+        ledger.record(
+            run_id,
+            original.type,
+            original.key,
+            {"reason": "curl ?access_token=changed"},
+        )
+    with pytest.raises(LedgerConflict):
+        ledger.record(run_id, original.type, original.key, data, operation_id=uuid4())
+    assert ledger.events(run_id) == before
+
+
+@pytest.mark.parametrize(
+    ("evidence", "changed"),
+    [
+        (
+            {"reason": "curl ?access_token=abc123"},
+            {"reason": "curl ?access_token=changed"},
+        ),
+        ({"reason": "x", "d": {"token": 5}}, {"reason": "x", "d": {"token": 9}}),
+    ],
+    ids=["assignment", "nested-number"],
+)
+def test_rerecording_historical_evidence_keeps_original_addresses(
+    tmp_path, intake, monkeypatch, evidence, changed
+):
+    import legacy_ledger
+
+    ledger = LegacyLedger(tmp_path / "navora.db", clock=lambda: NOW)
+    run_id = intake.identity.run_id
+    ledger.record(
+        run_id,
+        "run.created",
+        "run",
+        {"project_id": intake.identity.project_id, "intake": intake},
+    )
+    data = {"reason": "audit"}
+    with monkeypatch.context() as historical:
+        historical.setattr(
+            legacy_ledger,
+            "evidence_ref",
+            lambda value: evidence_ref(value, historical=True),
+        )
+        original = archived_event(
+            ledger, run_id, None, "error.detected", "audit", data, evidence=(evidence,)
+        )
+
+    with sqlite3.connect(ledger.path) as db:
+        before = db.execute("SELECT * FROM evidence").fetchall()
+        before_events = db.execute("SELECT * FROM event_log").fetchall()
+        assert (
+            ledger.record(
+                run_id, original.type, original.key, data, evidence=(evidence,)
+            )
+            == original
+        )
+        with pytest.raises(LedgerConflict):
+            ledger.record(
+                run_id, original.type, original.key, data, evidence=(changed,)
+            )
+        assert db.execute("SELECT * FROM evidence").fetchall() == before
+        assert db.execute("SELECT * FROM event_log").fetchall() == before_events
+
+    (old_ref,) = original.evidence_refs
+    assert ledger.evidence(old_ref) == evidence
+    fresh = ledger.record(run_id, original.type, "fresh", data, evidence=(evidence,))
+    assert fresh.evidence_refs == (evidence_ref(evidence),)
+    assert fresh.evidence_refs != original.evidence_refs
+    assert ledger.evidence(fresh.evidence_refs[0]) == redact(evidence)
 
 
 def test_direct_rebuild_refuses_to_overwrite_projection_ahead_of_log(tmp_path, intake):

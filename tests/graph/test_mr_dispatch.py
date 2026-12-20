@@ -496,6 +496,89 @@ def test_a_restart_after_the_reservation_settles_the_dispatch_and_retries_once(
 
 
 @pytest.mark.parametrize(
+    "crash_during_sweep", [False, True], ids=["resume", "resume-after-settlement"]
+)
+def test_a_historical_input_can_resume_and_sweep_only_its_own_dispatch(
+    rig, monkeypatch, crash_during_sweep
+):
+    from navora.graph import agent
+    from navora.ledger import store
+    from navora.ledger.redaction import redact
+    from navora.ledger.store import evidence_ref
+
+    original = rig.request.model_copy(
+        update={
+            "payload": rig.request.payload.model_copy(
+                update={"step_specification": "Build it api_key=abc123"}
+            )
+        }
+    )
+    rig.request = original
+    with monkeypatch.context() as historical:
+        historical.setattr(
+            store, "redact", lambda value, **kw: redact(value, historical=True)
+        )
+        historical.setattr(
+            agent,
+            "evidence_ref",
+            lambda value, **kw: evidence_ref(value, historical=True),
+        )
+        crash_once(historical, rig, "reserve_model_call", after=True)
+        with pytest.raises(Crash):
+            rig.run(Provider(final()), live())
+    (started,) = rig.events("agent.started")
+    inputs = {"request": original, "diagnosis_id": None}
+    assert started.data["input_ref"] == evidence_ref(inputs, historical=True)
+    assert started.data["input_ref"] != evidence_ref(inputs)
+
+    rig.request = original.model_copy(
+        update={
+            "payload": original.payload.model_copy(
+                update={"step_specification": "Build something else"}
+            )
+        }
+    )
+    model = Provider(final())
+    assert rig.run(model, live()).error.code == "binding_mismatch"
+    assert not settlements(rig) and not model.requests
+    (reservation,) = rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)
+    original_charge = totals(rig)
+
+    rig.request = original
+    if crash_during_sweep:
+        with monkeypatch.context() as crashed:
+            crash_once(crashed, rig, "settle_model_call", after=True)
+            with pytest.raises(Crash):
+                rig.run(model, live())
+        (settlement,) = settlements(rig)
+        assert settlement.outcome == DispatchOutcome.ABANDONED
+        assert totals(rig) == original_charge
+        assert not model.requests
+
+    assert rig.run(model, live()).status == Status.COMPLETED
+    final_charge = totals(rig)
+    assert rig.run(model, live()).status == Status.COMPLETED
+    assert len(model.requests) == 1
+    first, second = settlements(rig)
+    assert (first.outcome, first.basis, first.usage) == (
+        DispatchOutcome.ABANDONED,
+        ChargeBasis.RESERVED,
+        reservation.worst_case,
+    )
+    assert second.outcome == DispatchOutcome.RESPONDED
+    assert [event.key for event in rig.events("model.settled")] == [
+        f"{rig.operation}:1",
+        f"{rig.operation}:2",
+    ]
+    assert totals(rig) == final_charge
+    assert final_charge.task_tokens == original_charge.task_tokens + tokens(
+        second.usage
+    )
+    assert not rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)
+    assert rig.events("agent.started") == [started]
+
+
+@pytest.mark.parametrize(
     "point",
     ["inside the call", "after the call before settling", "between audit and settle"],
 )

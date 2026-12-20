@@ -6,8 +6,10 @@ The graph keeps no checkpoint of its own: every model response and tool result
 is in the ledger, so re-running it reproduces the same path without new calls.
 """
 
+import json
 import time
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -74,7 +76,7 @@ from navora.graph.timing import durable_watchdog
 from navora.identifiers import derive
 from navora.ledger.locks import RunLocked, execution_lock
 from navora.ledger.projection import RunProjection
-from navora.ledger.redaction import redact
+from navora.ledger.redaction import redact, redact_text
 from navora.ledger.store import (
     Ledger,
     LedgerConflict,
@@ -87,6 +89,7 @@ from navora.ledger.store import (
 from navora.policy import Policy, Timeout
 from navora.tools.contracts import AGENT_SCOPES, Actor, ToolContext, TransientFailure
 from navora.tools.engine import ToolEngine, hold
+from navora.tools.retrieval import redact_tool_output
 from navora.watchdog import (
     TIMEOUTS,
     Evidence,
@@ -159,6 +162,12 @@ class _Contract(Exception):
 
 class _Stopped(ModelTransientFailure):
     """Our own supervisor ended the dispatch at its deadline; `unbilled` when the adapter was never entered."""
+
+
+def _matches_input_ref(recorded_ref, invocation_input: dict, input_ref: str) -> bool:
+    return recorded_ref == input_ref or recorded_ref == evidence_ref(
+        invocation_input, historical=True
+    )
 
 
 class AgentGraph:
@@ -296,7 +305,7 @@ class AgentGraph:
         invocation_input = {"request": request, "diagnosis_id": diagnosis_id}
         input_ref = evidence_ref(invocation_input)
         try:
-            held = self._sweep(request, binding, run, input_ref)
+            held = self._sweep(request, binding, run, invocation_input, input_ref)
             if problem := self._scope_problem(request, binding, run):
                 return self._failed(request, problem)
             task = run.tasks.get(str(identity.task_id))
@@ -334,8 +343,20 @@ class AgentGraph:
                     )
                 # The display name changes when a crashed assessment has already
                 # classified the root. Its trusted binding and input stay fixed.
-                if event.spec_id != identity.spec_id or event.data != redact(
-                    plain({**start, "task_name": event.data.get("task_name")})
+                recorded_ref = event.data.get("input_ref")
+                if (
+                    event.spec_id != identity.spec_id
+                    or not _matches_input_ref(recorded_ref, invocation_input, input_ref)
+                    or event.data
+                    != redact(
+                        plain(
+                            {
+                                **start,
+                                "task_name": event.data.get("task_name"),
+                                "input_ref": recorded_ref,
+                            }
+                        )
+                    )
                 ):
                     return self._rejected(
                         request,
@@ -1063,6 +1084,7 @@ class AgentGraph:
         request: AgentInput,
         binding: InvocationBinding,
         run: RunProjection,
+        invocation_input: dict,
         input_ref: str,
     ) -> UUID | None:
         """Settle orphaned dispatches and identify the current held model operation.
@@ -1080,8 +1102,11 @@ class AgentGraph:
             execution is None
             or execution.status != Status.RUNNING
             or started is None
+            or started.spec_id != identity.spec_id
             or started.data.get("binding") != redact(plain(binding))
-            or started.data.get("input_ref") != input_ref
+            or not _matches_input_ref(
+                started.data.get("input_ref"), invocation_input, input_ref
+            )
         ):
             return None
         dispatches = self.ledger.lost_dispatches(identity.run_id, identity.execution_id)
@@ -1329,6 +1354,59 @@ class AgentGraph:
             "output_tokens": state["output_tokens"] + response.usage.output_tokens,
         }
 
+    def _authorized_model_context(self, call: ModelRequest) -> ModelRequest:
+        if not any(
+            item.kind == Kind.TOOL_RESULT and item.content for item in call.context
+        ):
+            return call
+        context = ToolContext(
+            run_id=call.run_id,
+            spec_id=call.spec_id,
+            actor=Actor.of(call.role),
+            repository=self.repository,
+            execution_id=call.execution_id,
+        )
+        visible = set(self.engine.readable_evidence(context))
+        operations = self.ledger.state(call.run_id).operations
+        withheld = set()
+        tools = {}
+        for item in call.context:
+            if item.kind != Kind.TOOL_RESULT or not item.content:
+                continue
+            call_id = (item.group or "").partition(":")[2]
+            operation = operations.get(
+                str(derive(call.run_id, "tool", f"{call.execution_id}:{call_id}"))
+            )
+            if operation is None or (
+                operation.result_ref is not None and operation.result_ref not in visible
+            ):
+                withheld.add(item.group)
+            elif operation.result_ref is not None:
+                tools[item.group] = operation.name
+
+        items = []
+        for item in call.context:
+            if (
+                item.kind in {Kind.TOOL_CALL, Kind.TOOL_RESULT}
+                and item.group in withheld
+            ):
+                item = item.model_copy(update={"content": ""})
+            elif item.kind == Kind.TOOL_RESULT and item.content:
+                text = item.content
+                try:
+                    value = json.loads(text)
+                except ValueError:
+                    content = redact_text(text)
+                else:
+                    safe = redact_tool_output(
+                        self.ledger, tools.get(item.group, ""), value
+                    )
+                    content = canonical(safe) if safe != value else text
+                if content != text:
+                    item = item.model_copy(update={"content": content})
+            items.append(item)
+        return call.model_copy(update={"context": tuple(items)})
+
     def _complete(
         self, call: ModelRequest, state: AgentState, operation_id: UUID, requested: bool
     ) -> tuple[ModelResponse | None, ExecutionError | None]:
@@ -1466,7 +1544,13 @@ class AgentGraph:
                     state, signals, f"{parent}:{state['steps'] + 1}:retry"
                 )
 
-            def work(ctx: Context, scope=scope, watchdog=watchdog):
+            def work(
+                ctx: Context,
+                *,
+                dispatch_call: ModelRequest,
+                scope=scope,
+                watchdog=watchdog,
+            ):
                 with ctx.guard():
                     signals = agent.poll(admission=True)
                     while not ctx.entered:
@@ -1491,12 +1575,21 @@ class AgentGraph:
                             raise _Stopped(unbilled=True)
                         signals = agent.poll(admission=True)
                         if not signals:
+                            if (
+                                self._authorized_model_context(dispatch_call)
+                                != dispatch_call
+                            ):
+                                return None, _failure(
+                                    ErrorCategory.AUTHORIZATION_DENIED,
+                                    "context_authorization_changed",
+                                    "Model context authorization changed before dispatch",
+                                )
                             ctx.enter()
                 # The call may use what is left of its own watchdog, which the invocation's already bounds.
                 return (
                     ModelResponse.model_validate(
                         self.model.complete(
-                            call,
+                            dispatch_call,
                             cancel=ctx.token,
                             seconds=remaining_seconds(watchdog),
                         )
@@ -1529,15 +1622,32 @@ class AgentGraph:
                 if TIMEOUTS & set(signals):
                     self._record_signals(state, signals, f"{scope}:restored")
                     raise _Stopped(unbilled=True)
+                dispatch_call = self._authorized_model_context(call)
                 counted = None
                 if (count := getattr(self.model, "count_input", None)) is not None:
                     count_scope = f"{scope}:count"
                     if control.blocked(count_scope):
                         return contain(failures + 1)
 
-                    def count_input(ctx: Context, watchdog=watchdog):
+                    def count_input(
+                        ctx: Context, dispatch_call=dispatch_call, watchdog=watchdog
+                    ):
+                        dispatch_call = self._authorized_model_context(dispatch_call)
                         ctx.enter()
-                        return self._counted(count, call, ctx.token, watchdog)
+                        tokens = self._counted(
+                            count, dispatch_call, ctx.token, watchdog
+                        )
+                        if ctx.token.cancelled:
+                            return dispatch_call, tokens
+                        refreshed = self._authorized_model_context(dispatch_call)
+                        if refreshed != dispatch_call:
+                            # A revocation during counting can only narrow the request.
+                            dispatch_call = refreshed
+                            ctx.enter()
+                            tokens = self._counted(
+                                count, dispatch_call, ctx.token, watchdog
+                            )
+                        return dispatch_call, tokens
 
                     count_result = run_supervised(
                         count_input,
@@ -1559,13 +1669,14 @@ class AgentGraph:
                             "cancelled",
                             "Stopped while counting model input",
                         )
-                    counted = count_result.value
+                    assert count_result.value is not None
+                    dispatch_call, counted = count_result.value
                 taken = self._reserve(state, operation_id, failures + 1, counted)
                 if isinstance(taken, ExecutionError):
                     return None, taken  # refused: nothing is sent
                 held.append(taken)
                 done = run_supervised(
-                    work,
+                    partial(work, dispatch_call=dispatch_call),
                     control=control,
                     scope=scope,
                     parent_scope=parent,

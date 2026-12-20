@@ -89,6 +89,12 @@ from navora.tools.contracts import (
     invalid_fields,
     survives_revocation,
 )
+from navora.tools.retrieval import (
+    EVIDENCE_RETRIEVAL,
+    redact_tool_output,
+    retrieved_refs,
+    visible_evidence,
+)
 from navora.watchdog import TIMEOUTS, OperationTimeout, Signal
 
 logger = logging.getLogger(__name__)
@@ -979,6 +985,7 @@ class ToolEngine:
                     dispatch_id=intent.event_id,
                     progress=guarded,
                     cancel=ctx.token,
+                    current_revocations=self._current_revocations,
                 )
                 with ctx.guard():
                     signals = watchdog.poll(admission=True)
@@ -1761,6 +1768,24 @@ class ToolEngine:
             ),
         )
 
+    def _current_revocations(self) -> Revocations | None:
+        try:
+            current = self.revocations()
+        # Fail closed if current revocations cannot be read.
+        except Exception:  # noqa: BLE001
+            current = None
+        known = {name for name, _ in self.registry.definitions}
+        if current is None or any(
+            item.tool is not None and item.tool not in known for item in current.entries
+        ):
+            return None
+        return current
+
+    def readable_evidence(self, context: ToolContext) -> tuple[str, ...]:
+        return visible_evidence(
+            self.ledger, replace(context, current_revocations=self._current_revocations)
+        )
+
     def _access(
         self, context: ToolContext, tool: ToolDefinition | None
     ) -> ExecutionError | None:
@@ -1774,15 +1799,8 @@ class ToolEngine:
                 "workflow_only",
                 "The operation is driven by the workflow, not by a model",
             )
-        try:
-            current = self.revocations()
-        # Fail closed if current revocations cannot be read.
-        except Exception:  # noqa: BLE001
-            current = None
-        known = {name for name, _ in self.registry.definitions}
-        if current is None or any(
-            item.tool is not None and item.tool not in known for item in current.entries
-        ):
+        current = self._current_revocations()
+        if current is None:
             return _deny(
                 "revocation_unverifiable", "Current revocations cannot be verified"
             )
@@ -2068,14 +2086,38 @@ class ToolEngine:
         output = (
             self.ledger.evidence(operation.result_ref) if operation.result_ref else None
         )
+        request = self.ledger.find(context.run_id, "tool.requested", str(operation_id))
+        assert request is not None
+        call_id = request.data["call_id"]
+        assert isinstance(call_id, str)
+        if operation.result_ref:
+            denial = self._access(context, self.registry.get(operation.name))
+            if denial is None and operation.name in EVIDENCE_RETRIEVAL:
+                refs = (
+                    retrieved_refs(operation.name, output)
+                    if isinstance(output, dict)
+                    else None
+                )
+                if refs is None or (
+                    refs and not set(refs) <= set(self.readable_evidence(context))
+                ):
+                    denial = _deny(
+                        "evidence_access_denied",
+                        "Evidence is outside the caller's current scope",
+                    )
+            if denial:
+                return self._refuse(
+                    context,
+                    ToolCall(call_id=call_id, name=operation.name, arguments={}),
+                    operation_id,
+                    denial,
+                )
         return ToolResult(
             operation_id=operation_id,
             name=operation.name,
             status=operation.status,
-            output=output,
-            call_id=self.ledger.find(
-                context.run_id, "tool.requested", str(operation_id)
-            ).data["call_id"],
+            output=redact_tool_output(self.ledger, operation.name, output),
+            call_id=call_id,
             result_ref=operation.result_ref,
             # Whoever handles a failure must be able to name the operation that failed.
             error=(
