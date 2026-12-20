@@ -108,3 +108,18 @@ contain a nested value such as `{"token": {"v": "fixture"}}`. The historical
 and current digests differ for that value. The configuration compatibility
 check still uses the current digest. This round changes credential redaction
 and its evidence, without changing configuration-pin authority.
+
+### Round 4 compatibility
+
+Legacy checkpoint adoption validates the stored snapshot under historical
+redaction before constructing a new checkpoint under current rules. Structured
+redaction preserves JSON nulls, booleans, and empty arrays and objects under
+credential keys. Numbers and non-empty credential values still use the current
+redaction rule.
+
+Re-recording an event may use historical payload equality to return the
+original event. Its scope, cause, and evidence comparisons still apply.
+`test_ps11_legacy_saver_needs_explicit_adoption_and_keeps_its_original_bytes`,
+`test_credential_keys_preserve_values_without_secret_data`, and
+`test_rerecording_historical_data_keeps_original_event_and_refuses_changed_input`
+cover these boundaries.

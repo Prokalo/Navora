@@ -270,9 +270,9 @@ class LedgerSaver(SqliteSaver):
         original = super().get_tuple(config)
         if original is None or self.ledger._last_graph_checkpoint(run_id) is not None:
             return
-        old = self._snapshot(run_id, original.checkpoint, original.metadata)[
-            "checkpoint"
-        ]["channel_values"]
+        old = self._snapshot(
+            run_id, original.checkpoint, original.metadata, historical=True
+        )["checkpoint"]["channel_values"]
         cursor = old.get("cursor")
         if type(cursor) is not int or not 0 < cursor <= state.cursor:
             raise IntegrityFailure("Legacy checkpoint has no verified ledger prefix")

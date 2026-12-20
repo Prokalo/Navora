@@ -87,6 +87,9 @@ def redact(value: JsonValue, *, historical: bool = False) -> JsonValue:
                 or (
                     not historical
                     and _CREDENTIAL_KEYS.match(key)
+                    and item is not None
+                    and not isinstance(item, bool)
+                    and not (isinstance(item, (dict, list, tuple)) and not item)
                     and not _is_authorization_policy(key, item)
                 )
                 else redact(item, historical=historical)

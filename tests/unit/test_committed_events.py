@@ -77,6 +77,12 @@ def test_sensitive_keys_redact_non_string_values_only_under_current_rules(key, v
     assert redact(record, historical=True) == record
 
 
+@pytest.mark.parametrize("value", [None, True, False, [], {}])
+def test_credential_keys_preserve_values_without_secret_data(value):
+    result = {"next_page_token": value}
+    assert redact(result) == result
+
+
 def test_deny_only_authorization_policy_is_preserved():
     from navora.policy import Policy
 
