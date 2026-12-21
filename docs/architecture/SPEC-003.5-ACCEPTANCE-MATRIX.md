@@ -1,6 +1,6 @@
 # SPEC-003.5 — Security and observability: acceptance matrix
 
-Status: implementation in draft PR #35. Combined acceptance is pending.
+Status: merged (PR #35). Combined offline acceptance: [parent matrix](SPEC-003-ACCEPTANCE-MATRIX.md#combined-offline-acceptance-2026-12-21).
 Branch: spec-003.5. Baseline: `e43082a` (merged 003.2 and the parallel execution agreement).
 Sources: [parent matrix](SPEC-003-ACCEPTANCE-MATRIX.md), [003.2 final interface](SPEC-003.2-PROVIDER-INTERFACE.md), [002.10 obligations](SPEC-002.10-ACCEPTANCE-MATRIX.md#ov05-disposition-register).
 

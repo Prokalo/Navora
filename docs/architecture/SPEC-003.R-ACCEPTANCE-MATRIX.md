@@ -1,6 +1,6 @@
 # SPEC-003.R — Runtime recovery: acceptance matrix
 
-Status: offline branch evidence and integration gaps.
+Status: merged; all rows pass offline. Combined acceptance: [parent matrix](SPEC-003-ACCEPTANCE-MATRIX.md#combined-offline-acceptance-2026-12-21).
 Branch: `spec-003-R`. Baseline: `e43082a`, merged 003.2 plus the planning agreement.
 Sources: [parent matrix](SPEC-003-ACCEPTANCE-MATRIX.md), [003.2 final interface](SPEC-003.2-PROVIDER-INTERFACE.md), [002.10 obligations](SPEC-002.10-ACCEPTANCE-MATRIX.md#ov05-disposition-register), [002.7 closeout](SPEC-002.7-CLOSEOUT.md).
 

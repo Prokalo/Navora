@@ -1,6 +1,6 @@
 # SPEC-003.4 — Sandbox and isolation: acceptance matrix
 
-Status: IMPLEMENTED OFFLINE (macOS), PR #33, not merged. Main with 003.3, 003.5 and 003.R is merged into the branch; all rows pass offline. Current evidence is in Round 4; older sections are history.
+Status: IMPLEMENTED OFFLINE (macOS), merged (PR #33); all rows pass offline. Current evidence is in Round 4; older sections are history.
 Branch: spec-003.4. Baseline: merged 003.2 plus approved planning agreement.
 Sources: [parent matrix](SPEC-003-ACCEPTANCE-MATRIX.md), [003.2 final interface](SPEC-003.2-PROVIDER-INTERFACE.md), [002.10 obligations](SPEC-002.10-ACCEPTANCE-MATRIX.md#ov05-disposition-register).
 
