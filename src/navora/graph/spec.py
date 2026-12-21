@@ -9,6 +9,7 @@ from uuid import UUID
 
 from langgraph._internal._constants import CONFIG_KEY_DURABILITY
 from langgraph.graph import END, START, StateGraph
+from langsmith import tracing_context
 from pydantic import ValidationError
 
 from navora.contracts.agent import (
@@ -148,6 +149,7 @@ class SpecGraph:
         )
         self.graph = graph.compile(checkpointer=False)
 
+    @tracing_context(enabled=False)  # as in Runtime: no live tracing
     def run(
         self,
         run_id: UUID,
