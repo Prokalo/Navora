@@ -46,9 +46,9 @@ retries and releases nothing; an authorized human release of a held dispatch req
 dispatch keeps its charge, nothing is sent and no retry is reserved. A confirmed kill retries as before. Live, the dispatch
 settles FAILED at its reservation and the execution is quarantined; a restart that finds the record settles it ABANDONED and
 holds it (`AgentGraph._sweep`). An unconfirmed record is never releasable, whatever the settlement. A count that is killed
-unconfirmed holds the execution with nothing reserved or charged. If the process dies before the record is written, the
-restart cannot see the kill and does not hold that dispatch: it is retried as any lost dispatch (003.2 section 4), which
-is the rule SPEC-003.R (R04 and R11) states for that case.
+unconfirmed holds the execution with nothing reserved or charged. If the process dies before the record is written, a
+dispatch already under a stop request or quarantine stays held and can only be cancelled; an unheld one is retried as any lost
+dispatch (003.2 section 4), which is the rule SPEC-003.R (R04 and R11) states.
 
 The record is no proof about the remote call: a confirmed local kill says that no local process remains, not that
 the provider did or did not execute the request.
@@ -56,6 +56,7 @@ the provider did or did not execute the request.
 ## 4. Admission
 
 - `ToolEngine(sandbox=True)` is the simulated flag and admits mock handlers only.
+- An `IsolatedHandler` registers only on a tool that declares sandbox isolation, read-only tools included.
 - A real (non-mock) controlled-execution tool registers only with an `IsolatedHandler` and runs only if the engine holds an admitted
   `Sandbox` that is that handler's own. The check is in `_authorize` (every fresh dispatch, retry and resume) and gates reconcilers.
 - `Runtime` still passes the simulated flag. No real handler is registered anywhere, so real execution is not enabled.

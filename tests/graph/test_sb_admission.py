@@ -368,3 +368,9 @@ def test_s06_the_fixed_call_runs_the_job_through_run_isolated(monkeypatch):
 def test_s13_a_simulated_tool_cannot_carry_an_isolated_handler():
     with pytest.raises(ConfigurationError):
         ToolRegistry((replace(real_tool(Real(SANDBOX)), mock=True),))
+
+
+def test_s13_a_read_only_tool_cannot_carry_an_isolated_handler_without_sandbox_isolation():
+    tool = read_tool(Spy(), handler=Real(SANDBOX), mock=False)
+    with pytest.raises(ConfigurationError, match="requires sandbox isolation"):
+        ToolRegistry((tool,))

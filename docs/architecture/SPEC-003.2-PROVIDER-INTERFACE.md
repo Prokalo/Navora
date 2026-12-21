@@ -145,8 +145,8 @@ gone (`Termination.confirmed_gone` is false), the execution is held for cancella
 nothing is sent, no retry is reserved, and the hold cannot be released, so the run can only be cancelled. On the live
 path the dispatch settles `failed` at its reservation; after a restart that finds the record it settles `abandoned` at
 its reservation. A confirmed kill retries as above. A count (`count_input`) reserves nothing, so it charges nothing and
-holds the execution before any send. A kill that the process dies before recording is not held by the restart; it is handled as an unheld lost
-dispatch (see 003.R, R04 and R11).
+holds the execution before any send. If the process dies before recording the kill, a
+dispatch already under a stop request or quarantine stays held; an unheld one is retried as a lost dispatch (003.R, R04 and R11).
 
 **Budgets by task.** Tokens, cost and steps are totalled over every execution of the task: a clarified invocation and
 a human RESUME of an agent whose retries were spent both continue their predecessor's totals (as the watchdog already

@@ -501,6 +501,11 @@ def _validate(tool: ToolDefinition) -> None:
         not (tool.mock and isinstance(tool.handler, IsolatedHandler)),
         "An isolated handler declares a real tool, not a simulated one",
     )
+    _require(  # a read-only tool too: the engine admits a handler only where sandbox isolation is declared
+        not isinstance(tool.handler, IsolatedHandler)
+        or tool.isolation == Isolation.SANDBOX,
+        "An isolated handler requires sandbox isolation",
+    )
     # Real merge or deployment also requires O-28 (docs/architecture/SPEC-002-ROADMAP.md).
     _require(
         # Real controlled execution is registrable only as an IsolatedHandler (the engine admits it per dispatch).
