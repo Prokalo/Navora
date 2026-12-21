@@ -140,6 +140,14 @@ dispatch settled but whose result was lost is a retry too, never a second send o
 
 **Exception: unresolved containment (003.R).** When a lost dispatch or its execution is still under a stop request or quarantine, the sweep settles the dispatch `abandoned` at its reservation, as above, but reserves no retry and sends nothing: the run pauses. Work may continue only after containment is resolved by an authorized release. It then goes through the retry gate. If the deadline has passed or cannot fit the backoff, nothing is sent and no retry is used; with no retry left it fails `retries_exhausted`. Otherwise the gate uses one runtime retry, and the call is sent only with a new dispatch number under a new reservation. If the deadline passes during the backoff, or a spend limit refuses the reservation, nothing is sent and the retry stays used. Resolving containment never shows that the lost request was not sent or not billed.
 
+**Exception: unconfirmed local kill (003.4, owner-approved 2026-12-21).** When an isolated child's kill is not confirmed
+gone (`Termination.confirmed_gone` is false), the execution is held for cancellation only: the dispatch keeps its charge,
+nothing is sent, no retry is reserved, and the hold cannot be released, so the run can only be cancelled. On the live
+path the dispatch settles `failed` at its reservation; after a restart that finds the record it settles `abandoned` at
+its reservation. A confirmed kill retries as above. A count (`count_input`) reserves nothing, so it charges nothing and
+holds the execution before any send. If the process dies before recording the kill, a
+dispatch already under a stop request or quarantine stays held; an unheld one is retried as a lost dispatch (003.R, R04 and R11).
+
 **Budgets by task.** Tokens, cost and steps are totalled over every execution of the task: a clarified invocation and
 a human RESUME of an agent whose retries were spent both continue their predecessor's totals (as the watchdog already
 carries time). The in-flight operation's own reservations are excluded from its pre-check on replay.

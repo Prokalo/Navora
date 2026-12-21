@@ -967,6 +967,8 @@ class SpecGraph:
             except (EvidenceError, PlanError) as error:
                 return self._halt(state, f"Builder requires a validated plan: {error}")
             context += [f"Step: {task.objective}" for task in plan.tasks]
+        elif request.spec.complexity == Complexity.L3:
+            context += self._decomposition(run, attempt.spec_id)
         earlier = [
             item
             for item in run.attempts_for(attempt.spec_id)
@@ -1001,6 +1003,25 @@ class SpecGraph:
             Stage.BUILD,
         )
         return stop or {"artifacts": output.artifacts, "artifact_refs": (ref,)}
+
+    @staticmethod
+    def _decomposition(run, spec_id) -> list[str]:
+        """The accepted children and the latest diagnosed failure: what a parent rework builds on."""
+        context = [
+            f"Child {child.spec_name}: {child.specification}"
+            for child in run.child_specs.values()
+            if child.parent_spec_id == spec_id
+        ]
+        reports = [
+            item.report
+            for item in run.diagnoses.values()
+            if item.parent_spec_id == spec_id and item.report
+        ]
+        if reports:
+            report = reports[-1]
+            context.append(f"Failure at {report.failure_stage}: {report.root_cause}")
+            context += [f"Failure evidence: {ref}" for ref in report.evidence_refs]
+        return context
 
     def _review(self, state: SpecGraphState) -> dict:
         objective, criteria, _ = self._specification(state)

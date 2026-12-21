@@ -41,6 +41,7 @@ SLEEPERS = {
     "graph/runtime.py",
     "graph/attempts.py",
     "graph/supervised.py",  # the real-time cancellation grace, never a retry delay
+    "sandbox/process.py",  # a 10 ms poll while a killed process group disappears, never a retry delay
 }
 # `for ... in range(...)` loops that call a model or tool: bounded by the shared gate.
 RANGE_LOOPS = {"graph/agent.py": "_complete: the gate refuses retry runtime + 1 (RP11)"}

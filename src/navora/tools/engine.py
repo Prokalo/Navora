@@ -69,6 +69,7 @@ from navora.ledger.store import (
     plain,
 )
 from navora.policy import Policy
+from navora.sandbox.admission import IsolatedHandler, Sandbox, admits
 from navora.tools.contracts import (
     AGENTS,
     NOT_EXECUTED,
@@ -310,7 +311,7 @@ class ToolEngine:
         revocations: Callable[[], Revocations | None] = Revocations,
         repository: Path | None = None,
         workspaces: Path | None = None,
-        sandbox: bool = False,
+        sandbox: bool | Sandbox = False,
         defaults: tuple[ToolIdentity, ...] = (),
         bound: bool = False,
         randomness: Randomness | None = None,
@@ -319,6 +320,8 @@ class ToolEngine:
 
         `defaults` choose a version for names the policy leaves open; the policy wins.
         `bound` (set by `Runtime`) requires each run's pinned configuration to be this policy.
+        `sandbox`: True is the simulated flag and admits mocks only; a real controlled-execution tool needs an
+        admitted `Sandbox` and an `IsolatedHandler` bound to that same object (SPEC-003.4 S06, S13).
         `randomness` draws the backoff jitter; a retry's drawn delay is recorded and reused on replay.
         `sleep` is a test fake; by default backoff really waits, in slices that notice a cancellation.
         """
@@ -1683,7 +1686,8 @@ class ToolEngine:
             if not in_place:
                 self._advance(context, operation_id, "tool.retrying")
             return None
-        if self._access(context, tool):  # authority may have gone during the dispatch
+        # A reconciler runs the tool's code too: without current authority or isolation it is not called.
+        if self._access(context, tool) or (tool is not None and self._isolation(tool)):
             return self._finish(context, operation_id, "tool.paused", _UNVERIFIABLE)
         outcome = None
         reconcile = (
@@ -1872,6 +1876,30 @@ class ToolEngine:
                 )
         return None
 
+    def _isolation(self, tool: ToolDefinition) -> ExecutionError | None:
+        """The flag admits a mock; only a verified sandbox and the handler bound to it admit real code."""
+        if tool.isolation != Isolation.SANDBOX:
+            return None
+        if tool.mock:
+            return (
+                None
+                if self.sandbox
+                else _deny("no_sandbox", "Controlled execution requires a sandbox")
+            )
+        if not admits(self.sandbox):
+            return _deny("no_sandbox", "Real execution requires a verified sandbox")
+        handler = self.registry.bindings[tool.name, tool.version].handler
+        if not (
+            isinstance(handler, IsolatedHandler)
+            and type(handler).__call__
+            is IsolatedHandler.__call__  # the call that always runs in the child
+            and handler.sandbox is self.sandbox
+        ):
+            return _deny(
+                "handler_not_isolated", "The handler is not bound to this sandbox"
+            )
+        return None
+
     def _authorize(
         self, context, tool: ToolDefinition, arguments, operation_id
     ) -> ExecutionError | None:
@@ -1897,8 +1925,8 @@ class ToolEngine:
             and state.diagnoses[str(context.diagnosis_id)].report is not None
         ):
             return _deny("no_diagnosis", "The investigation is closed")
-        if tool.isolation == Isolation.SANDBOX and not self.sandbox:
-            return _deny("no_sandbox", "Controlled execution requires a sandbox")
+        if denial := self._isolation(tool):
+            return denial
         if (
             tool.risk == Risk.T5
             and state.spec(context.spec_id).parent_spec_id is not None

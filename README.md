@@ -184,8 +184,8 @@ These pause or block instead of guessing:
 
 Still mocked or deferred: real models and SDK sandbox (phase 03), complexity scoring
 (04), parallel workers and real branch integration (05), GitHub, Greptile and CI (06),
-real Telegram (07). A handler that ignores cancellation is quarantined. Terminating its
-thread requires the isolated process planned for phase 03.
+real Telegram (07). A handler that ignores cancellation is quarantined. Terminating it
+requires the isolated process of SPEC-003.4, which `Runtime` does not use by default.
 
 SPEC-002.9 restores scoped quarantine and attempt timers from the ledger after restart
 ([closeout](docs/architecture/SPEC-002.9-CLOSEOUT.md)).
