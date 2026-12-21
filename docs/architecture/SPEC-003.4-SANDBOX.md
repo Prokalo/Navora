@@ -56,7 +56,9 @@ the provider did or did not execute the request.
 ## 4. Admission
 
 - `ToolEngine(sandbox=True)` is the simulated flag and admits mock handlers only.
-- An `IsolatedHandler` registers only on a tool that declares sandbox isolation, read-only tools included.
+- A tool definition whose handler is an `IsolatedHandler` registers only if it declares sandbox isolation, read-only tools included.
+  Explicit `bindings` and `reconcile` callables are not checked at registration; no code in `src` puts such a handler there, and
+  `run_isolated` always refuses a sandbox that is not admitted.
 - A real (non-mock) controlled-execution tool registers only with an `IsolatedHandler` and runs only if the engine holds an admitted
   `Sandbox` that is that handler's own. The check is in `_authorize` (every fresh dispatch, retry and resume) and gates reconcilers.
 - `Runtime` still passes the simulated flag. No real handler is registered anywhere, so real execution is not enabled.
