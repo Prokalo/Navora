@@ -139,7 +139,7 @@ O-40 and O-41 were required in SPEC-003 and are closed by 003.R.
 | Sequential recovery (02.3) | 003.R and 003.4: closed (R11, S10); four stuck runs still delay the rest |
 | Installed wheel has no BAML sources or policy | 003.5: closed (SEC09, SEC10); policy is selected explicitly, not packaged |
 | Redaction residual, pattern-based secret detection, unattested and non-preemptible handlers | 003.5, 003.4: closed within documented limits (SEC04; S06, S13). Pattern redaction does not detect arbitrary secrets |
-| Dead `SQLiteStore` methods, raw `sqlite3` errors, 02.7 low-severity items | 003.R: closed (R08, R09); R10 accepted by the owner. R09 kept three helpers that still have callers |
+| Dead `SQLiteStore` methods, raw `sqlite3` errors, 02.7 low-severity items | 003.R: closed (R08, R09); R10 accepted by the owner. R09 kept three helpers that only tests still call |
 
 ## Combined offline acceptance (2026-12-21)
 
