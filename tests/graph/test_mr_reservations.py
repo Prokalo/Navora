@@ -16,6 +16,7 @@ from navora.contracts.model import (
     ChargeLimits,
     ChargeTotals,
     DispatchOutcome,
+    ProviderRecord,
     Reservation,
     Settlement,
     Usage,
@@ -223,6 +224,35 @@ def test_a_reservation_is_charged_before_the_call_finishes(ledger, start):
     assert ledger.unsettled_dispatches(call.run_id, call.operation_id) == (
         worst(tokens=100, cost=0.25),
     )
+
+
+def test_provider_credentials_are_redacted_from_settlement_bytes(ledger, start):
+    call = start()
+    reserve(ledger, call)
+    suffix = "12345678:4f8a2b3c-1d2e-4f3a-9b8c-7d6e5f4a3b2c"
+    secrets = (f"x:{suffix}", f"x-{suffix}", "opaque_synthetic_credential")
+    settle(
+        ledger,
+        call,
+        provider=ProviderRecord(
+            provider="acme",
+            model="m-1",
+            request_id=f"{secrets[0]} {secrets[1]} api_key={secrets[2]}",
+        ),
+    )
+    event = next(
+        event for event in ledger.events(call.run_id) if event.type == "model.settled"
+    )
+    assert (
+        event.data["settlement"]["provider"]["request_id"]
+        == "x:[REDACTED] x-[REDACTED] [REDACTED]"
+    )
+    assert event.key == f"{call.operation_id}:1"
+    assert ledger.replay(call.run_id) == ledger.state(call.run_id)
+    for path in ledger.path.parent.glob(f"{ledger.path.name}*"):
+        if path.is_file():
+            assert not any(secret.encode() in path.read_bytes() for secret in secrets)
+    call.finish()
 
 
 def test_repeating_a_reservation_charges_nothing_twice(ledger, start):

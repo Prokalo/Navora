@@ -13,6 +13,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from langsmith import tracing_context
+from langsmith.utils import tracing_is_enabled
 
 from navora.context.builder import ContextItem, Kind
 from navora.contracts.state import Role
@@ -294,6 +296,25 @@ def python(code, env):
     )
 
 
+def test_sec07_direct_render_suppresses_host_tracing(monkeypatch):
+    from types import SimpleNamespace
+
+    from navora.graph import baml_adapter
+
+    def render_prompt(*args):
+        assert not tracing_is_enabled()
+        return SimpleNamespace(body=SimpleNamespace(json=lambda: {"messages": []}))
+
+    monkeypatch.setattr(
+        baml_adapter,
+        "b",
+        SimpleNamespace(request=SimpleNamespace(BuilderStep=render_prompt)),
+    )
+    with tracing_context(enabled=True):
+        assert render(request(Role.BUILDER)) == []
+        assert tracing_is_enabled()
+
+
 @pytest.mark.parametrize("env", [ISOLATED, {"PATH": "/usr/bin:/bin"}])
 def test_ac15_importing_the_adapter_leaves_the_environment_alone(env):
     code = (
@@ -312,7 +333,11 @@ def test_ac15_tracing_credentials_are_hidden_from_the_baml_runtime_explicitly():
     assert (
         options["env"]
         == OFFLINE_ENV
-        == {"BOUNDARY_API_KEY": None, "BOUNDARY_SECRET": None}
+        == {
+            "BOUNDARY_API_KEY": None,
+            "BOUNDARY_SECRET": None,
+            "BAML_TRACE_FILE": None,
+        }
     )
 
 
@@ -322,6 +347,20 @@ def client_options():
     return (
         baml_adapter.b._BamlSyncClient__options._DoNotUseDirectlyCallManager__baml_options
     )
+
+
+def test_sec07_adapter_suppresses_host_tracing_only_during_dispatch(monkeypatch):
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+
+    def transport(messages, **options):
+        assert messages
+        assert not tracing_is_enabled()
+        return reply(question="Which branch?")
+
+    adapter = BamlModelAdapter(1000, 10, offline_transport=transport)
+    with tracing_context(enabled=True):
+        assert adapter.complete(request(Role.BUILDER)).needs_input == "Which branch?"
+        assert tracing_is_enabled()
 
 
 @pytest.mark.parametrize("env", [ISOLATED, {"PATH": "/usr/bin:/bin"}])

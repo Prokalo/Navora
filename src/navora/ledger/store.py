@@ -3,6 +3,7 @@
 import json
 import logging
 import sqlite3
+import subprocess
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from uuid import UUID
 
 from pydantic import UUID4, BaseModel, JsonValue, ValidationError
 
+from navora import clock as system_clock
 from navora.clock import utc_now
 from navora.contracts.agent import AgentInput, PlannerOutput
 from navora.contracts.budgets import counter_key
@@ -70,6 +72,7 @@ from navora.contracts.committed_events import (
     ModelStepReserved,
     ModelStepResponded,
     ModelStepSettled,
+    ModelTerminationObserved,
     OperationDispatchIntent,
     OperationProgress,
     OperationRecoveryRecorded,
@@ -106,6 +109,7 @@ from navora.contracts.event_payloads import (
 )
 from navora.contracts.execution import (
     BudgetKind,
+    HumanRetryGrant,
     OperationRecord,
     ReplayPolicy,
     RetryDecision,
@@ -128,6 +132,7 @@ from navora.contracts.model import (
     ChargeBasis,
     ChargeLimits,
     ChargeTotals,
+    DispatchOutcome,
     ModelResponse,
     Reservation,
     Settlement,
@@ -149,12 +154,18 @@ from navora.contracts.state import (
 )
 from navora.control import Action as ControlAction
 from navora.identifiers import derive
-from navora.ledger.authority import authorize, authorize_lifecycle, pending_decision
+from navora.ledger.authority import (
+    authorize,
+    authorize_lifecycle,
+    expired,
+    pending_decision,
+)
 from navora.ledger.migration import format_v1_projection
 from navora.ledger.projection import (
     MODEL_CHARGE_EVENTS,
     RULES_VERSION,
     BudgetExhausted,
+    DecisionBinding,
     LedgerEvent,
     RunProjection,
     StaleCounter,
@@ -182,6 +193,13 @@ CREATE TABLE IF NOT EXISTS event_log (
     event TEXT NOT NULL, PRIMARY KEY(run_id, sequence)
 );
 CREATE TABLE IF NOT EXISTS evidence (ref TEXT PRIMARY KEY, content TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS clock_anchor (
+    id INTEGER PRIMARY KEY CHECK (id = 1), boot TEXT NOT NULL,
+    stamp TEXT NOT NULL, tick INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS clock_reboot (
+    id INTEGER PRIMARY KEY CHECK (id = 1), cutoff TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS projections (run_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projection_metadata (
     run_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, cursor INTEGER NOT NULL,
@@ -276,8 +294,13 @@ def _content_ref(content: str) -> str:
     return "sha256:" + sha256(content.encode()).hexdigest()
 
 
-def evidence_ref(value) -> str:
-    return _content_ref(canonical(redact(plain(value))))
+def evidence_ref(value, *, historical: bool = False) -> str:
+    return stored_evidence_ref(redact(plain(value), historical=historical))
+
+
+def stored_evidence_ref(value: JsonValue) -> str:
+    """Verify stored content against its address without applying today's redaction."""
+    return _content_ref(canonical(value))
 
 
 class RunCreatedPayload(Record):
@@ -295,6 +318,139 @@ class Ledger:
                 raise IntegrityFailure("Database schema version is unsupported")
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+            self._reboot_cutoff = self._clock_cutoff(db)
+            if clock is utc_now:
+                self.clock, self._reboot_cutoff = self._durable_clock(db)
+
+    @staticmethod
+    def _clock_cutoff(db: sqlite3.Connection) -> datetime | None:
+        row = db.execute("SELECT cutoff FROM clock_reboot WHERE id=1").fetchone()
+        if row is None:
+            return None
+        return Ledger._clock_stamp(row[0])
+
+    @staticmethod
+    def _clock_stamp(value: str) -> datetime:
+        try:
+            stamp = datetime.fromisoformat(value)
+            if stamp.utcoffset() == timedelta(0):
+                return stamp
+        except TypeError, ValueError:
+            pass
+        raise PersistenceFailure("Ledger clock anchor is invalid")
+
+    @staticmethod
+    def _clock_anchor(db: sqlite3.Connection) -> tuple[str, datetime, int] | None:
+        row = db.execute(
+            "SELECT boot, stamp, tick FROM clock_anchor WHERE id=1"
+        ).fetchone()
+        if row is None:
+            return None
+        boot, stamp, tick = row
+        try:
+            UUID(boot)
+        except AttributeError, TypeError, ValueError:
+            raise PersistenceFailure("Ledger clock anchor is invalid") from None
+        if not isinstance(tick, int) or tick < 0:
+            raise PersistenceFailure("Ledger clock anchor is invalid")
+        return boot, Ledger._clock_stamp(stamp), tick
+
+    @staticmethod
+    def _durable_clock(db: sqlite3.Connection) -> tuple[Clock, datetime | None]:
+        try:
+            boot = system_clock.boot_session()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise PersistenceFailure("Ledger clock epoch is unavailable") from error
+        saved = Ledger._clock_anchor(db)
+        if saved is None or saved[0] != boot:
+            db.execute("BEGIN IMMEDIATE")
+            saved = Ledger._clock_anchor(db)
+            if saved is None or saved[0] != boot:
+                saved = Ledger._reanchor_clock(db, boot, saved)
+        _, anchor, saved_tick = saved
+
+        def now() -> datetime:
+            try:
+                elapsed = system_clock.elapsed_ns() - saved_tick
+                if elapsed >= 0:
+                    return anchor + timedelta(microseconds=elapsed // 1000)
+            except (OSError, OverflowError) as error:
+                raise PersistenceFailure("Ledger clock epoch is unavailable") from error
+            raise PersistenceFailure("Ledger clock epoch changed")
+
+        now()
+        return now, Ledger._clock_cutoff(db)
+
+    @staticmethod
+    def _reanchor_clock(
+        db: sqlite3.Connection, boot: str, saved: tuple[str, datetime, int] | None
+    ) -> tuple[str, datetime, int]:
+        try:
+            tick = system_clock.elapsed_ns()
+            stamp = system_clock.wall_now()
+            latest = max(
+                (
+                    parsed
+                    for row in db.execute(
+                        "SELECT json_extract(event, '$.timestamp'), "
+                        "COALESCE(json_extract(event, '$.payload.decision.requested_at'), "
+                        "json_extract(event, '$.data.decision.requested_at')), "
+                        "COALESCE(json_extract(event, '$.payload.grant.granted_at'), "
+                        "json_extract(event, '$.data.grant.granted_at')) "
+                        "FROM event_log WHERE json_valid(event)"
+                    )
+                    for value in row
+                    if (parsed := Ledger._historical_stamp(value)) is not None
+                ),
+                default=None,
+            )
+            cutoff = Ledger._clock_cutoff(db)
+            if saved is None and cutoff is None and latest is not None:
+                stamp += system_clock.SLEW
+                if latest > stamp:
+                    raise PersistenceFailure("Host clock is behind ledger history")
+            if saved is not None or cutoff is not None:
+                if saved is not None:
+                    stamp = max(stamp, saved[1] + timedelta(microseconds=1))
+                if latest is not None:
+                    stamp = max(stamp, latest + timedelta(microseconds=1))
+                if cutoff is not None:
+                    stamp = max(stamp, cutoff)
+                db.execute(
+                    "INSERT OR REPLACE INTO clock_reboot VALUES (1, ?)",
+                    (stamp.isoformat(),),
+                )
+            db.execute(
+                "INSERT OR REPLACE INTO clock_anchor VALUES (1, ?, ?, ?)",
+                (boot, stamp.isoformat(), tick),
+            )
+            return boot, stamp, tick
+        except (OSError, OverflowError) as error:
+            raise PersistenceFailure("Ledger clock epoch is unavailable") from error
+
+    @staticmethod
+    def _historical_stamp(value: str | None) -> datetime | None:
+        try:
+            stamp = datetime.fromisoformat(value) if value is not None else None
+        except TypeError, ValueError:
+            return None  # The affected run's replay handles malformed events.
+        return stamp if stamp is not None and stamp.tzinfo is not None else None
+
+    def decision_expired(
+        self,
+        decision: HumanDecisionState,
+        binding: DecisionBinding,
+        now: datetime | None = None,
+    ) -> bool:
+        return expired(decision, binding, now or self.clock(), self._reboot_cutoff)
+
+    def grant_usable(self, grant: HumanRetryGrant, now: datetime | None = None) -> bool:
+        return not self.from_earlier_boot(grant.granted_at) and grant.usable(
+            now or self.clock()
+        )
+
+    def from_earlier_boot(self, timestamp: datetime) -> bool:
+        return self._reboot_cutoff is not None and timestamp < self._reboot_cutoff
 
     @contextmanager
     def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -352,6 +508,7 @@ class Ledger:
             "model.responded",
             "model.reserved",
             "model.settled",
+            "model.termination_observed",
         }:
             raise ValueError("Only the invocation can commit a model outcome")
         if event_type in {"reconciliation.completed", "reconciliation.blocked"}:
@@ -446,9 +603,16 @@ class Ledger:
                 spec_id=decision.spec_id,
             )
 
-    def _invalidate_human(self, run_id: UUID, decision_id: UUID, spec_id: UUID) -> None:
+    def _invalidate_human(
+        self,
+        run_id: UUID,
+        decision_id: UUID,
+        spec_id: UUID,
+        *,
+        grant_reason: str | None = None,
+    ) -> None:
         with self._connect(write=True) as db:
-            self._append(
+            event = self._append(
                 db,
                 run_id,
                 "human.invalidated",
@@ -456,6 +620,25 @@ class Ledger:
                 HumanInvalidated(decision_id=decision_id).model_dump(mode="json"),
                 spec_id=spec_id,
             )
+            if grant_reason is None:
+                return
+            grant = self._projection(db, run_id).grants.get(str(decision_id))
+            if grant is not None and grant.revoked_at is None:
+                self._append(
+                    db,
+                    run_id,
+                    "retry.grant_changed",
+                    f"revoked:{decision_id}",
+                    {
+                        "grant": grant.model_copy(
+                            update={
+                                "revoked_at": max(event.timestamp, grant.granted_at),
+                                "revocation_reason": grant_reason,
+                            }
+                        )
+                    },
+                    spec_id=spec_id,
+                )
 
     def _request_human(
         self,
@@ -991,7 +1174,7 @@ class Ledger:
             binding is None
             or decision is None
             or not binding.consumed
-            or now >= binding.expires_at
+            or self.decision_expired(decision, binding, now)
             or self._revoked(db, state.run.run_id, key)
             or decision.spec_id != operation.spec_id
             or decision.selected_action != Action.APPROVE
@@ -1252,6 +1435,45 @@ class Ledger:
                 operation_id=operation_id,
             )
 
+    def _record_model_termination(
+        self,
+        run_id: UUID,
+        *,
+        execution_id: UUID,
+        operation_id: UUID,
+        dispatch: int,
+        reason: str,
+        confirmed_gone: bool,
+    ) -> LedgerEvent:
+        """Record trusted local supervisor evidence without settling or releasing the dispatch."""
+        payload = ModelTerminationObserved.model_validate(
+            {"dispatch": dispatch, "reason": reason, "confirmed_gone": confirmed_gone}
+        )
+        key = f"{operation_id}:{dispatch}"
+        with self._connect(write=True) as db:
+            row = self._find_row(db, run_id, "model.reserved", key)
+            reserved = decode_ledger_event(row[0]) if row else None
+            if (
+                not isinstance(reserved, CommittedEvent)
+                or not isinstance(reserved.payload, ModelStepReserved)
+                or reserved.execution_id != execution_id
+                or reserved.operation_id != operation_id
+            ):
+                raise ValueError(
+                    "Termination observation requires its dispatch reservation"
+                )
+            return self._append(
+                db,
+                run_id,
+                "model.termination_observed",
+                key,
+                payload.model_dump(mode="json"),
+                spec_id=reserved.spec_id,
+                operation_id=operation_id,
+                causation_id=reserved.event_id,
+                typed_payload=payload,
+            )
+
     def model_charges(
         self, run_id: UUID, *, spec_id: UUID, task_id: UUID
     ) -> ChargeTotals:
@@ -1413,7 +1635,11 @@ class Ledger:
                     or (
                         spec is not None
                         and any(
-                            grant.spec_id == scope_id and grant.usable(now)
+                            grant.spec_id == scope_id
+                            and self.grant_usable(grant, now)
+                            and not self._revoked(
+                                db, run_id, grant.decision_id or grant.grant_id
+                            )
                             for grant in state.grants.values()
                         )
                     )
@@ -1572,6 +1798,7 @@ class Ledger:
             and fact.operation_attempt_id == operation.operation_attempt_id
             and fact.payload.ordinal == operation.attempts
             and fact.payload.observed_at is not None
+            and not self.from_earlier_boot(fact.payload.observed_at)
             and dispatch.timestamp <= fact.payload.observed_at <= fact.timestamp <= now
             and (now - fact.payload.observed_at).total_seconds()
             <= Policy.model_validate(
@@ -1675,7 +1902,7 @@ class Ledger:
             or decision.spec_id != operation.spec_id
             or decision.decision_type != DecisionType.QUARANTINE_RELEASE
             or decision.selected_action != Action.RELEASE_QUARANTINE
-            or now >= binding.expires_at
+            or self.decision_expired(decision, binding, now)
         ):
             raise TransitionRejected(
                 "Quarantine release requires a current scoped decision"
@@ -1745,6 +1972,13 @@ class Ledger:
     def _quarantine_at(
         db: sqlite3.Connection, run_id: UUID, scope: str
     ) -> LedgerEvent | None:
+        fact = Ledger._latest_containment(db, run_id, scope)
+        return fact if fact is not None and fact.type == "control.quarantined" else None
+
+    @staticmethod
+    def _latest_containment(
+        db: sqlite3.Connection, run_id: UUID, scope: str
+    ) -> LedgerEvent | None:
         prior = db.execute(
             "SELECT event FROM event_log WHERE run_id=? AND "
             "COALESCE(json_extract(event, '$.event_type'), json_extract(event, '$.type')) "
@@ -1753,13 +1987,117 @@ class Ledger:
             "ORDER BY sequence DESC LIMIT 1",
             (str(run_id), scope),
         ).fetchone()
-        fact = projection_event(decode_ledger_event(prior[0])) if prior else None
-        return fact if fact is not None and fact.type == "control.quarantined" else None
+        return projection_event(decode_ledger_event(prior[0])) if prior else None
 
     def quarantine_release_action(self, run_id: UUID, scope: str) -> str:
         with self._connect() as db:
-            quarantine = self._quarantine_at(db, run_id, scope)
-        return f"release:{scope}:{quarantine.event_id if quarantine else 'unverified'}"
+            requested = self._find_row(db, run_id, "model.requested", scope)
+            model = False
+            if requested is not None:
+                event = decode_ledger_event(requested[0])
+                if isinstance(event, CommittedEvent) and event.execution_id is not None:
+                    scope = str(event.execution_id)
+                    model = True
+            fact = (
+                self._latest_containment(db, run_id, scope)
+                if model
+                else self._quarantine_at(db, run_id, scope)
+            )
+        return f"release:{scope}:{fact.event_id if fact else 'unverified'}"
+
+    def _release_model_quarantine(
+        self, run_id: UUID, operation_id: UUID, decision_id: UUID
+    ) -> bool:
+        """A human may release only the current held local dispatch with confirmed stop evidence."""
+        key = f"model-release:{decision_id}"
+        with self._connect(write=True) as db:
+            state = self._projection(db, run_id, for_write=True)
+            operation = state.operations.get(str(operation_id))
+            requested = self._find_row(db, run_id, "model.requested", str(operation_id))
+            request = decode_ledger_event(requested[0]) if requested else None
+            if (
+                state.run is None
+                or state.run.status in TERMINAL
+                or operation is None
+                or operation.kind != "model"
+                or operation.status != ToolStatus.RUNNING
+                or not isinstance(request, CommittedEvent)
+                or request.execution_id is None
+            ):
+                return False
+            scope = str(request.execution_id)
+            latest = self._latest_containment(db, run_id, scope)
+            if latest is not None and latest.type == "control.released":
+                if latest.operation_id != operation_id:
+                    return False
+                if latest.key == key:
+                    return True
+            decision = state.decisions.get(str(decision_id))
+            binding = state.bindings.get(str(decision_id))
+            spent = self._find_row(db, run_id, "human.consumed", str(decision_id))
+            consumed = decode_ledger_event(spent[0]) if spent else None
+            if (
+                latest is None
+                or decision is None
+                or decision.spec_id != state.run.root_spec_id
+                or decision.decision_type != DecisionType.QUARANTINE_RELEASE
+                or decision.selected_action != Action.RELEASE_QUARANTINE
+                or binding is None
+                or not binding.consumed
+                or self.decision_expired(decision, binding, self.clock())
+                or self._revoked(db, run_id, decision_id)
+                or binding.action != f"release:{scope}:{latest.event_id}"
+                or not isinstance(consumed, CommittedEvent)
+                or consumed.sequence_number <= latest.sequence
+                or str(request.execution_id) in state.results
+            ):
+                return False
+            if latest.type == "control.released":
+                return True  # A fresh decision may finish the lift after a reboot.
+            reservation = next(
+                (
+                    fact
+                    for fact in reversed(self._model_facts(db, run_id))
+                    if fact.type == "model.reserved"
+                    and fact.data["execution_id"] == scope
+                ),
+                None,
+            )
+            if (
+                reservation is None
+                or reservation.operation_id != operation_id
+                or reservation.sequence >= latest.sequence
+            ):
+                return False
+            stop = self._find_row(
+                db, run_id, "model.termination_observed", reservation.key
+            )
+            charge = self._find_row(db, run_id, "model.settled", reservation.key)
+            observed = decode_ledger_event(stop[0]) if stop else None
+            settled = decode_ledger_event(charge[0]) if charge else None
+            if (
+                not isinstance(observed, CommittedEvent)
+                or not isinstance(observed.payload, ModelTerminationObserved)
+                or observed.causation_id != reservation.event_id
+                or not observed.payload.confirmed_gone
+                or not isinstance(settled, CommittedEvent)
+                or not isinstance(settled.payload, ModelStepSettled)
+                or settled.payload.settlement.outcome != DispatchOutcome.ABANDONED
+            ):
+                return False
+            payload = ControlReleased(scope=scope, decision=decision_id)
+            self._append(
+                db,
+                run_id,
+                "control.released",
+                key,
+                payload.model_dump(mode="json"),
+                spec_id=request.spec_id,
+                operation_id=operation_id,
+                causation_id=consumed.event_id,
+                typed_payload=payload,
+            )
+            return True
 
     def _recover_tool_quarantine(
         self, run_id: UUID, operation: OperationRecord
@@ -2045,10 +2383,29 @@ class Ledger:
             raise ValueError("Timer limits disagree with its pinned configuration")
 
     def _record_error(
-        self, run_id: UUID, key: str, data: Mapping, *, spec_id: UUID
+        self,
+        run_id: UUID,
+        key: str,
+        data: Mapping,
+        *,
+        spec_id: UUID,
+        finish_attempt: bool = False,
     ) -> LedgerEvent:
         payload = ErrorDetected.model_validate(redact(plain(data)))
         with self._connect(write=True) as db:
+            if finish_attempt:
+                self._append(
+                    db,
+                    run_id,
+                    "attempt.finished",
+                    key,
+                    {
+                        "attempt_id": key,
+                        "status": Status.FAILED,
+                        "failure_stage": "technical",
+                    },
+                    spec_id=spec_id,
+                )
             return self._append(
                 db,
                 run_id,
@@ -2396,6 +2753,8 @@ class Ledger:
             case _:
                 return
         if any(ref and self._revoked(db, run_id, ref) for ref in used):
+            if event_type == "retry.reserved":
+                raise StaleCounter("The retry grant was revoked")
             raise TransitionRejected("The authorization expired or was revoked")
 
     def _append(
@@ -2420,10 +2779,13 @@ class Ledger:
         event_id = derive(
             run_id, "intake.accepted" if runtime_intake else event_type, key
         )
-        data = cast(dict[str, JsonValue], redact(plain(data or {})))
+        raw_data = plain(data or {})
+        current_data = cast(dict[str, JsonValue], redact(raw_data))
+        data = current_data
         is_transition = (
             event_type in {"run.transitioned", "spec.transitioned"} and "cause" in data
         )
+        transition_defaults: dict[str, JsonValue] = {}
         if is_transition:
             if operation_id is not None or evidence:
                 raise TransitionRejected(
@@ -2431,15 +2793,17 @@ class Ledger:
                 )
             if causation_id is not None:
                 raise LedgerConflict("Transition cause comes from committed history")
-            defaults: dict[str, JsonValue] = {
+            transition_defaults = {
                 "status": None,
                 "authorization_ref": None,
                 "evidence_refs": [],
             }
-            defaults["stage" if event_type == "spec.transitioned" else "reason"] = None
-            if data.keys() - defaults.keys() - {"cause", "lift_ref"}:
+            transition_defaults[
+                "stage" if event_type == "spec.transitioned" else "reason"
+            ] = None
+            if data.keys() - transition_defaults.keys() - {"cause", "lift_ref"}:
                 raise TransitionRejected("Unsupported transition payload fields")
-            data = defaults | data
+            data = transition_defaults | data
         if event_type == "human.consumed":
             consumed = HumanConsumed.model_validate(
                 {
@@ -2500,18 +2864,10 @@ class Ledger:
             stored_payload = (
                 stored.payload if isinstance(stored, CommittedEvent) else None
             )
-            if isinstance(typed_payload, ToolLifecycle):
-                data = typed_payload.model_dump(mode="json", exclude_defaults=True)
-            if isinstance(model_step, ModelStepRequested):
-                if operation_id != derive(
-                    run_id, "model", model_step.execution_id, model_step.step
-                ):
-                    raise ValueError("Model request does not match its invocation")
-                if isinstance(stored, LedgerEvent):
-                    del data["execution_id"]
-                else:
-                    data = model_step.model_dump(mode="json", exclude_none=True)
-                    del data["invocation_spec_id"]
+            if isinstance(model_step, ModelStepRequested) and operation_id != derive(
+                run_id, "model", model_step.execution_id, model_step.step
+            ):
+                raise ValueError("Model request does not match its invocation")
             is_delivery = isinstance(stored_payload, DeliveryUpdated)
             if is_delivery:
                 ids = delivery_operations or (
@@ -2532,16 +2888,10 @@ class Ledger:
             normalized_attempt = isinstance(
                 stored_payload, AttemptStarted | AttemptFinished | ReadinessGranted
             )
-            if normalized_attempt:
-                data = (
-                    type(stored_payload)
-                    .model_validate(data)
-                    .model_dump(mode="json", exclude_defaults=True)
-                )
-                if not refs and isinstance(
-                    stored_payload, AttemptFinished | ReadinessGranted
-                ):
-                    refs = existing.evidence_refs
+            if not refs and isinstance(
+                stored_payload, AttemptFinished | ReadinessGranted
+            ):
+                refs = existing.evidence_refs
             derived_cause = (
                 is_decision
                 or is_transition
@@ -2581,24 +2931,83 @@ class Ledger:
                     typed_payload, HumanRequested | ConfigurationPinned | Notification
                 )
             )
+
+            def comparison_data(candidate: dict[str, JsonValue]) -> str:
+                if isinstance(typed_payload, ToolLifecycle):
+                    candidate = typed_payload.model_dump(
+                        mode="json", exclude_defaults=True
+                    )
+                elif isinstance(model_step, ModelStepRequested):
+                    if isinstance(stored, LedgerEvent):
+                        candidate = {
+                            k: v for k, v in candidate.items() if k != "execution_id"
+                        }
+                    else:
+                        candidate = ModelStepRequested.model_validate(
+                            {**candidate, "invocation_spec_id": spec_id}
+                        ).model_dump(mode="json", exclude_none=True)
+                        del candidate["invocation_spec_id"]
+                elif isinstance(
+                    stored_payload, AttemptStarted | AttemptFinished | ReadinessGranted
+                ):
+                    candidate = (
+                        type(stored_payload)
+                        .model_validate(candidate)
+                        .model_dump(mode="json", exclude_defaults=True)
+                    )
+                if (
+                    isinstance(stored_payload, FlowTransition)
+                    and candidate.get("status")
+                    == stored_payload.transition.previous_status
+                ):
+                    candidate = {**candidate, "status": None}
+                return canonical(candidate)
+
+            def comparison_refs(candidate: tuple[str, ...]) -> tuple[str, ...]:
+                ordered = (
+                    tuple(sorted(candidate))
+                    if audit_schema is ContextCompacted
+                    else candidate
+                )
+                return ordered + tuple(link.ref for link in reused_evidence)
+
+            stored_data = canonical(existing.data)
+            current_comparison = comparison_data(data)
+
+            def matches_historical_record() -> bool:
+                historical_refs = (
+                    tuple(evidence_ref(value, historical=True) for value in evidence)
+                    if evidence
+                    else refs
+                )
+                if existing.evidence_refs != comparison_refs(historical_refs):
+                    return False
+                historical = cast(
+                    dict[str, JsonValue], redact(raw_data, historical=True)
+                )
+                if historical == current_data:
+                    return stored_data == current_comparison
+                try:
+                    return stored_data == comparison_data(
+                        transition_defaults | historical
+                    )
+                except ValidationError:
+                    return False
+
             if (
-                isinstance(stored_payload, FlowTransition)
-                and data.get("status") == stored_payload.transition.previous_status
-            ):
-                data["status"] = None
-            if (
-                canonical(existing.data),
                 existing.spec_id,
                 existing.operation_id,
                 None if derived_cause else existing.causation_id,
-                existing.evidence_refs,
             ) != (
-                canonical(data),
                 spec_id,
                 operation_id,
                 None if derived_cause else causation_id,
-                (tuple(sorted(refs)) if audit_schema is ContextCompacted else refs)
-                + tuple(link.ref for link in reused_evidence),
+            ) or (
+                (
+                    existing.evidence_refs != comparison_refs(refs)
+                    or stored_data != current_comparison
+                )
+                and not matches_historical_record()
             ):
                 raise LedgerConflict(
                     f"{event_type} {key} already recorded with different content"
@@ -2705,7 +3114,7 @@ class Ledger:
             "evidence_refs": refs,
         }
         event = LedgerEvent.model_validate({**body, "hash": self._hash(body)})
-        authorize(state, event)
+        authorize(state, event, self._reboot_cutoff)
         transition_cause = (
             self._authorize_gate_transition(db, state, event) if is_transition else None
         )
@@ -3001,6 +3410,29 @@ class Ledger:
                     EvidenceLink(kind=kind, ref=refs[0], producer_event_id=event_id),
                 ),
             )
+        elif isinstance(typed_payload, ModelTerminationObserved):
+            row = self._find_row(db, run_id, "model.reserved", event.key)
+            assert row is not None
+            reservation = decode_ledger_event(row[0])
+            assert isinstance(reservation, CommittedEvent)
+            committed = CommittedEvent.seal(
+                event_type=event.type,
+                sequence_number=event.sequence,
+                timestamp=event.timestamp,
+                project_id=reservation.project_id,
+                run_id=run_id,
+                key=event.key,
+                config_ref=reservation.config_ref,
+                payload=typed_payload,
+                previous_hash=event.previous_hash,
+                spec_id=reservation.spec_id,
+                task_id=reservation.task_id,
+                agent_id=reservation.agent_id,
+                execution_id=reservation.execution_id,
+                attempt_id=reservation.attempt_id,
+                operation_id=reservation.operation_id,
+                causation_id=reservation.event_id,
+            )
         elif isinstance(
             typed_payload, RetryPlanRecorded | RetryWaitRecorded | RetryDenied
         ):
@@ -3065,7 +3497,13 @@ class Ledger:
                 execution_id=(
                     typed_payload.execution_id
                     if isinstance(typed_payload, RetryClassified)
-                    else None
+                    else (
+                        UUID(typed_payload.scope)
+                        if isinstance(typed_payload, ControlReleased)
+                        and operation is not None
+                        and operation.kind == "model"
+                        else None
+                    )
                 ),
                 attempt_id=(
                     typed_payload.attempt_id
@@ -3133,7 +3571,12 @@ class Ledger:
                     )
                 )
                 lift_cause = authorize_lifecycle(
-                    state, event, payload.transition, payload.lift_ref, history
+                    state,
+                    event,
+                    payload.transition,
+                    payload.lift_ref,
+                    history,
+                    self._reboot_cutoff,
                 )
             except ValueError as error:
                 raise TransitionRejected(str(error)) from None
@@ -4004,8 +4447,8 @@ class Ledger:
             evidence_refs=links,
         )
 
-    @staticmethod
     def _fresh_no_effect(
+        self,
         state: RunProjection,
         intent: CommittedEvent,
         settlement: CommittedEvent | None,
@@ -4024,6 +4467,7 @@ class Ledger:
             and intent.operation_attempt_id == settlement.operation_attempt_id
             and state.config is not None
             and settlement.payload.observed_at is not None
+            and not self.from_earlier_boot(settlement.payload.observed_at)
             and intent.timestamp
             <= settlement.payload.observed_at
             <= settlement.timestamp
@@ -4926,7 +5370,7 @@ class Ledger:
             raise IntegrityFailure("Referenced evidence is missing")
         try:
             content = json.loads(row[0].decode("utf-8"))
-            computed = evidence_ref(content)
+            computed = stored_evidence_ref(content)
         except ValueError, TypeError, RecursionError:
             raise IntegrityFailure("Evidence content is not valid JSON") from None
         if computed != ref:
@@ -4950,6 +5394,7 @@ class Ledger:
         )
         state, previous_hash = RunProjection(), ""
         seen: dict[UUID, LedgerEvent] = {}
+        model_reservations: dict[UUID, CommittedEvent] = {}
         for sequence, event_id, raw in rows:
             try:
                 committed = decode_ledger_event(raw.decode("utf-8"))
@@ -4991,6 +5436,25 @@ class Ledger:
                     "Canonical scope or predecessor disagrees with history"
                 )
             if isinstance(committed, CommittedEvent):
+                if isinstance(committed.payload, ModelStepReserved):
+                    model_reservations[event.event_id] = committed
+                elif isinstance(committed.payload, ModelTerminationObserved):
+                    reservation = model_reservations.get(committed.causation_id)
+                    scope = (
+                        "spec_id",
+                        "task_id",
+                        "agent_id",
+                        "execution_id",
+                        "attempt_id",
+                        "operation_id",
+                    )
+                    if reservation is None or any(
+                        getattr(committed, field) != getattr(reservation, field)
+                        for field in scope
+                    ):
+                        raise IntegrityFailure(
+                            "Termination observation disagrees with its dispatch"
+                        )
                 for link in committed.evidence_refs:
                     if link.producer_event_id != event.event_id and (
                         (producer := seen.get(link.producer_event_id)) is None

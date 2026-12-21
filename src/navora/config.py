@@ -4,10 +4,11 @@ import json
 import tomllib
 from collections.abc import Hashable, Mapping
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 import yaml
 from pydantic import (
+    AnyHttpUrl,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -16,6 +17,7 @@ from pydantic import (
     StringConstraints,
     ValidationError,
     field_validator,
+    model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 from pydantic_settings.sources import DotEnvSettingsSource, EnvSettingsSource
@@ -121,6 +123,26 @@ class ObservabilityConfig(ConfigModel):
     log_level: Literal[
         "CRITICAL", "FATAL", "ERROR", "WARNING", "WARN", "INFO", "DEBUG", "NOTSET"
     ] = "INFO"
+    export_endpoint: AnyHttpUrl | None = None
+    export_project: NonEmptyString | None = None
+
+    @model_validator(mode="after")
+    def validate_export_destination(self) -> Self:
+        endpoint = self.export_endpoint
+        if (endpoint is None) != (self.export_project is None):
+            raise ValueError("Export requires both an endpoint and a project")
+        if endpoint is not None and (
+            endpoint.username is not None
+            or endpoint.password is not None
+            or endpoint.query is not None
+            or endpoint.fragment is not None
+            or (
+                endpoint.scheme != "https"
+                and endpoint.host not in {"127.0.0.1", "[::1]"}
+            )
+        ):
+            raise ValueError("Export requires HTTPS or a loopback HTTP endpoint")
+        return self
 
 
 class NavoraConfig(ConfigModel):
@@ -270,6 +292,15 @@ def _read_environment(
     }
     _validate_fixed_fields(source, nested_values, environment=True)
     return _validate_fixed_fields(source, settings, environment=True)
+
+
+def load_export_config(toml_path: Path) -> ObservabilityConfig:
+    """Read export approval settings exclusively from the selected TOML."""
+    settings = _read_toml(toml_path)
+    try:
+        return ObservabilityConfig.model_validate(settings.get("observability", {}))
+    except ValidationError as error:
+        raise _validation_error("TOML", error) from None
 
 
 def load_config(

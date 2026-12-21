@@ -9,6 +9,7 @@ import threading
 from uuid import uuid4
 
 import pytest
+from anthropic_fake import KEY, MODEL, Transport, stream
 
 from navora.contracts.model import ProviderRecord, Usage
 from navora.contracts.state import Role
@@ -27,14 +28,48 @@ from navora.graph.models import (
     ProviderCancelled,
     ProviderFailure,
 )
+from navora.providers.anthropic_messages import AnthropicModelAdapter
 from navora.tools.contracts import TransientFailure
 
-ADAPTERS = [
-    pytest.param(
-        lambda transport: BamlModelAdapter(100_000, 1_000, offline_transport=transport),
-        id="baml",
+
+def anthropic_adapter(transport):
+    """The real adapter and SDK over an in-memory provider that answers as the scripted `transport` does."""
+
+    def answer(http):
+        body = json.loads(http.content)
+        messages = [{"role": "system", "content": body["system"]}, *body["messages"]]
+        out = transport(messages)
+        out = TransportReply(text=out) if isinstance(out, str) else out
+        usage = out.usage or Usage()
+        return stream(
+            out.text, input_tokens=usage.input_tokens, output_tokens=usage.output_tokens
+        )
+
+    return AnthropicModelAdapter(
+        MODEL,
+        api_key=KEY,
+        capacity=100_000,
+        output_reserve=1_000,
+        activated=transport is not None,
+        http_transport=Transport(answer),
     )
-]
+
+
+def baml(transport):
+    return BamlModelAdapter(100_000, 1_000, offline_transport=transport)
+
+
+BAML = pytest.param(baml, id="baml")
+ADAPTERS = [BAML, pytest.param(anthropic_adapter, id="anthropic")]
+# These script a failure object or read the transport's keywords: only a transport that is a Python callable can.
+CALLABLE_TRANSPORT = [BAML]
+
+
+def reported(make, usage):
+    """BAML passes the whole usage through; the Messages API has no cost field, so only its token counts compare."""
+    return usage if make is baml else (usage.input_tokens, usage.output_tokens)
+
+
 CALL = {"call_id": "call-1", "name": "not_a_tool", "arguments_json": '{"path": "/"}'}
 
 
@@ -73,7 +108,7 @@ def test_pc01_an_adapter_that_was_not_activated_refuses(make):
         make(None).complete(request())
 
 
-@pytest.mark.parametrize("make", ADAPTERS)
+@pytest.mark.parametrize("make", CALLABLE_TRANSPORT)
 @pytest.mark.parametrize(
     "failure",
     [TransientFailure("busy", retry_after=7), ConnectionError("unreachable")],
@@ -147,7 +182,9 @@ UNUSABLE = {
 @pytest.mark.parametrize("make", ADAPTERS)
 def test_pc06_a_usable_reply_carries_the_usage_the_transport_reported(make):
     transport, _ = scripted(TransportReply(text=reply(tool_calls=[CALL]), usage=USAGE))
-    assert make(transport).complete(request()).usage == USAGE
+    assert reported(make, make(transport).complete(request()).usage) == reported(
+        make, USAGE
+    )
 
 
 @pytest.mark.parametrize("make", ADAPTERS)
@@ -156,7 +193,7 @@ def test_pc06_an_unusable_reply_still_carries_its_usage(make, raw):
     transport, _ = scripted(TransportReply(text=raw, usage=USAGE))
     with pytest.raises(InvalidDecision) as caught:
         make(transport).complete(request())
-    assert caught.value.usage == USAGE
+    assert reported(make, caught.value.usage) == reported(make, USAGE)
 
 
 @pytest.mark.parametrize("make", ADAPTERS)
@@ -170,7 +207,7 @@ def test_pc06_a_transport_that_reports_nothing_yields_no_invented_usage(make):
     assert caught.value.usage == Usage()
 
 
-@pytest.mark.parametrize("make", ADAPTERS)
+@pytest.mark.parametrize("make", CALLABLE_TRANSPORT)
 @pytest.mark.parametrize(
     "failure",
     [
@@ -212,7 +249,7 @@ def test_pc08_a_call_with_no_time_left_sends_nothing_and_is_unbilled(make, secon
     assert caught.value.unbilled and sent == []
 
 
-@pytest.mark.parametrize("make", ADAPTERS)
+@pytest.mark.parametrize("make", CALLABLE_TRANSPORT)
 def test_pc08_the_transport_gets_the_callers_token_and_deadline(make):
     token, seen = CancelToken(), {}
 
@@ -224,7 +261,7 @@ def test_pc08_the_transport_gets_the_callers_token_and_deadline(make):
     assert seen["cancel"] is token and seen["seconds"] == 12.5
 
 
-@pytest.mark.parametrize("make", ADAPTERS)
+@pytest.mark.parametrize("make", CALLABLE_TRANSPORT)
 @pytest.mark.parametrize(
     "failure", [ProviderCancelled("stop"), DeadlineExceeded("late")]
 )
@@ -239,7 +276,7 @@ def test_pc08_a_stop_after_sending_is_ambiguous_and_propagates_unchanged(make, f
 # what blocks. This case proves the delivery: a transport that waits on `cancel.wait(seconds)` is released by the
 # caller's cancel, even with the adapter's default of no time limit. It cannot prove a real transport stops within
 # `seconds`: a SPEC-003.3 adapter must add its own blocking-transport case showing that for its client.
-@pytest.mark.parametrize("make", ADAPTERS)
+@pytest.mark.parametrize("make", CALLABLE_TRANSPORT)
 def test_pc08_a_cancel_reaches_a_transport_that_is_blocked_in_the_call(make):
     token, started, outcome = CancelToken(), threading.Event(), []
 
@@ -265,7 +302,7 @@ def test_pc08_a_cancel_reaches_a_transport_that_is_blocked_in_the_call(make):
     assert isinstance(stopped, ProviderCancelled) and not stopped.unbilled
 
 
-@pytest.mark.parametrize("make", ADAPTERS)
+@pytest.mark.parametrize("make", CALLABLE_TRANSPORT)
 def test_pc09_a_transport_supplied_record_is_attached_to_the_outcome(make):
     transport, _ = scripted(
         TransportReply(text=reply(tool_calls=[CALL]), provider=RECORD)
@@ -277,7 +314,7 @@ def test_pc09_a_transport_supplied_record_is_attached_to_the_outcome(make):
     assert caught.value.provider == RECORD
 
 
-@pytest.mark.parametrize("make", ADAPTERS)
+@pytest.mark.parametrize("make", CALLABLE_TRANSPORT)
 def test_pc09_an_adapter_that_does_not_know_its_model_records_no_provider(make):
     transport, _ = scripted(reply(tool_calls=[CALL]))
     assert make(transport).complete(request()).provider is None

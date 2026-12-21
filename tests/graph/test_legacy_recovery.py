@@ -110,11 +110,30 @@ def test_rebuilding_rewrites_only_derived_state_and_is_repeatable(old):
     assert stored(old) == after
 
 
-def test_ps11_legacy_saver_needs_explicit_adoption_and_keeps_its_original_bytes(old):
+@pytest.mark.parametrize(
+    "legacy_channels",
+    [{}, {"note": "curl ?access_token=abc123"}, {"next_page_token": None}],
+)
+def test_ps11_legacy_saver_needs_explicit_adoption_and_keeps_its_original_bytes(
+    old, legacy_channels
+):
     runtime = old.runtime
     ledger = runtime.ledger
     run_id = RUNS["awaiting_approval"]
     rebuild_projections(ledger)
+    if legacy_channels:
+        saver = runtime.checkpointer
+        found = saver.get_tuple(runtime._config(run_id))
+        found.checkpoint["channel_values"].update(legacy_channels)
+        if "note" in legacy_channels:
+            with pytest.raises(IntegrityFailure, match="contains sensitive state"):
+                saver._snapshot(run_id, found.checkpoint, found.metadata)
+        serialization, raw = saver.serde.dumps_typed(found.checkpoint)
+        with sqlite3.connect(ledger.path) as db:
+            db.execute(
+                "UPDATE checkpoints SET type=?, checkpoint=? WHERE checkpoint_id=?",
+                (serialization, raw, found.checkpoint["id"]),
+            )
     with sqlite3.connect(ledger.path) as db:
         original = db.execute(
             "SELECT * FROM checkpoints WHERE thread_id=? ORDER BY checkpoint_id",
