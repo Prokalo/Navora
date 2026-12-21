@@ -512,12 +512,12 @@ def two_runs(tmp_path, monkeypatch, deadline):
 
 @pytest.fixture(params=["isolated", "thread"])
 def stuck_call(request, sandbox, tmp_path):
-    """(kind, model deadline, adapter, release) of a stuck model call: killable in a child, or an unkillable thread."""
+    """(kind, adapter, scratch, release) of a stuck model call: killable in a child, or an unkillable thread."""
     if request.param == "isolated":
         model, scratch = isolated(sandbox, tmp_path, SLEEP, name="stuck")
-        return request.param, 4, model, scratch, lambda: None
+        return request.param, model, scratch, lambda: None
     model = Stuck()
-    return request.param, 1.5, model, None, model.gate.set
+    return request.param, model, None, model.gate.set
 
 
 def check_the_stuck_run(kind, outcome, ledger, scratch, model):
@@ -536,34 +536,48 @@ def check_the_stuck_run(kind, outcome, ledger, scratch, model):
         )  # nothing could stop the thread
 
 
-def test_s10_recovery_runs_one_run_at_a_time_so_a_stuck_call_delays_the_next_run_by_its_bound(
+def test_s10_recovery_drives_a_healthy_run_to_its_approval_while_another_run_is_stuck(
     stuck_call, tmp_path, monkeypatch
 ):
-    kind, deadline, stuck, scratch, release = stuck_call
-    factory, victim, healthy = two_runs(tmp_path, monkeypatch, deadline)
+    kind, stuck, scratch, release = stuck_call
+    # 20 s leaves a loaded machine room to finish the healthy run before the stuck call's limit.
+    factory, victim, healthy = two_runs(tmp_path, monkeypatch, 20)
+    ledger = factory.runtime.ledger
     model = Routed(factory.runtime.model, stuck, victim)
     factory.runtime.model = model
+    outcomes = []
+    # the victim is first in recovery order, so a sequential recover() would reach the healthy run only after it
+    recovery = threading.Thread(
+        target=lambda: outcomes.extend(factory.runtime.recover()), daemon=True
+    )
     try:
-        outcomes = factory.runtime.recover()
+        recovery.start()
+        assert victim in wait_for(model.began, victim)
+        end = time.monotonic() + 60
+        while ledger.state(healthy).run.status != Status.WAITING:
+            assert time.monotonic() < end, "the healthy run never reached its approval"
+            time.sleep(0.02)
+        # the victim's call is still running: recovery has not given it up yet
+        assert recovery.is_alive()
+        assert ledger.state(victim).run.status != Status.PAUSED
+        assert not [e for e in ledger.events(victim) if e.type == "model.settled"]
+        recovery.join(60)  # the 20 s deadline plus the kill or the grace
+        assert not recovery.is_alive()
         assert [o.run_id for o in outcomes] == [victim, healthy]
-        check_the_stuck_run(kind, outcomes[0], factory.runtime.ledger, scratch, stuck)
-        # the healthy run is not harmed: it reaches its approval
+        check_the_stuck_run(kind, outcomes[0], ledger, scratch, stuck)
         assert (outcomes[1].status, outcomes[1].pending.type) == (
             Status.WAITING,
             "APPROVAL",
         )
-        # the recorded limitation: recover() is sequential, so the healthy run started only after the stuck
-        # one was given up (bounded by the model deadline plus the kill or the grace, never unbounded)
-        delay = model.began[healthy] - model.began[victim]
-        assert deadline <= delay < deadline + 10
     finally:
         release()
+        recovery.join(60)
 
 
 def test_s10_two_executors_on_one_ledger_progress_independently_while_a_call_is_stuck(
     stuck_call, tmp_path, monkeypatch
 ):
-    kind, _deadline, stuck, scratch, release = stuck_call
+    kind, stuck, scratch, release = stuck_call
     # The healthy run must finish while the stuck call is still inside its limit, however slow the machine.
     factory, victim, healthy = two_runs(tmp_path, monkeypatch, 20)
     first, second = (
