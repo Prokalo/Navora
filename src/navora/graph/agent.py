@@ -17,6 +17,7 @@ from uuid import UUID
 
 from langgraph._internal._constants import CONFIG_KEY_DURABILITY
 from langgraph.graph import END, START, StateGraph
+from langsmith import tracing_context
 from pydantic import ValidationError
 
 from navora.backoff import Randomness
@@ -518,6 +519,8 @@ class AgentGraph:
             current_attempt_id=attempts[-1].attempt_id if attempts else None,
         )
 
+    # Runtime does the same: a direct caller of this graph must not live-trace task content either.
+    @tracing_context(enabled=False)
     def _invoke(
         self,
         channels: dict,

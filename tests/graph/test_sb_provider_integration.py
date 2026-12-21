@@ -19,6 +19,8 @@ import pytest
 import sb_anthropic
 from anthropic_fake import MODEL
 from helpers import archived_event
+from langchain_core.tracers.langchain import wait_for_all_tracers
+from langsmith.utils import get_env_var, tracing_is_enabled
 from test_int_agent_retry import Crash
 from test_mr_cancellation import timed
 from test_mr_dispatch import PRICE, crash_once, reservations, settlements
@@ -193,7 +195,7 @@ def test_a_completed_run_with_a_tool_call_persists_the_providers_record_usage_an
 
 
 def test_a_hostile_environment_reaches_no_child_and_no_sink_and_the_credential_reaches_no_record(
-    sandbox, rig, sink, tmp_path, monkeypatch, caplog, capsys  # noqa: F811
+    sandbox, rig, sink, tmp_path, monkeypatch, caplog, capsys, request  # noqa: F811
 ):
     url = f"http://127.0.0.1:{sink.server_port}"
     hostile = {
@@ -216,6 +218,9 @@ def test_a_hostile_environment_reaches_no_child_and_no_sink_and_the_credential_r
     # Positive controls: the hostile settings are really set, the sink really records a request, and this
     # environment would refuse the adapter in this very process.
     assert all(os.environ[name] == value for name, value in hostile.items())
+    get_env_var.cache_clear()  # LangSmith caches its settings: an earlier test must not hide these
+    request.addfinalizer(get_env_var.cache_clear)
+    assert tracing_is_enabled()
     reach(sink, "/control")
     assert sink.seen == ["/control"]
     with pytest.raises(ValueError):
@@ -229,6 +234,7 @@ def test_a_hostile_environment_reaches_no_child_and_no_sink_and_the_credential_r
     assert (
         result.status == Status.COMPLETED
     )  # the child's adapter started: its environment was clean
+    wait_for_all_tracers()
     assert sink.seen == ["/control"]  # no trace sink, endpoint or proxy was called
     assert not (tmp_path / "baml-trace").exists()
     names = json.loads((scratch / "env.json").read_text())
