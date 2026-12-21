@@ -235,6 +235,7 @@ CALLERS = {
         AgentGraph._complete.report>_record_signals AgentGraph._config_problem>record
         AgentGraph._context>record AgentGraph._context.record>record
         AgentGraph._correct>_record_invocation_fact AgentGraph._finish>record
+        AgentGraph._observed>_record_model_termination
         AgentGraph._model>_record_model_outcome AgentGraph._model>record
         AgentGraph._record_signals>_record_watchdog
         AgentGraph._report>_record_signals AgentGraph._report>_record_watchdog

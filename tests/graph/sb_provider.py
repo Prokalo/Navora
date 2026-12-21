@@ -55,6 +55,17 @@ def make(log, script):
     return Fake(log, script)
 
 
+class Counting(Fake):
+    """The same provider with the optional non-billed count (the child refuses a declared count it does not have)."""
+
+    def count_input(self, request, *, cancel, seconds):
+        return 7
+
+
+def make_counting(log, script):
+    return Counting(log, script)
+
+
 class MockChild(MockModel):
     """The offline mock's role outputs without a ledger: the child only ever sees the root specification."""
 

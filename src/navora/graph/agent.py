@@ -7,6 +7,7 @@ is in the ledger, so re-running it reproduces the same path without new calls.
 """
 
 import json
+import logging
 import time
 from collections.abc import Callable, Mapping
 from functools import partial
@@ -71,7 +72,7 @@ from navora.graph.models import (
     Usage,
     problems,
 )
-from navora.graph.supervised import Context, Outcome, run_supervised
+from navora.graph.supervised import Context, Outcome, Supervised, run_supervised
 from navora.graph.timing import durable_watchdog
 from navora.identifiers import derive
 from navora.ledger.locks import RunLocked, execution_lock
@@ -87,6 +88,7 @@ from navora.ledger.store import (
     plain,
 )
 from navora.policy import Policy, Timeout
+from navora.sandbox.process import Termination
 from navora.tools.contracts import AGENT_SCOPES, Actor, ToolContext, TransientFailure
 from navora.tools.engine import ToolEngine, hold
 from navora.tools.retrieval import redact_tool_output
@@ -100,6 +102,7 @@ from navora.watchdog import (
     model_dispatch_timeout,
 )
 
+logger = logging.getLogger(__name__)
 INSTRUCTIONS = {
     Role.ORCHESTRATOR: "Assess complexity, risk and dependencies of the specification.",
     Role.RESEARCHER: "Investigate the questions and cite evidence for every finding.",
@@ -995,12 +998,20 @@ class AgentGraph:
             return None
         return self.policy.factory.prices.get(price_key(provider, name))
 
-    def _counted(self, count, call: ModelRequest, token, watchdog) -> int:
+    def _counted(
+        self, count, call: ModelRequest, token, watchdog, unconfirmed: list[Termination]
+    ) -> int:
         """Validate the adapter's non-billed input count."""
         try:
             tokens = count(call, cancel=token, seconds=remaining_seconds(watchdog))
         except InvalidDecision as invalid:  # a count is not a decision
             raise _Contract from invalid
+        except Exception as error:
+            termination = getattr(error, "termination", None)
+            # No reservation exists to record a count on, but the execution is still held.
+            if isinstance(termination, Termination) and not termination.confirmed_gone:
+                unconfirmed.append(termination)
+            raise
         if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
             raise _Contract
         if tokens == 0 and not self.model.mock:  # a real request always has input
@@ -1113,7 +1124,15 @@ class AgentGraph:
         control = self.engine.control_for(identity.run_id)
         for operation_id, lost in dispatches:
             child = f"{key}:{operation_id}:{lost.dispatch}"
-            held = control.blocked(child)
+            stop = self.ledger.find(
+                identity.run_id,
+                "model.termination_observed",
+                f"{operation_id}:{lost.dispatch}",
+            )
+            # An unconfirmed kill holds the dispatch across a restart too: its child may still be running.
+            held = control.blocked(child) or (
+                stop is not None and not stop.data["confirmed_gone"]
+            )
             if held and not control.quarantined(key):
                 parent = self.engine._dispatch_scope(
                     control, identity.run_id, identity.spec_id, identity.execution_id
@@ -1407,6 +1426,41 @@ class AgentGraph:
             items.append(item)
         return call.model_copy(update={"context": tuple(items)})
 
+    def _observed(
+        self,
+        call: Callable[[], ModelResponse],
+        *,
+        run_id: UUID,
+        execution_id: UUID,
+        operation_id: UUID,
+        dispatch: int,
+        unconfirmed: list[Termination],
+    ) -> ModelResponse:
+        """Record the child's termination in the worker, before the outcome leaves it (SPEC-003.4 S09).
+
+        It settles, retries and releases nothing: a human release only requires it. A failed write fails the call closed.
+        """
+        try:
+            outcome: ModelResponse | Exception = call()
+        except Exception as error:  # noqa: BLE001
+            outcome = error
+        termination = getattr(outcome, "termination", None)
+        if isinstance(termination, Termination):
+            # Before the write: a write that fails still holds the execution.
+            if not termination.confirmed_gone:
+                unconfirmed.append(termination)
+            self.ledger._record_model_termination(
+                run_id,
+                execution_id=execution_id,
+                operation_id=operation_id,
+                dispatch=dispatch,
+                reason=termination.reason,
+                confirmed_gone=termination.confirmed_gone,
+            )
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
     def _complete(
         self, call: ModelRequest, state: AgentState, operation_id: UUID, requested: bool
     ) -> tuple[ModelResponse | None, ExecutionError | None]:
@@ -1539,6 +1593,27 @@ class AgentGraph:
             )
             scope = f"{parent}:{operation_id}:{failures + 1}"
 
+            # Set by the worker before its outcome leaves it; a kill it did not confirm holds the execution (SPEC-003.4).
+            unconfirmed: list[Termination] = []
+
+            def supervise(fn, *, unconfirmed=unconfirmed, **options):
+                """run_supervised, where an unconfirmed kill quarantines whatever the worker or supervisor reported."""
+                try:
+                    result = run_supervised(fn, **options)
+                except Exception as dropped:
+                    if not unconfirmed:
+                        raise
+                    logger.warning(
+                        "Unconfirmed kill holds the execution; dropped %s",
+                        type(dropped).__name__,
+                    )
+                else:
+                    if not unconfirmed:
+                        return result
+                return Supervised(
+                    Outcome.QUARANTINED, None, (), False, "", "unconfirmed kill", True
+                )
+
             def report(signals):
                 self._record_signals(
                     state, signals, f"{parent}:{state['steps'] + 1}:retry"
@@ -1550,6 +1625,8 @@ class AgentGraph:
                 dispatch_call: ModelRequest,
                 scope=scope,
                 watchdog=watchdog,
+                dispatch=failures + 1,
+                unconfirmed=unconfirmed,
             ):
                 with ctx.guard():
                     signals = agent.poll(admission=True)
@@ -1586,16 +1663,19 @@ class AgentGraph:
                                 )
                             ctx.enter()
                 # The call may use what is left of its own watchdog, which the invocation's already bounds.
-                return (
-                    ModelResponse.model_validate(
-                        self.model.complete(
-                            dispatch_call,
-                            cancel=ctx.token,
-                            seconds=remaining_seconds(watchdog),
-                        )
+                outcome = self._observed(
+                    lambda: self.model.complete(
+                        dispatch_call,
+                        cancel=ctx.token,
+                        seconds=remaining_seconds(watchdog),
                     ),
-                    None,
+                    run_id=identity.run_id,
+                    execution_id=identity.execution_id,
+                    operation_id=operation_id,
+                    dispatch=dispatch,
+                    unconfirmed=unconfirmed,
                 )
+                return ModelResponse.model_validate(outcome), None
 
             held: list[Reservation] = []  # empty until the dispatch is reserved
 
@@ -1630,12 +1710,15 @@ class AgentGraph:
                         return contain(failures + 1)
 
                     def count_input(
-                        ctx: Context, dispatch_call=dispatch_call, watchdog=watchdog
+                        ctx: Context,
+                        dispatch_call=dispatch_call,
+                        watchdog=watchdog,
+                        unconfirmed=unconfirmed,
                     ):
                         dispatch_call = self._authorized_model_context(dispatch_call)
                         ctx.enter()
                         tokens = self._counted(
-                            count, dispatch_call, ctx.token, watchdog
+                            count, dispatch_call, ctx.token, watchdog, unconfirmed
                         )
                         if ctx.token.cancelled:
                             return dispatch_call, tokens
@@ -1645,11 +1728,11 @@ class AgentGraph:
                             dispatch_call = refreshed
                             ctx.enter()
                             tokens = self._counted(
-                                count, dispatch_call, ctx.token, watchdog
+                                count, dispatch_call, ctx.token, watchdog, unconfirmed
                             )
                         return dispatch_call, tokens
 
-                    count_result = run_supervised(
+                    count_result = supervise(
                         count_input,
                         control=control,
                         scope=count_scope,
@@ -1675,7 +1758,7 @@ class AgentGraph:
                 if isinstance(taken, ExecutionError):
                     return None, taken  # refused: nothing is sent
                 held.append(taken)
-                done = run_supervised(
+                done = supervise(
                     partial(work, dispatch_call=dispatch_call),
                     control=control,
                     scope=scope,

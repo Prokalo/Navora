@@ -6,6 +6,7 @@ the Seatbelt sandbox where the host has one, plain otherwise: see the `sandbox` 
 The provider's invocations are counted by its own log in the child's scratch directory.
 """
 
+import dataclasses
 import json
 import os
 import re
@@ -26,26 +27,37 @@ from test_int_agent_retry import Crash, Rig
 from test_mr_cancellation import timed
 from test_mr_dispatch import crash_once, reservations, settlements, tokens, totals
 
+from navora.contracts.budgets import counter_key
 from navora.contracts.execution import BudgetKind
 from navora.contracts.identity import ProjectIdentity, RunIdentity, SpecIdentity
-from navora.contracts.model import ChargeBasis, DispatchOutcome, Usage
+from navora.contracts.model import (
+    ChargeBasis,
+    DispatchOutcome,
+    Reservation,
+    Settlement,
+    Usage,
+)
 from navora.contracts.state import (
     AcceptanceCriterion,
+    Action,
     ErrorCategory,
     Requirement,
     Status,
 )
+from navora.graph import agent as graph_agent
 from navora.graph.agent import AgentGraph
 from navora.graph.mocks import MockModel
 from navora.graph.models import ModelResponse
+from navora.graph.supervised import Outcome
 from navora.ledger.locks import RunLocked, run_lock
+from navora.ledger.store import PersistenceFailure
 from navora.policy import Policy
-from navora.sandbox import REQUIRED, backend
+from navora.sandbox import REQUIRED, backend, process
 from navora.sandbox.admission import _mint as issue
 from navora.sandbox.backend import SandboxUnavailable, probe
 from navora.sandbox.model import IsolatedModelAdapter
 from navora.tools.contracts import ToolRegistry
-from navora.tools.engine import ToolEngine
+from navora.tools.engine import ToolEngine, clear_controls
 from navora.tools.retrieval import retrieval_tools
 
 try:
@@ -111,16 +123,17 @@ def scratch_for(tmp_path, name):
     return scratch
 
 
-def isolated(sandbox, tmp_path, *script, name="child"):
+def isolated(sandbox, tmp_path, *script, name="child", counts=False):
     """An isolated model adapter over sb_provider.Fake; returns (spy, scratch)."""
     scratch = scratch_for(tmp_path, name)
     adapter = IsolatedModelAdapter(
         sandbox,
-        "sb_provider:make",
+        "sb_provider:make_counting" if counts else "sb_provider:make",
         capacity=sb_provider.Fake.capacity,
         output_reserve=sb_provider.Fake.output_reserve,
         provider="acme",
         model_name="m1",
+        counts_input=counts,
         kwargs={"log": "calls.log", "script": list(script)},
         scratch=str(scratch),
         env={"PYTHONPATH": str(scratch)},
@@ -195,6 +208,30 @@ def entered(scratch, timeout=30):
         time.sleep(0.02)
 
 
+def quarantines(ledger, run_id, scope):
+    return [
+        e
+        for e in ledger.events(run_id)
+        if e.type == "control.quarantined" and e.data.get("scope") == scope
+    ]
+
+
+def await_termination(ledger, run_id, key, timeout=30):
+    """The worker records its evidence after the supervisor may have returned: wait for that record."""
+    end = time.monotonic() + timeout
+    while (event := ledger.find(run_id, "model.termination_observed", key)) is None:
+        assert time.monotonic() < end, "no termination was recorded"
+        time.sleep(0.02)
+    return event
+
+
+def wait_until(condition, timeout=30):
+    end = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < end, "the condition never held"
+        time.sleep(0.02)
+
+
 def test_s09_a_noncooperative_call_is_killed_at_the_deadline_charged_and_sent_once(
     rig, sandbox, tmp_path
 ):
@@ -233,6 +270,20 @@ def test_s09_a_noncooperative_call_is_killed_at_the_deadline_charged_and_sent_on
     assert not engine.control_for(rig.run_id).quarantined(
         str(rig.identity.execution_id)
     )  # the child was stopped, so nothing is left running to quarantine
+    evidence = await_termination(rig.ledger, rig.run_id, f"{rig.operation}:1")
+    assert evidence.data == {
+        "dispatch": 1,
+        "reason": "deadline",
+        "confirmed_gone": True,
+    }
+    reserved = rig.ledger.find(rig.run_id, "model.reserved", f"{rig.operation}:1")
+    assert (evidence.causation_id, evidence.operation_id) == (
+        reserved.event_id,
+        rig.operation,
+    )
+    assert [e.key for e in rig.events("model.termination_observed")] == [
+        f"{rig.operation}:1"
+    ]
 
 
 def test_s09_cancelling_a_noncooperative_call_kills_it_and_keeps_the_reservation(
@@ -268,10 +319,16 @@ def test_s09_cancelling_a_noncooperative_call_kills_it_and_keeps_the_reservation
     assert not engine.control_for(rig.run_id).quarantined(
         str(rig.identity.execution_id)
     )
+    evidence = await_termination(rig.ledger, rig.run_id, f"{rig.operation}:1")
+    assert evidence.data == {
+        "dispatch": 1,
+        "reason": "cancelled",
+        "confirmed_gone": True,
+    }
 
 
 def test_s09_a_control_grace_shorter_than_the_kill_path_quarantines_a_call_that_is_still_killed(
-    rig, sandbox, tmp_path
+    rig, sandbox, tmp_path, monkeypatch
 ):
     # Recorded limitation: the supervisor gives a cancelled worker `cancellation_grace_seconds`, while the isolated
     # adapter needs up to CANCEL_GRACE + KILL_GRACE (about 2.5 s) to kill the child; a shorter grace quarantines
@@ -284,6 +341,15 @@ def test_s09_a_control_grace_shorter_than_the_kill_path_quarantines_a_call_that_
 
     canceller = threading.Thread(target=cancel_once_inside)
     canceller.start()
+    scope = f"{rig.identity.execution_id}:{rig.operation}:1"
+    real_reap = process._reap
+
+    def reap_after_containment(proc, reason):
+        # The kill is confirmed only after the supervisor has quarantined and recorded it.
+        wait_until(lambda: quarantines(rig.ledger, rig.run_id, scope))
+        return real_reap(proc, reason)
+
+    monkeypatch.setattr(process, "_reap", reap_after_containment)
     result, engine = drive(rig, model, policy(model=30, grace=0.05))
     canceller.join(30)
 
@@ -299,6 +365,14 @@ def test_s09_a_control_grace_shorter_than_the_kill_path_quarantines_a_call_that_
         DispatchOutcome.FAILED,
         ChargeBasis.RESERVED,
     )
+    evidence = await_termination(rig.ledger, rig.run_id, f"{rig.operation}:1")
+    assert evidence.data == {
+        "dispatch": 1,
+        "reason": "cancelled",
+        "confirmed_gone": True,
+    }
+    (contained,) = quarantines(rig.ledger, rig.run_id, scope)
+    assert contained.sequence < evidence.sequence
 
 
 def test_s09_a_restart_never_resends_the_killed_dispatch_it_abandons_it_and_retries_once(
@@ -604,6 +678,40 @@ def test_s10_two_executors_on_one_ledger_progress_independently_while_a_call_is_
         release()
 
 
+def observed(ledger, run_id):
+    """model.termination_observed rows: only an isolated run records them (SPEC-003.4 S09)."""
+    return [
+        (e.key, e.data)
+        for e in ledger.events(run_id)
+        if e.type == "model.termination_observed"
+    ]
+
+
+def shape_without_termination(ledger, run_id):
+    """shape_of minus the one event type that only an isolated run records; the callers assert it explicitly.
+
+    A checkpoint's cursor is the ledger head, so each cursor is shifted down by the evidence committed before it.
+    """
+    events = ledger.events(run_id)
+    started = next(i for i, e in enumerate(events) if e.type == "agent.started")
+    evidence = [e.sequence for e in events if e.type == "model.termination_observed"]
+    rows = []
+    for e in events[started:]:
+        if e.type in NOISE or e.type == "model.termination_observed":
+            continue
+        data = dict(e.data)
+        for key, value in data.items():
+            if key.endswith("cursor") and type(value) is int:
+                data[key] = value - sum(1 for seq in evidence if seq <= value)
+        rows.append(
+            (
+                e.type,
+                OPAQUE.sub("*", json.dumps(strip(data), sort_keys=True, default=str)),
+            )
+        )
+    return rows
+
+
 def wait_for(table, key, timeout=30):
     end = time.monotonic() + timeout
     while key not in table:
@@ -677,7 +785,19 @@ def test_s14_an_isolated_run_has_the_same_ledger_as_an_in_process_run_of_the_sam
         == len((tmp_path / "inline.log").read_text().splitlines())
         == 4
     )
-    assert shape(other) == shape(rig)
+    assert shape_without_termination(other.ledger, other.run_id) == shape(rig)
+    assert observed(rig.ledger, rig.run_id) == []  # no child, no evidence
+    reserved = [e.key for e in other.events("model.reserved")]
+    assert [key for key, _ in observed(other.ledger, other.run_id)] == reserved
+    assert len(reserved) == len(calls(scratch)) == 4
+    assert [d for _, d in observed(other.ledger, other.run_id)] == [
+        {
+            "dispatch": int(key.rsplit(":", 1)[1]),
+            "reason": "completed",
+            "confirmed_gone": True,
+        }
+        for key in reserved
+    ]
     kinds = [kind for kind, _ in shape(rig)]
     for needed in (
         "retry.decided",
@@ -726,7 +846,14 @@ def test_s14_a_restart_after_a_crash_is_the_same_in_process_and_isolated(
         == len((tmp_path / "inline.log").read_text().splitlines())
         == 2
     )
-    assert shape(other) == shape(rig)
+    assert shape_without_termination(other.ledger, other.run_id) == shape(rig)
+    op = (
+        other.operation
+    )  # the crashed dispatch was observed too: its child was already gone
+    assert [(k, d["dispatch"]) for k, d in observed(other.ledger, other.run_id)] == [
+        (f"{op}:1", 1),
+        (f"{op}:2", 2),
+    ]
     assert [s.outcome for s in settlements(other)] == [
         DispatchOutcome.ABANDONED,
         DispatchOutcome.RESPONDED,
@@ -754,9 +881,17 @@ def test_s14_a_full_offline_run_with_approval_through_isolated_children_matches_
     assert (
         len(model.requests) == len(inline.world.invocations) == 3
     )  # orchestrator, builder, reviewer
-    assert shape_of(child.runtime.ledger, actual.run_id) == shape_of(
+    assert shape_without_termination(child.runtime.ledger, actual.run_id) == shape_of(
         inline.runtime.ledger, expected.run_id
     )
+    terminations = observed(child.runtime.ledger, actual.run_id)
+    assert (
+        len(terminations) == len(model.requests) == 3
+    )  # one per dispatch, all confirmed
+    assert all(
+        d["reason"] == "completed" and d["confirmed_gone"] for _, d in terminations
+    )
+    assert observed(inline.runtime.ledger, expected.run_id) == []
     assert (
         len(child.events(actual, "human.consumed"))
         == len(inline.events(expected, "human.consumed"))
@@ -772,3 +907,440 @@ def test_s14_a_full_offline_run_with_approval_through_isolated_children_matches_
     assert {e.type for e in again.ledger.events(actual.run_id)[before:]} <= {
         "reconciliation.completed"
     }
+
+
+class FirstCallStuck:
+    """The run's first model call goes to the stuck child; every later call goes to the offline mock."""
+
+    def __init__(self, offline, stuck):
+        self.offline, self.stuck, self.sent = offline, stuck, 0
+
+    def __getattr__(self, name):
+        return getattr(self.offline, name)
+
+    def complete(self, request, **kw):
+        self.sent += 1
+        return (self.stuck if self.sent == 1 else self.offline).complete(request, **kw)
+
+
+def stuck_factory(tmp_path, monkeypatch, stuck):
+    """A factory whose first model call is a stuck isolated child, killed at an 8 s deadline."""
+    data = offline.policy().model_dump()
+    data["factory"]["retries"]["runtime"] = 1
+    data["factory"]["execution_control"] = {"cancellation_grace_seconds": 0.3}
+    data["tools"]["timeouts"]["model_inference"] = {
+        "inactivity_seconds": 8,
+        "absolute_seconds": 8,
+    }
+    pol = Policy.model_validate(data)
+    monkeypatch.setattr(offline, "policy", lambda: pol)
+    factory = Factory(tmp_path)
+    router = FirstCallStuck(factory.runtime.model, stuck)
+    factory.runtime.model = router
+    return factory, router
+
+
+@pytest.mark.parametrize("confirmed", [True, False], ids=["confirmed", "unconfirmed"])
+def test_a_stuck_isolated_call_is_released_only_when_its_kill_is_confirmed_and_recorded(
+    sandbox, tmp_path, monkeypatch, confirmed
+):
+    stuck, scratch = isolated(sandbox, tmp_path, SLEEP, name="stuck")
+    factory, router = stuck_factory(tmp_path, monkeypatch, stuck)
+    ledger = factory.runtime.ledger
+    proceed = (
+        threading.Event()
+    )  # the kill waits until the supervisor is dead and the run resumed
+    real_reap = process._reap
+
+    def reap_after_containment(proc, reason):
+        wait_until(
+            lambda: proceed.is_set()
+            and any(
+                e.type == "control.quarantined"
+                for run in ledger.run_ids()
+                for e in ledger.events(run)
+            )
+        )
+        result = real_reap(proc, reason)
+        return (
+            result if confirmed else dataclasses.replace(result, confirmed_gone=False)
+        )
+
+    monkeypatch.setattr(process, "_reap", reap_after_containment)
+    crash_once(
+        monkeypatch,
+        factory.runtime,
+        "_record_control",
+        after=True,
+        when=lambda _, kind, __, data: kind == "control.quarantined",
+    )
+    with pytest.raises(Crash):
+        factory.start()  # the supervisor dies right after the quarantine is committed
+    (run_id,) = ledger.run_ids()
+    runtime = factory.restart()
+    paused = runtime.resume(run_id)
+    assert (paused.status, paused.pending.type) == (Status.PAUSED, "QUARANTINE_RELEASE")
+    (settled,) = factory.events(paused, "model.settled")
+    assert settled.data["settlement"]["outcome"] == DispatchOutcome.ABANDONED
+    (reserved,) = factory.events(paused, "model.reserved")
+    proceed.set()
+    evidence = await_termination(runtime.ledger, run_id, reserved.key)
+    assert evidence.data == {
+        "dispatch": 1,
+        "reason": "deadline",
+        "confirmed_gone": confirmed,
+    }
+    assert evidence.causation_id == reserved.event_id
+    contained = next(
+        e for e in runtime.ledger.events(run_id) if e.type == "control.quarantined"
+    )
+    assert contained.sequence < evidence.sequence  # the kill came after the containment
+
+    if not confirmed:
+        again = factory.reply(paused, Action.RELEASE_QUARANTINE)
+        assert (
+            again.status == Status.PAUSED
+            and again.pending.decision_id != paused.pending.decision_id
+        )
+        assert not factory.events(paused, "control.released") and router.sent == 1
+        assert factory.reply(again, Action.CANCEL).status == Status.CANCELLED
+        assert len(calls(scratch)) == 1
+        return
+    done = factory.reply(paused, Action.RELEASE_QUARANTINE)
+    assert (done.status, done.pending.type) == (Status.WAITING, "APPROVAL")
+    assert len(factory.events(done, "control.released")) == 1
+    op = (
+        reserved.operation_id
+    )  # the run has other model calls; only this operation is checked here
+
+    def ours(events):
+        return [e for e in events if e.operation_id == op]
+
+    assert [e.key for e in ours(factory.events(done, "model.reserved"))] == [
+        f"{op}:1",
+        f"{op}:2",
+    ]
+    settlements_now = ours(factory.events(done, "model.settled"))
+    assert [e.data["settlement"]["outcome"] for e in settlements_now] == [
+        DispatchOutcome.ABANDONED,
+        DispatchOutcome.RESPONDED,
+    ]
+    first = Settlement.model_validate(settlements_now[0].data["settlement"])
+    assert (
+        first.usage
+        == Reservation.model_validate(reserved.data["reservation"]).worst_case
+    )
+    assert (
+        runtime.ledger.state(run_id).retry_counters[counter_key(BudgetKind.RUNTIME, op)]
+        == 1
+    )
+    assert (
+        len(calls(scratch)) == 1
+    )  # the stuck provider was called once; the retry went to the mock
+    assert runtime.ledger.replay(run_id) == runtime.ledger.state(run_id)
+
+
+def unconfirmed_kill(monkeypatch):
+    """The real kill, reported as unconfirmed: the child is really killed, only the report is altered."""
+    real_reap = process._reap
+
+    def reap(proc, reason):
+        return dataclasses.replace(real_reap(proc, reason), confirmed_gone=False)
+
+    monkeypatch.setattr(process, "_reap", reap)
+
+
+def fail_once(monkeypatch, ledger, name, error):
+    """The first call of a ledger method raises `error`; later calls go through."""
+    original = getattr(ledger, name)
+    fired = []
+
+    def failing(*args, **kwargs):
+        if fired:
+            return original(*args, **kwargs)
+        fired.append(True)
+        raise error
+
+    monkeypatch.setattr(ledger, name, failing)
+
+
+@pytest.mark.parametrize(
+    ("cause", "model", "reason"),
+    [("deadline", 3, "deadline"), ("cancel", 30, "cancelled")],
+)
+def test_an_unconfirmed_kill_holds_the_execution_and_a_restart_sends_nothing(
+    rig, sandbox, tmp_path, monkeypatch, cause, model, reason
+):
+    # Runtime retries are allowed, so a wrong retry would be visible as a second call.
+    pol = policy(model=model, runtime=1, grace=30)
+    spy, scratch = isolated(sandbox, tmp_path, SLEEP, RESPOND)
+    unconfirmed_kill(monkeypatch)
+
+    def cancel_once_inside():
+        entered(scratch)
+        rig.cancel()
+
+    canceller = threading.Thread(target=cancel_once_inside)
+    if cause == "cancel":
+        canceller.start()
+    result, engine = drive(rig, spy, pol)
+    if cause == "cancel":
+        canceller.join(30)
+
+    assert result.error.code == "quarantined"
+    ((pid, _),) = calls(scratch)  # one call reached the provider
+    assert gone(pid)  # and the child really is gone
+    (failure,) = spy.failures
+    assert failure.termination.confirmed_gone is False
+    (reserved,) = reservations(rig)
+    (settled,) = settlements(rig)
+    assert (settled.outcome, settled.basis) == (
+        DispatchOutcome.FAILED,
+        ChargeBasis.RESERVED,
+    )
+    assert settled.usage == reserved.worst_case
+    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 0
+    assert engine.control_for(rig.run_id).quarantined(str(rig.identity.execution_id))
+    evidence = await_termination(rig.ledger, rig.run_id, f"{rig.operation}:1")
+    assert evidence.data == {"dispatch": 1, "reason": reason, "confirmed_gone": False}
+
+    clear_controls()  # a restart: a new process, a new graph and engine on the same ledger
+    drive(rig, spy, pol)
+    assert len(calls(scratch)) == 1 and len(spy.requests) == 1
+    assert len(reservations(rig)) == 1 and len(settlements(rig)) == 1
+    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 0
+
+
+def test_an_unconfirmed_kill_the_supervisor_saw_time_out_first_still_holds_the_execution(
+    rig, sandbox, tmp_path, monkeypatch
+):
+    pol = policy(model=3, runtime=1, grace=30)
+    spy, scratch = isolated(sandbox, tmp_path, SLEEP, RESPOND)
+    real_reap = process._reap
+
+    def reap_after_the_interrupt(proc, reason):
+        # The worker reports only once the supervisor has requested its interrupt, so the supervisor's result is dropped.
+        wait_until(
+            lambda: any(
+                e.type == "control.requested" and e.data.get("action") == "interrupt"
+                for e in rig.ledger.events(rig.run_id)
+            )
+        )
+        return dataclasses.replace(real_reap(proc, reason), confirmed_gone=False)
+
+    monkeypatch.setattr(process, "_reap", reap_after_the_interrupt)
+    supervised = []
+    real_run = graph_agent.run_supervised
+
+    def record(*args, **kwargs):
+        done = real_run(*args, **kwargs)
+        supervised.append(done.outcome)
+        return done
+
+    monkeypatch.setattr(graph_agent, "run_supervised", record)
+    result, engine = drive(rig, spy, pol)
+
+    assert (
+        Outcome.TIMEOUT in supervised
+    )  # the supervisor's own TIMEOUT path was the one exercised
+    assert result.error.code == "quarantined"
+    ((pid, _),) = calls(scratch)
+    assert gone(pid)
+    (settled,) = settlements(rig)
+    assert (settled.outcome, settled.basis) == (
+        DispatchOutcome.FAILED,
+        ChargeBasis.RESERVED,
+    )
+    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 0
+    assert engine.control_for(rig.run_id).quarantined(str(rig.identity.execution_id))
+    evidence = await_termination(rig.ledger, rig.run_id, f"{rig.operation}:1")
+    assert evidence.data["confirmed_gone"] is False
+
+
+def test_a_restart_after_unconfirmed_evidence_and_before_containment_holds_the_dispatch(
+    rig, sandbox, tmp_path, monkeypatch
+):
+    pol = policy(model=30, runtime=1, grace=30)
+    # The reply arrives, but its kill is unconfirmed: the supervisor records no control event before the crash.
+    spy, scratch = isolated(sandbox, tmp_path, RESPOND, RESPOND)
+    unconfirmed_kill(monkeypatch)
+    with monkeypatch.context() as died:
+        # The process dies after the evidence and before the containment is committed, so the ledger has no quarantine.
+        crash_once(
+            died,
+            rig,
+            "_record_control",
+            when=lambda _, kind, __, data: kind == "control.quarantined",
+        )
+        with pytest.raises(Crash):
+            drive(rig, spy, pol)
+    ((pid, _),) = calls(scratch)
+    assert gone(pid)
+    assert [
+        r.dispatch for r in rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)
+    ] == [1]
+    assert (
+        await_termination(rig.ledger, rig.run_id, f"{rig.operation}:1").data[
+            "confirmed_gone"
+        ]
+        is False
+    )
+
+    clear_controls()  # a new process remembers no quarantine
+    result, engine = drive(rig, spy, pol)  # the restart sweeps the lost dispatch
+
+    assert result.error.code == "quarantined"
+    assert len(calls(scratch)) == 1  # nothing is sent again
+    (reserved,) = reservations(rig)  # and no new reservation
+    (settled,) = settlements(rig)
+    assert (settled.outcome, settled.basis) == (
+        DispatchOutcome.ABANDONED,
+        ChargeBasis.RESERVED,
+    )
+    assert settled.usage == reserved.worst_case
+    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 0  # not retried
+    assert rig.events("retry.decided") == []  # and no retry is even decided
+    assert engine.control_for(rig.run_id).quarantined(str(rig.identity.execution_id))
+
+
+def test_an_unconfirmed_kill_while_counting_input_holds_before_anything_is_reserved_or_sent(
+    rig, sandbox, tmp_path, monkeypatch
+):
+    pol = policy(model=30, runtime=1, grace=30)
+    spy, scratch = isolated(sandbox, tmp_path, RESPOND, counts=True)
+    unconfirmed_kill(monkeypatch)
+
+    result, engine = drive(rig, spy, pol)
+
+    assert result.error.code == "quarantined"
+    assert calls(scratch) == [] and spy.requests == []  # complete is never sent
+    assert (
+        reservations(rig) == [] and settlements(rig) == []
+    )  # nothing reserved, nothing charged
+    assert engine.control_for(rig.run_id).quarantined(str(rig.identity.execution_id))
+
+    clear_controls()  # a restart holds it too: the quarantine is durable
+    result, _ = drive(rig, spy, pol)
+    assert result.error.code == "quarantined"
+    assert calls(scratch) == [] and spy.requests == [] and reservations(rig) == []
+
+
+def test_an_evidence_write_that_fails_after_a_good_reply_fails_closed_and_a_restart_retries_once(
+    rig, sandbox, tmp_path, monkeypatch
+):
+    pol = policy(model=30, runtime=1)
+    spy, scratch = isolated(sandbox, tmp_path, RESPOND, RESPOND)
+    fail_once(
+        monkeypatch,
+        rig.ledger,
+        "_record_model_termination",
+        PersistenceFailure("the evidence write failed"),
+    )
+    result, _ = drive(
+        rig, spy, pol
+    )  # documented: the reply is lost and the invocation fails closed
+    assert (result.status, result.error.code) == (
+        Status.FAILED,
+        "evidence_write_failed",
+    )
+    assert len(calls(scratch)) == 1
+    assert (
+        rig.ledger.find(rig.run_id, "model.termination_observed", f"{rig.operation}:1")
+        is None
+    )
+    assert [
+        r.dispatch for r in rig.ledger.unsettled_dispatches(rig.run_id, rig.operation)
+    ] == [1]
+
+    result, _ = drive(rig, spy, pol)  # the restart
+
+    assert result.status == Status.COMPLETED
+    assert (
+        len(calls(scratch)) == 2
+    )  # one new dispatch; the lost reply is not resent by itself
+    first, second = settlements(rig)
+    assert (first.outcome, second.outcome) == (
+        DispatchOutcome.ABANDONED,
+        DispatchOutcome.RESPONDED,
+    )
+    assert [r.dispatch for r in reservations(rig)] == [1, 2]
+    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 1
+
+
+def test_an_unconfirmed_kill_whose_evidence_write_fails_is_still_held_across_a_restart(
+    rig, sandbox, tmp_path, monkeypatch, caplog
+):
+    pol = policy(model=30, runtime=1)
+    spy, scratch = isolated(sandbox, tmp_path, RESPOND, RESPOND)
+    unconfirmed_kill(monkeypatch)
+    fail_once(
+        monkeypatch,
+        rig.ledger,
+        "_record_model_termination",
+        PersistenceFailure("the evidence write failed"),
+    )
+    result, _ = drive(rig, spy, pol)
+    assert result.error.code == "quarantined"
+    assert "dropped PersistenceFailure" in caplog.text  # the cause is not hidden
+    assert observed(rig.ledger, rig.run_id) == []
+
+    clear_controls()  # a restart: only the durable quarantine is left to hold it
+    drive(rig, spy, pol)
+    assert len(calls(scratch)) == len(reservations(rig)) == len(settlements(rig)) == 1
+    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 0
+
+
+def test_an_evidence_write_slower_than_the_deadline_and_grace_quarantines_and_resends_nothing(
+    rig, sandbox, tmp_path, monkeypatch
+):
+    pol = policy(model=2, runtime=1, grace=0.3)
+    spy, scratch = isolated(sandbox, tmp_path, RESPOND, RESPOND)
+    real_record = rig.ledger._record_model_termination
+
+    def slow_write(*args, **kwargs):
+        time.sleep(4)  # longer than the deadline plus the grace; documented, not a bug
+        return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(rig.ledger, "_record_model_termination", slow_write)
+
+    result, engine = drive(rig, spy, pol)
+
+    assert result.error.code == "quarantined"
+    assert engine.control_for(rig.run_id).quarantined(str(rig.identity.execution_id))
+    (settled,) = settlements(rig)
+    assert (settled.outcome, settled.basis) == (
+        DispatchOutcome.FAILED,
+        ChargeBasis.RESERVED,
+    )
+    assert settled.usage == reservations(rig)[0].worst_case  # the charge is kept
+    await_termination(
+        rig.ledger, rig.run_id, f"{rig.operation}:1"
+    )  # the late write lands
+    assert len(calls(scratch)) == 1 and rig.used(BudgetKind.RUNTIME, rig.operation) == 0
+
+
+def test_two_runs_sharing_one_isolated_adapter_keep_their_own_reply_and_evidence(
+    rig, other, sandbox, tmp_path
+):
+    pol = policy(model=30)
+    shared, scratch = isolated(sandbox, tmp_path, RESPOND, RESPOND)
+    done = {}
+    threads = [start(rig, shared, pol, done), start(other, shared, pol, done)]
+    for thread in threads:
+        thread.join(60)
+    for run in (rig, other):
+        assert not isinstance(done.get(run.run_id), BaseException), done.get(run.run_id)
+        result, _, _ = done[run.run_id]
+        assert result.status == Status.COMPLETED
+        assert [s.outcome for s in settlements(run)] == [DispatchOutcome.RESPONDED]
+        assert totals(run).task_tokens == 15  # only its own call is charged to it
+        assert [key for key, _ in observed(run.ledger, run.run_id)] == [
+            f"{run.operation}:1"
+        ]
+        assert observed(run.ledger, run.run_id)[0][1] == {
+            "dispatch": 1,
+            "reason": "completed",
+            "confirmed_gone": True,
+        }
+    assert len(calls(scratch)) == 2
+    assert len({pid for pid, _ in calls(scratch)}) == 2  # one child per call
