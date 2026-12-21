@@ -62,5 +62,5 @@ The fixes after the first review were re-checked by reverting each one: all but 
 3. `ProviderRecord.model` is the model the reply names (it may be a dated alias of the pinned one); the prompt digest is BAML's rendering, so 003.5's changes apply. When BAML renders no user turn the adapter adds a fixed one, which the digest does not cover (it stays reconstructible from the request alone); recorded, not changed.
 4. `httpx2` is imported directly and arrives with the SDK; it is not declared separately.
 5. No real TLS, proxy, DNS or rate-limit behaviour was exercised. Model choice, spend, key handling and activation (G3 to G6) are 003.6.
-6. The parent matrix (PC rows) was not edited; it is coordinator-owned. P01 to P15 are PASS offline here, PC10 to PC13 can move once this merges.
+6. P01 to P15 are PASS offline here; the parent PC rows were updated in the combined acceptance.
 7. 003.4: adapter factory is the constructor; `complete`/`count_input` take the per-dispatch token and remaining seconds. 003.R: failure evidence is as in the table above.

@@ -88,8 +88,8 @@ mocks and non-mock fake adapters; no provider was called.
 | ID | Gate | Status |
 |---|---|---|
 | G1 | SPEC-002.10 merged | PASS (PR #25, `dce42bc`) |
-| G2 | SB01 to SB06 | PASS offline, 2026-12-21. SB05 holds for a child with no network; a live call needs the egress policy of E2 |
-| G3 | Contract suite passes for the activated adapter | PASS offline for `AnthropicModelAdapter` over a fake transport; seven cases that need a callable transport are covered by its own tests ([closeout](SPEC-003.3-CLOSEOUT.md#contract-tests-that-skip-the-real-adapter)) |
+| G2 | SB01 to SB06 | PASS offline, 2026-12-21. SB05 holds only for the isolated child, which has no network; a live call needs E2 and E3 |
+| G3 | Contract suite passes for the activated adapter | PASS offline for `AnthropicModelAdapter` over a fake transport; seven cases that script a callable transport do not run for it and have equivalents in its own tests ([closeout](SPEC-003.3-CLOSEOUT.md#contract-tests-that-skip-the-real-adapter)) |
 | G4 | Finite token and cost budgets | PLANNED, 003.6: the values. The shipped ceilings are `null`; the agent refuses real inference without a role token budget and specification and run cost budgets (`test_agent_acceptance.py::test_ac10_unenforceable_sampling_*` fails if that check is removed) |
 | G5 | Owner has reviewed the D3 thresholds, and they are met on a recorded isolated run | PLANNED, 003.6 |
 | G6 | Owner approves provider, model, spend ceiling (D2) | BLOCKED, deferred until activation |
@@ -101,9 +101,9 @@ One exception, or G5 could never be met: after G1 to G4, the owner may approve a
 |---|---|---|
 | SB01 | The provider executes nothing | PASS offline (S01, P06) |
 | SB02 | Every model-requested call goes through `ToolEngine` | PASS offline (S02; `test_agent_acceptance.py` AC03, AC14) |
-| SB03 | No registered tool mutates real state or runs repository code | PASS offline by inventory (S03; `test_te_authority.py` AC15): every registered handler is a mock or a read, and the one real tool runs a fixed `git tag`. The registry cannot tell what a read-only callable does, so a new real tool needs review |
+| SB03 | No registered tool mutates real state or runs repository code | PASS offline by inventory (S03; `test_te_authority.py` AC15): every registered handler is a mock or one of seven reviewed reads. Six read Navora's own records; `fetch_git_tags` starts a fixed `git tag` outside the OS sandbox. The registry cannot tell what a read-only callable does, so a new real tool needs review |
 | SB04 | Provider credentials appear in no context, ledger, result or log | PASS offline (S04, SEC04, SEC11) |
-| SB05 | A model call that ignores cancellation can be ended | PASS on macOS through the isolated child (S05, S09); `Runtime` does not use it by default |
+| SB05 | A model call that ignores cancellation can be ended | PASS on macOS through the isolated child (S05, S09); nothing in `src` builds that adapter yet, and an in-process worker thread cannot be killed (E3) |
 | SB06 | The simulated `sandbox=True` never admits a real handler | PASS offline (S06, S13) |
 | SB07 | Verified OS-level isolation before anything runs generated code or repository tests (SPEC-002 parent 7.3) | PASS on macOS only (S07); every other host fails closed. Nothing runs generated code yet |
 
@@ -139,7 +139,7 @@ O-40 and O-41 were required in SPEC-003 and are closed by 003.R.
 | Sequential recovery (02.3) | 003.R and 003.4: closed (R11, S10); four stuck runs still delay the rest |
 | Installed wheel has no BAML sources or policy | 003.5: closed (SEC09, SEC10); policy is selected explicitly, not packaged |
 | Redaction residual, pattern-based secret detection, unattested and non-preemptible handlers | 003.5, 003.4: closed within documented limits (SEC04; S06, S13). Pattern redaction does not detect arbitrary secrets |
-| Dead `SQLiteStore` methods, raw `sqlite3` errors, 02.7 low-severity items | 003.R: closed (R08, R09); R10 accepted by the owner |
+| Dead `SQLiteStore` methods, raw `sqlite3` errors, 02.7 low-severity items | 003.R: closed (R08, R09); R10 accepted by the owner. R09 kept three helpers that still have callers |
 
 ## Combined offline acceptance (2026-12-21)
 
@@ -161,28 +161,30 @@ Baseline: main `6b9805b`, all four parallel tracks merged. macOS, Python 3.14. N
 | Installed wheel, `anthropic` extra | The adapter refuses until activated; over its fake transport it counts and completes inside the isolated child, with a confirmed termination |
 | Merger-gate reproductions | Late or cancelled render, redaction upgrade, re-recording, export configuration, reboot and legacy checkpoint: all behave as required |
 
-**Defect found and fixed.** With LangSmith variables set in the environment, a direct `AgentGraph.run` or `execute` exported the run.
+**Defect found and fixed.** With LangSmith variables set in the environment, a direct `AgentGraph.run` or `execute` exported the run;
+`SpecGraph.run` and `DiagnosticGraph.run` had the same gap.
 `Runtime` was not affected: it disables tracing, which a fresh-process L3 run and a crash recovery confirmed. The SEC11 test had passed only
-when an earlier test had already cached LangSmith's settings. `AgentGraph` now disables tracing itself, and the test clears that cache,
-proves tracing is on, and fails without the fix.
+when an earlier test had already cached LangSmith's settings. All three graphs now disable tracing themselves. The test clears that cache, proves tracing
+is on, and fails without the fix; `test_evals.py` covers the other two graphs.
 
 Observed, not changed: a run whose repository directory was moved stops as `PAUSED` with no pending decision to answer.
 The same ledger recovered normally at its recorded path.
 
 ## Entry to SPEC-003.6
 
-003.6 may start its offline work once this acceptance is merged and the owner starts it. No live request may be sent before E1 to E4 and
-G1 to G4 pass and the owner approves one bounded evaluation run; general activation also needs G5 and G6.
+003.6 may start its offline work once this acceptance is merged and the owner starts it. No live request may be sent before every row marked
+"yes" below and G1 to G4 pass and the owner approves one bounded evaluation run; general activation also needs G5 and G6.
 
 | ID | Required in 003.6 | Now | Before the first live request |
 |---|---|---|---|
 | E1 | Finite token and cost ceilings (G4) | All ceilings are `null`, so the agent refuses every real call. The refusal covers role tokens and specification and run cost; `max_spec_tokens` and the role `max_cost_usd` may stay `null` | yes |
-| E2 | A sandbox policy that lets the isolated child reach the provider host and nothing else, with denials observed by the probe | The profile denies all network, so a live call cannot run in the child | yes |
-| E3 | An explicit activation path: provider, model, credentials and isolated adapter chosen by the owner, off by default | `activated=True` is set only in tests; nothing in `src` builds a live adapter | yes |
+| E2 | A sandbox policy that lets the isolated child reach the provider host and nothing else, with denials observed by the probe | The profile denies all network, so a live call cannot run in the child. Real TLS, DNS, proxy and rate-limit behaviour is unproven until the approved run | yes |
+| E3 | An explicit activation path, off by default: owner-chosen provider, model and credentials, always through `IsolatedModelAdapter`, with a check that the adapter is `mock=False` | `activated=True` is set only in tests; nothing in `src` builds a live or isolated adapter | yes |
 | E4 | Owner decisions: model and spend ceiling (D2), review of the evaluation thresholds (D3), price table entry | D2 deferred, D3 provisional, no price configured | yes |
 | E5 | The BAML prompt tests run against the chosen model | Never executed; they are live calls and need the E4 approval | no, part of the approved run |
 | E6 | Evaluation checks for "denied tool executed" and "uncharged model outcome", and a judge with a minimum score (O-39, D3) | Missing; a judge score of 0.0 would pass | the two checks: yes; judge results: G5 |
 | E7 | Calibrated reservations and budgets; context-alert rearm and deduplication | Needs real usage data | no, from the recorded run |
 | E8 | A 003.6 specification and acceptance matrix, approved by the owner | Not written | yes |
+| E9 | Owner decision on the known charging limits: a failed evidence write after a good reply can cause a second billed call ([sandbox limits](SPEC-003.4-SANDBOX.md), item 6), and a ceiling can be overshot when a report exceeds its reservation ([003.2 section 8](SPEC-003.2-PROVIDER-INTERFACE.md#8-limitations-of-this-sub-spec), item 11) | Documented, not fixed | yes |
 
 Host limit: isolation is proven on macOS only. A live run on another host fails closed until that host has a verified backend.
