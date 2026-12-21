@@ -28,7 +28,9 @@ from navora.evals.evaluators import (
 )
 from navora.evals.export import _ExportSession, export_run, main
 from navora.evals.trajectory import trajectory
+from navora.graph.diagnostic import DiagnosticGraph
 from navora.graph.mocks import MockModel
+from navora.graph.spec import SpecGraph
 
 
 @pytest.fixture
@@ -108,6 +110,30 @@ def test_runtime_execution_does_not_trace_inside_a_tracing_host(
         name.startswith("supervised-") and not on for name, on in workers
     )
     assert seen == []
+
+
+def test_a_direct_spec_or_diagnostic_run_does_not_trace_inside_a_tracing_host():
+    seen = []
+
+    class Reached(Exception):
+        pass
+
+    def state(run_id):  # the first thing both entry points read
+        seen.append(tracing_is_enabled())
+        raise Reached
+
+    spec, diagnostic = object.__new__(SpecGraph), object.__new__(DiagnosticGraph)
+    spec.s = diagnostic.s = SimpleNamespace(state=state)
+    request = dict.fromkeys(
+        ("failure_stage", "commit_sha", "key", "request", "index"), ""
+    )
+    with tracing_context(enabled=True):
+        with pytest.raises(Reached):
+            spec.run(uuid.uuid4(), uuid.uuid4())
+        with pytest.raises(Reached):
+            diagnostic.run(uuid.uuid4(), uuid.uuid4(), **request)
+        assert tracing_is_enabled() is True
+    assert seen == [False, False]
 
 
 # The accepted trajectories of the offline mock scenarios: a change here is a regression to review.
