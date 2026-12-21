@@ -73,3 +73,5 @@ the provider did or did not execute the request.
    it: the restart treats it as an unheld lost dispatch (section 3).
 7. An evidence write slower than the deadline plus the grace quarantines the execution: the charge is kept and nothing is resent,
    but the write lands after the run has ended, and the supervisor cannot wait for it.
+8. `cancellation_grace_seconds` below about 2.5 s (the adapter's own cancel and kill grace) quarantines a call that the adapter
+   still kills. The default is 10 s. Owner-accepted 2026-12-21: documented, not enforced.

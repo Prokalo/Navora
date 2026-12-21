@@ -29,7 +29,7 @@ Close the required model-pause recovery and cross-process clock obligations (O40
 | R07 | Interrupted grant revocation fails closed without leaking uncaught TransitionRejected or leaving an unauthorized active grant. | `test_revocation_recovers_both_facts_together` and `test_interrupted_grant_revocation_is_a_durable_denial`. | PASS offline, `bafee84` |
 | R08 | Persistence failures exposed as stable typed domain errors, not raw sqlite exceptions; transaction integrity and original cause retained safely. | `test_checkpoint_storage.py` checks inaccessible storage, failed read, commit rollback and a contended SQLite writer. `test_ov_faults.py` checks recovery at workflow write boundaries. | PASS offline, checkpoint fix `61e2eee` |
 | R09 | Audit unused legacy reservation/decision helpers (including resolve_decision, preview_reservation and reserve_for where present); remove or consolidate only proven dead/redundant paths. | Caller inventory below and regressions in `test_persistence.py`, `test_retry_diagnosis.py`, `test_ra_reservations.py` and `test_int_l3_isolation.py`. | PASS, retained compatibility |
-| R10 | Resolve or explicitly disposition 002.7 low-severity recovery issues: inconsistent deadline classification, duplicate quarantine audit, first-engine grace/clock coupling, uninterruptible custom sleep, scan overhead. | See the timing audit below for observed behavior and remaining limitations. | BLOCKED on combined supervision and owner disposition |
+| R10 | Resolve or explicitly disposition 002.7 low-severity recovery issues: inconsistent deadline classification, duplicate quarantine audit, first-engine grace/clock coupling, uninterruptible custom sleep, scan overhead. | Measured on the combined 003.4 branch; see [R10 disposition](#r10-disposition-owner-accepted-2026-12-21). | ACCEPTED by the owner without code changes, 2026-12-21 |
 | R11 | Repeated recovery and concurrent drivers preserve single-dispatch ownership and per-run isolation; unrelated runs are not starved indefinitely. | `test_a_second_driver_cannot_sweep_an_active_dispatch` and `test_process_death_releases_ownership_but_not_the_charge`. Combined startup progress remains to be tested. | BLOCKED on 003.4 S10 |
 | R12 | Historical ledgers replay with stable event identity/hash and compatible state; no new retry bypass or reset. | `test_legacy_recovery.py`, `test_lowered_step_budget_blocks_redispatch_of_an_unfinished_step` and replay assertions in the new crash and cancellation tests. | PASS offline, `7127d4a` |
 
@@ -47,6 +47,16 @@ O40 and O41 are required Phase 03 obligations. Model-pause cancellation uses the
 - Recovery records at most one parent containment fact for an interrupted dispatch. Its child fact identifies the actual dispatch and its parent fact holds the execution against a new send. Remaining tool quarantine audit deduplication and cancellation-grace ownership belong with 003.4's supervision wiring.
 - The default retry wait polls cancellation every 250 ms. Injected sleep callbacks are synchronous and must return control. A blocking production wrapper is unverified.
 - Model settlement scans model facts within one run, and tool reconciliation and durable timer reconstruction scan selected run facts. SQLite's query plan for the latest tool effect searches the run/sequence index by run ID, then checks the JSON fields. Ten lookups for a missing operation averaged about 0.2 ms at 1,000 rows, 2.1 ms at 10,000 rows and 28 ms at 50,000 rows on synthetic in-memory macOS data. Capture combined-run timing before changing the queries.
+
+### R10 disposition (owner accepted, 2026-12-21)
+
+All five items are accepted as they are. Evidence is from local probes on the combined 003.4 branch (macOS).
+
+1. Deadline classification: the model-call and invocation deadlines stay distinct; existing tests pin both.
+2. Tool quarantine: two facts are recorded, one for the attempt scope and one for the operation scope that recovery and release use. There is one quarantine alert, and a replay adds no fact, alert or call.
+3. Grace and clock: the control keeps the first engine's grace and follows the latest engine's clock. The grace is part of the pinned policy version and a Runtime engine refuses a run pinned to another version, so one run cannot mix two values. A grace below about 2.5 s quarantines a call that the isolated adapter still kills (default 10 s); this is documented, not enforced.
+4. Custom sleep: an injected sleep cannot be interrupted; the default wait polls every 250 ms.
+5. Scan cost: a full offline L3 run wrote 541 events in 5.0 s; the model, tool-effect and control scans took about 5% of it. No query change.
 
 ### Verification
 
