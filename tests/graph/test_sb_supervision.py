@@ -14,6 +14,7 @@ import shutil
 import signal
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
@@ -553,10 +554,10 @@ class Routed:
         return target.complete(request, **kw)
 
 
-def two_runs(tmp_path, monkeypatch, deadline):
+def two_runs(tmp_path, monkeypatch, deadline, retries=0):
     """A factory with two created, unstarted runs. Returns (factory, victim, healthy) in recovery order."""
     data = offline.policy().model_dump()
-    data["factory"]["retries"]["runtime"] = 0
+    data["factory"]["retries"]["runtime"] = retries
     data["factory"]["execution_control"] = {"cancellation_grace_seconds": 0.3}
     data["tools"]["timeouts"]["model_inference"] = {
         "inactivity_seconds": deadline,
@@ -676,6 +677,163 @@ def test_s10_two_executors_on_one_ledger_progress_independently_while_a_call_is_
         check_the_stuck_run(kind, outcomes[victim], second.ledger, scratch, stuck)
     finally:
         release()
+
+
+def busy(ledger, run_id):
+    """The run's events that are not timers or progress: what a driver records."""
+    return [(e.type, e.key) for e in ledger.events(run_id) if e.type not in NOISE]
+
+
+def dispatches(ledger, run_id):
+    """(operation, reservation) and (operation, settlement) pairs of one run, as the ledger recorded them."""
+    events = ledger.events(run_id)
+    return (
+        [
+            (e.operation_id, Reservation.model_validate(e.data["reservation"]))
+            for e in events
+            if e.type == "model.reserved"
+        ],
+        [
+            (e.operation_id, Settlement.model_validate(e.data["settlement"]))
+            for e in events
+            if e.type == "model.settled"
+        ],
+    )
+
+
+def isolated_logged_mock(sandbox, tmp_path, name):
+    """The offline mock in a child that logs each call (pid and step), so the count is the provider's own."""
+    scratch = scratch_for(tmp_path, name)
+    adapter = IsolatedModelAdapter(
+        sandbox,
+        "sb_provider:make_logged_mock",
+        capacity=MockModel.capacity,
+        output_reserve=MockModel.output_reserve,
+        provider="mock",
+        model_name="mock-1",
+        mock=True,
+        kwargs={"log": "calls.log"},
+        scratch=str(scratch),
+        env={"PYTHONPATH": str(scratch)},
+    )
+    return Spy(adapter), scratch
+
+
+def test_s10_repeated_recovery_sends_each_dispatch_once_and_charges_once(
+    sandbox, tmp_path, monkeypatch
+):
+    # The victim's first dispatch was answered, then the process died before it was settled: that dispatch is lost.
+    factory, victim, healthy = two_runs(tmp_path, monkeypatch, 20, retries=1)
+    victim_model, victim_scratch = isolated_logged_mock(sandbox, tmp_path, "victim")
+    healthy_model, healthy_scratch = isolated_logged_mock(sandbox, tmp_path, "healthy")
+
+    def routed():
+        return Routed(healthy_model, victim_model, victim)
+
+    first = factory.runtime
+    first.model = routed()
+    crash_once(
+        monkeypatch,
+        first,
+        "settle_model_call",
+        when=lambda run_id, *a, **k: run_id == victim,
+    )
+    with pytest.raises(Crash):
+        first.resume(victim)
+    assert len(calls(victim_scratch)) == 1
+    ledger = first.ledger
+    op = next(
+        e.operation_id for e in ledger.events(victim) if e.type == "model.reserved"
+    )
+    lost_pid = calls(victim_scratch)[0][0]
+
+    restarted = factory.restart()
+    restarted.model = routed()
+    outcomes = restarted.recover()
+    assert [o.run_id for o in outcomes] == [victim, healthy]
+    assert [(o.status, o.pending.type) for o in outcomes] == [
+        (Status.WAITING, "APPROVAL")
+    ] * 2
+    for _ in range(2):  # sequential repeats: a finished step is never sent again
+        again = restarted.recover()
+        assert [(o.run_id, o.status) for o in again] == [
+            (victim, Status.WAITING),
+            (healthy, Status.WAITING),
+        ]
+    # Two executors on the same ledger at once: each run is held by one; the other is refused and sends nothing.
+    executors = [factory.restart(), factory.restart()]
+    for executor in executors:
+        executor.model = routed()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        racing = list(pool.map(lambda executor: executor.recover(), executors))
+    for batch in racing:
+        for o in batch:
+            assert o.status == Status.WAITING or (
+                o.status == Status.BLOCKED
+                and "owned by another executor" in o.error.message
+            )
+
+    # every reservation reached the provider exactly once, and each was settled exactly once
+    reserved, settled = dispatches(ledger, victim)
+    assert len(calls(victim_scratch)) == len(reserved) == len(settled)
+    lost_dispatches = [r for o, r in reserved if o == op]
+    assert [r.dispatch for r in lost_dispatches] == [
+        1,
+        2,
+    ]  # the lost one, then its one retry
+    assert [s.outcome for o, s in settled if o == op] == [
+        DispatchOutcome.ABANDONED,
+        DispatchOutcome.RESPONDED,
+    ]
+    abandoned = next(
+        s for o, s in settled if o == op and s.outcome == DispatchOutcome.ABANDONED
+    )
+    assert abandoned.usage == lost_dispatches[0].worst_case  # stays charged, once
+    assert gone(lost_pid)
+    assert all(
+        pid != lost_pid for pid, _ in calls(victim_scratch)[1:]
+    )  # the retry is a new child
+    assert ledger.state(victim).retry_counters[counter_key(BudgetKind.RUNTIME, op)] == 1
+    assert ledger.unsettled_dispatches(victim, op) == ()
+    h_reserved, h_settled = dispatches(ledger, healthy)
+    assert len(calls(healthy_scratch)) == len(h_reserved) == len(h_settled) > 0
+    assert {s.outcome for _, s in h_settled} == {DispatchOutcome.RESPONDED}
+    for run in (victim, healthy):
+        assert ledger.replay(run) == ledger.state(run)
+
+
+def test_s10_a_second_driver_is_refused_while_an_isolated_call_is_inside_the_child(
+    sandbox, tmp_path, monkeypatch
+):
+    factory, victim, _ = two_runs(tmp_path, monkeypatch, 8)
+    stuck, scratch = isolated(sandbox, tmp_path, SLEEP, name="stuck")
+    first = factory.runtime
+    first.model = Routed(first.model, stuck, victim)
+    second = factory.restart()
+    second_model, second_scratch = isolated(sandbox, tmp_path, RESPOND, name="second")
+    second.model = Routed(second.model, second_model, victim)
+    outcome = {}
+    driver = threading.Thread(
+        target=lambda: outcome.setdefault("first", first.resume(victim)), daemon=True
+    )
+    driver.start()
+    try:
+        entered(scratch)  # the first driver's child is inside the provider's call
+        before = busy(second.ledger, victim)
+        with pytest.raises(RunLocked):
+            second.resume(victim)
+        assert (
+            busy(second.ledger, victim) == before
+        )  # the refused driver recorded nothing
+        assert second_model.requests == [] and calls(second_scratch) == []
+    finally:
+        driver.join(60)
+    paused = outcome["first"]
+    assert (paused.status, paused.pending.type) == (Status.PAUSED, "RUNTIME_RECOVERY")
+    ((pid, _),) = calls(
+        scratch
+    )  # only the first driver's dispatch reached the provider
+    assert gone(pid)
 
 
 def observed(ledger, run_id):

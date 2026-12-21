@@ -79,3 +79,20 @@ class MockChild(MockModel):
 
 def make_mock():
     return MockChild()
+
+
+class LoggedMock(MockChild):
+    """The same role outputs, with the fake provider's call log (pid and step per call)."""
+
+    def __init__(self, log):
+        super().__init__()
+        self.log = log
+
+    def complete(self, request, **kw):
+        with open(self.log, "a") as handle:
+            handle.write(f"{os.getpid()} {request.step}\n")
+        return super().complete(request, **kw)
+
+
+def make_logged_mock(log):
+    return LoggedMock(log)
