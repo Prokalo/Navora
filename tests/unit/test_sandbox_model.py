@@ -13,6 +13,7 @@ import time
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from navora.contracts.model import Usage
 from navora.contracts.state import Role
@@ -31,7 +32,7 @@ from navora.graph.models import (
 from navora.sandbox import REQUIRED, backend, process
 from navora.sandbox.admission import _mint as issue
 from navora.sandbox.backend import SandboxUnavailable, probe
-from navora.sandbox.model import IsolatedModelAdapter
+from navora.sandbox.model import IsolatedModelAdapter, IsolatedResponse
 from navora.tools.contracts import TransientFailure
 
 try:
@@ -337,9 +338,13 @@ def test_s05_a_cooperative_adapter_stops_on_the_child_side_token(
     threading.Thread(target=cancel_once_waiting, daemon=True).start()
     with pytest.raises(ProviderCancelled, match="stopped by the token") as caught:
         call(adapter(sandbox, scratch, "cooperative"), cancel=token, seconds=20)
-    assert caught.value.unbilled is False and not hasattr(
-        caught.value, "termination"
-    )  # it answered; no kill
+    t = (
+        caught.value.termination
+    )  # it answered: its own clean exit is the evidence, and nothing was killed
+    assert caught.value.unbilled is False and (t.reason, t.confirmed_gone) == (
+        "completed",
+        True,
+    )
 
 
 def test_s08_a_call_that_never_started_is_unbilled_and_has_no_termination_evidence(
@@ -528,3 +533,94 @@ def test_s04_a_kwarg_string_is_scrubbed_from_provider_metadata_but_not_from_deci
 def test_an_empty_credential_does_not_corrupt_a_reply(sandbox, scratch):
     response = call(adapter(sandbox, scratch, "ok", credentials={"EMPTY": ""}))
     assert response.final["step"] == 7 and response.provider.request_id == "req-1"
+
+
+def test_r04_every_outcome_of_a_child_that_ran_carries_its_termination(
+    sandbox, scratch
+):
+    response = call(adapter(sandbox, scratch, "ok"))
+    assert isinstance(response, IsolatedResponse)
+    t = response.termination
+    assert (t.reason, t.confirmed_gone) == ("completed", True)
+    with pytest.raises(ValidationError):  # frozen: read-only
+        response.termination = None
+    plain = ModelResponse.model_validate(
+        response
+    )  # the 003.2 contract, without evidence
+    assert type(plain) is ModelResponse
+    assert plain.model_dump() == response.model_dump()
+    assert plain.model_dump_json() == response.model_dump_json()
+    for mode, expected in (
+        ("transient", ModelTransientFailure),
+        ("invalid", InvalidDecision),
+    ):
+        with pytest.raises(expected) as caught:
+            call(adapter(sandbox, scratch, mode))
+        assert (
+            caught.value.termination.reason,
+            caught.value.termination.confirmed_gone,
+        ) == (
+            "completed",
+            True,
+        )
+
+
+def test_r04_a_malformed_reply_carries_the_termination_of_the_child_that_ran(
+    sandbox, scratch, monkeypatch
+):
+    real = process.run_isolated
+
+    def garbled(*args, **kwargs):
+        real(
+            *args, **kwargs
+        )  # the child ran and was accepted before its reply was discarded
+        return b"not json"
+
+    monkeypatch.setattr("navora.sandbox.model.run_isolated", garbled)
+    with pytest.raises(ProviderFailure, match="malformed") as caught:
+        call(adapter(sandbox, scratch, "ok"))
+    assert (
+        caught.value.termination.reason,
+        caught.value.termination.confirmed_gone,
+    ) == (
+        "completed",
+        True,
+    )
+
+
+def test_r04_a_child_reply_cannot_supply_or_replace_its_termination(
+    sandbox, scratch, monkeypatch
+):
+    real = process.run_isolated
+    genuine = {
+        "final": {"done": True},
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+    forged = {
+        "pid": 1,
+        "pgid": 1,
+        "reason": "deadline",
+        "signal": 9,
+        "confirmed_gone": False,
+        "waited_seconds": 0.0,
+    }
+    ModelResponse.model_validate(
+        genuine
+    )  # the same reply without the forged field is valid
+
+    def forging(*args, **kwargs):
+        real(*args, **kwargs)
+        return json.dumps(
+            {"ok": json.dumps(genuine | {"termination": forged})}
+        ).encode()
+
+    monkeypatch.setattr("navora.sandbox.model.run_isolated", forging)
+    with pytest.raises(ProviderFailure, match="malformed") as caught:
+        call(adapter(sandbox, scratch, "ok"))
+    assert (
+        caught.value.termination.reason,
+        caught.value.termination.confirmed_gone,
+    ) == (
+        "completed",
+        True,
+    )

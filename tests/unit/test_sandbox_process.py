@@ -408,6 +408,38 @@ def test_s09_a_clean_reply_leaves_no_process_group(sandbox, monkeypatch):
     assert (t.reason, t.confirmed_gone) == ("completed", True) and gone(t.pgid)
 
 
+def test_s09_ended_gets_the_termination_of_an_accepted_reply_exactly_once(sandbox):
+    seen = []
+    run_isolated(sandbox, child(ECHO), b"x", seconds=5, cancel=NEVER, ended=seen.append)
+    (t,) = seen
+    assert (t.reason, t.confirmed_gone) == ("completed", True) and gone(t.pgid)
+
+
+def test_s09_ended_is_never_called_for_a_failure(sandbox):
+    seen = []
+    with pytest.raises(WorkerCrashed) as crashed:
+        run_isolated(
+            sandbox,
+            child("import sys; sys.exit(3)"),
+            b"x",
+            seconds=5,
+            cancel=NEVER,
+            ended=seen.append,
+        )
+    with pytest.raises(WorkerTimeout) as late:
+        run_isolated(
+            sandbox,
+            child("import time; time.sleep(30)"),
+            b"x",
+            seconds=0.5,
+            cancel=NEVER,
+            ended=seen.append,
+        )
+    assert seen == []
+    assert crashed.value.termination.confirmed_gone
+    assert late.value.termination.reason == "deadline"
+
+
 def test_s04_scrub_removes_passed_values_and_secret_shapes():
     text = scrub(
         "a=hunter2-credential token ghp_" + "a" * 30 + " ok",

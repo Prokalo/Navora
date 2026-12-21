@@ -28,6 +28,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -197,11 +198,14 @@ def run_isolated(
     env: dict[str, str] | None = None,
     scratch: str | None = None,
     max_output: int = MAX_OUTPUT,
+    ended: Callable[[Termination], None] | None = None,
 ) -> bytes:
     """Send `request` (UTF-8 text) to the child `argv` and return its reply text as bytes.
 
     `seconds` is the total wall time from this call. `scratch` is the child's only writable directory and
     its working directory; without one a disposable directory is made and removed. Raises a `WorkerError`.
+    `ended` is called once with the Termination of an accepted reply, just before it returns; a failure carries its
+    Termination on the exception instead.
     """
     if not admits(sandbox):
         raise ValueError("run_isolated needs an admitted sandbox")
@@ -229,7 +233,7 @@ def run_isolated(
             raise WorkerNotStarted(scrub(repr(error), env)) from None
         try:
             state, out, err = _converse(proc, frame, end, cancel, max_output)
-            return _settle(proc, state, bytes(out), bytes(err), nonce, env, end)
+            return _settle(proc, state, bytes(out), bytes(err), nonce, env, end, ended)
         finally:
             if proc.returncode is None or _alive(proc.pid):
                 _reap(proc, "protocol")  # an unexpected exception: never leave a child
@@ -238,7 +242,14 @@ def run_isolated(
 
 
 def _settle(
-    proc, state: str, out: bytes, err: bytes, nonce: str, env, end: float
+    proc,
+    state: str,
+    out: bytes,
+    err: bytes,
+    nonce: str,
+    env,
+    end: float,
+    ended: Callable[[Termination], None] | None,
 ) -> bytes:
     tail = scrub(err.decode(errors="replace"), env)[-300:]
     if state == "deadline":
@@ -300,4 +311,6 @@ def _settle(
         raise WorkerCrashed(
             "the worker's process group is not confirmed gone", termination
         )
+    if ended is not None:
+        ended(termination)
     return reply["reply"].encode()

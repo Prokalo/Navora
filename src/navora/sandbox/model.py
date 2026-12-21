@@ -20,6 +20,8 @@ failure. The 003.2 contract is unchanged: this class is one more adapter.
 import json
 import sys
 
+from pydantic import PrivateAttr
+
 from navora.contracts.model import ProviderRecord, Usage
 from navora.graph.models import (
     Cancellation,
@@ -35,6 +37,7 @@ from navora.graph.models import (
 from navora.ledger.redaction import REDACTED
 from navora.sandbox.admission import Sandbox, admits
 from navora.sandbox.process import (
+    Termination,
     WorkerCancelled,
     WorkerError,
     WorkerTimeout,
@@ -42,6 +45,22 @@ from navora.sandbox.process import (
     scrub,
 )
 from navora.tools.contracts import TransientFailure
+
+
+class IsolatedResponse(ModelResponse):
+    """A 003.2 response that also carries the parent's Termination; the worker reads it and it is never persisted."""
+
+    _termination: Termination | None = PrivateAttr(default=None)
+
+    @property
+    def termination(self) -> Termination | None:
+        return self._termination
+
+
+def _evidenced(error: Exception, termination: Termination | None) -> Exception:
+    """The parent's own termination rides on the exception; nothing the child replies can set it."""
+    error.termination = termination  # type: ignore  # evidence rides on the typed exception
+    return error
 
 
 def _strings(value) -> list[str]:
@@ -126,7 +145,8 @@ class IsolatedModelAdapter:
 
     def _call(
         self, op: str, request: ModelRequest, cancel: Cancellation, seconds: float
-    ):
+    ) -> tuple[dict, Termination | None]:
+        ended: list[Termination] = []
         try:
             raw = run_isolated(
                 self.sandbox,
@@ -136,17 +156,23 @@ class IsolatedModelAdapter:
                 cancel=cancel,
                 env=self._env,
                 scratch=self.scratch,
+                ended=ended.append,
             )
         except WorkerError as error:
             raise self._failure(error) from None
+        # run_isolated reports every accepted reply once; a stubbed transport may report none.
+        termination = ended[0] if ended else None
         try:
             body = json.loads(self._clean(raw.decode(), self._credentials))
             failure = self._rebuild(body["error"]) if "error" in body else None
         except KeyError, TypeError, ValueError:
-            raise ProviderFailure("the isolated adapter's reply is malformed") from None
+            raise _evidenced(
+                ProviderFailure("the isolated adapter's reply is malformed"),
+                termination,
+            ) from None
         if failure is not None:
-            raise failure
-        return body
+            raise _evidenced(failure, termination)
+        return body, termination
 
     def _clean(self, text: str, secrets: dict[str, str] | None = None) -> str:
         """Every secret value out of `text` (also as JSON text); by default credentials and configured strings."""
@@ -167,23 +193,27 @@ class IsolatedModelAdapter:
     def complete(
         self, request: ModelRequest, *, cancel: Cancellation, seconds: float
     ) -> ModelResponse:
-        body = self._call("complete", request, cancel, seconds)
+        body, termination = self._call("complete", request, cancel, seconds)
         try:
-            response = ModelResponse.model_validate_json(body["ok"])
+            response = IsolatedResponse.model_validate_json(body["ok"])
             if response.provider is not None:  # metadata may echo configuration
                 clean = self._clean(response.provider.model_dump_json())
                 response = response.model_copy(
                     update={"provider": ProviderRecord.model_validate_json(clean)}
                 )
-            return response
         except KeyError, ValueError:
-            raise ProviderFailure("the isolated adapter's reply is malformed") from None
+            raise _evidenced(
+                ProviderFailure("the isolated adapter's reply is malformed"),
+                termination,
+            ) from None
+        response._termination = termination
+        return response
 
     def _count_input(
         self, request: ModelRequest, *, cancel: Cancellation, seconds: float
     ) -> int:
         """The adapter's non-billed count, through the same isolated path and total deadline."""
-        return self._call("count", request, cancel, seconds)["count"]
+        return self._call("count", request, cancel, seconds)[0]["count"]
 
     def _failure(self, error: WorkerError) -> ProviderFailure:
         never_started = error.termination is None
