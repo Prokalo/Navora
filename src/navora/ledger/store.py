@@ -247,7 +247,7 @@ class Reserved:
 
 @dataclass(frozen=True)
 class Refused:
-    """No event was written. `reason` is the ChargeLimits field whose ceiling the dispatch crosses."""
+    """No event was written. `reason` identifies the admission rule that refused the dispatch."""
 
     reason: str
     totals: ChargeTotals
@@ -1377,7 +1377,11 @@ class Ledger:
             if self._find_row(db, run_id, "model.requested", str(operation_id)) is None:
                 raise ValueError("Model reservation requires its recorded request")
             if self._find_row(db, run_id, "model.reserved", key) is None:
-                totals = self._model_totals(db, run_id, spec_id, task_id)
+                totals = self._model_totals(
+                    db, run_id, spec_id, task_id, detect_overrun=limits.stop_on_overrun
+                )
+                if limits.stop_on_overrun and totals.run_overrun:
+                    return Refused("reservation_overrun", totals)
                 if reason := _ceiling_crossed(limits, totals, reservation.worst_case):
                     return Refused(reason, totals)
             event = self._append(
@@ -1522,13 +1526,20 @@ class Ledger:
         return tuple(projection_event(decode_ledger_event(row[0])) for row in rows)
 
     def _model_totals(
-        self, db: sqlite3.Connection, run_id: UUID, spec_id: UUID, task_id: UUID
+        self,
+        db: sqlite3.Connection,
+        run_id: UUID,
+        spec_id: UUID,
+        task_id: UUID,
+        *,
+        detect_overrun: bool = False,
     ) -> ChargeTotals:
         return model_charges(
             self._projection(db, run_id),
             self._model_facts(db, run_id),
             spec_id=spec_id,
             task_id=task_id,
+            detect_overrun=detect_overrun,
         )
 
     def _record_retry_classification(

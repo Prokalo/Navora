@@ -210,6 +210,7 @@ class ChargeLimits(Record):
     # False keeps the offline rule: refuse once a ceiling is already reached. True refuses a dispatch whose
     # worst case would cross it, which is what a real provider needs (I6).
     ahead: bool = True
+    stop_on_overrun: bool = False
 
 
 class ChargeTotals(Record):
@@ -221,3 +222,4 @@ class ChargeTotals(Record):
     spec_tokens: Count = 0
     spec_cost_usd: Money = 0.0
     run_cost_usd: Money = 0.0
+    run_overrun: bool = False

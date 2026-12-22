@@ -1056,6 +1056,7 @@ class AgentGraph:
             reservation=reservation,
             limits=ChargeLimits(
                 ahead=not self.model.mock,
+                stop_on_overrun=getattr(self.model, "stop_on_overrun", False),
                 task_tokens=role.max_total_tokens,
                 task_cost_usd=role.max_cost_usd,
                 spec_tokens=factory.max_spec_tokens,
@@ -1064,6 +1065,12 @@ class AgentGraph:
             ),
         )
         if isinstance(taken, Refused):
+            if taken.reason == "reservation_overrun":
+                return _failure(
+                    ErrorCategory.BUDGET_EXCEEDED,
+                    "reservation_overrun",
+                    "Reported usage exceeded its reservation; further dispatch is stopped",
+                )
             return _failure(
                 ErrorCategory.BUDGET_EXCEEDED,
                 "budget",

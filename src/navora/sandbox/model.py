@@ -102,6 +102,7 @@ class IsolatedModelAdapter:
             raise ValueError("an admitted sandbox is required")
         self.sandbox, self.factory, self.scratch = sandbox, factory, scratch
         self.capacity, self.output_reserve, self.mock = capacity, output_reserve, mock
+        self.stop_on_overrun = not mock
         self.provider, self.model_name, self._counts = (
             provider,
             model_name,
