@@ -35,6 +35,7 @@ from navora.contracts.event_payloads import ContextManifest
 from navora.contracts.execution import BudgetKind, Route, ToolStatus, route
 from navora.contracts.handoffs import InvocationBinding
 from navora.contracts.model import (
+    MODEL_OUTCOME_UNVERIFIED,
     ChargeLimits,
     DispatchOutcome,
     ModelPrice,
@@ -381,15 +382,24 @@ class AgentGraph:
                         return self._failed(request, accepted.error)
                     return accepted
                 if held is not None:
+                    operation_id, cancel_only = held
                     return AgentResult(
                         identity=identity,
                         role=request.role,
                         status=Status.PAUSED,
                         error=ExecutionError(
-                            code="quarantined",
-                            message="A model call has an unresolved stop request",
+                            code=(
+                                MODEL_OUTCOME_UNVERIFIED
+                                if cancel_only
+                                else "quarantined"
+                            ),
+                            message=(
+                                "The provider outcome is unverified; cancel this execution"
+                                if cancel_only
+                                else "A model call has an unresolved stop request"
+                            ),
                             kind=ErrorCategory.INTERRUPTED,
-                            operation_id=held,
+                            operation_id=operation_id,
                         ),
                     )
             execution = run.executions.get(key) or AgentExecutionState(
@@ -1108,7 +1118,7 @@ class AgentGraph:
         run: RunProjection,
         invocation_input: dict,
         input_ref: str,
-    ) -> UUID | None:
+    ) -> tuple[UUID, bool] | None:
         """Settle orphaned dispatches and identify the current held model operation.
 
         Each may have reached the provider, so it stays charged at its reservation. A dispatch under
@@ -1133,6 +1143,14 @@ class AgentGraph:
             return None
         dispatches = self.ledger.lost_dispatches(identity.run_id, identity.execution_id)
         control = self.engine.control_for(identity.run_id)
+        guard_ambiguous = getattr(self.model, "hold_ambiguous_dispatch", False)
+
+        def hold(reason: str) -> None:
+            parent = self.engine._dispatch_scope(
+                control, identity.run_id, identity.spec_id, identity.execution_id
+            )
+            control.quarantine(parent, reason)
+
         for operation_id, lost in dispatches:
             child = f"{key}:{operation_id}:{lost.dispatch}"
             stop = self.ledger.find(
@@ -1144,20 +1162,26 @@ class AgentGraph:
             held = control.blocked(child) or (
                 stop is not None and not stop.data["confirmed_gone"]
             )
-            if held and not control.quarantined(key):
-                parent = self.engine._dispatch_scope(
-                    control, identity.run_id, identity.spec_id, identity.execution_id
+            classified = self.ledger.find(
+                identity.run_id, "retry.decided", f"{operation_id}:{lost.dispatch}"
+            )
+            ambiguous = (
+                guard_ambiguous
+                and classified is None
+                and not (
+                    stop is not None
+                    and stop.data["confirmed_gone"]
+                    and stop.data["reason"] == "deadline"
                 )
-                control.quarantine(parent, "worker_stop_unconfirmed")
-            if not (held or control.blocked(key)) and (
-                self.ledger.find(
-                    identity.run_id, "retry.decided", f"{operation_id}:{lost.dispatch}"
-                )
-                is None
-            ):
+            )
+            if ambiguous and not held:
+                hold(MODEL_OUTCOME_UNVERIFIED)
+            elif held and not control.quarantined(key):
+                hold("worker_stop_unconfirmed")
+            if not (held or control.blocked(key)) and classified is None:
                 self._audit(identity.run_id, operation_id, lost.dispatch, _transient())
             self._settle(identity.run_id, operation_id, lost, DispatchOutcome.ABANDONED)
-        if control.blocked(key):
+        if control.blocked(key) or guard_ambiguous:
             for operation in run.operations.values():
                 if (
                     operation.kind != "model"
@@ -1175,13 +1199,30 @@ class AgentGraph:
                 settled = self.ledger.find(
                     identity.run_id, "model.settled", f"{operation_id}:{ordinal}"
                 )
+                if settled is None or settled.data["execution_id"] != key:
+                    continue
+                outcome = Settlement.model_validate(settled.data["settlement"]).outcome
                 if (
-                    settled is not None
-                    and settled.data["execution_id"] == key
-                    and Settlement.model_validate(settled.data["settlement"]).outcome
-                    == DispatchOutcome.ABANDONED
+                    guard_ambiguous
+                    and outcome
+                    in (
+                        DispatchOutcome.RESPONDED,
+                        DispatchOutcome.REJECTED,
+                    )
+                    and self.ledger.find(
+                        identity.run_id, "agent.correction", str(operation_id)
+                    )
+                    is None
                 ):
-                    return operation_id
+                    if not self.ledger.model_outcome_held(
+                        identity.run_id, operation_id
+                    ):
+                        hold(MODEL_OUTCOME_UNVERIFIED)
+                    return operation_id, True
+                if control.blocked(key) and outcome == DispatchOutcome.ABANDONED:
+                    return operation_id, self.ledger.model_outcome_held(
+                        identity.run_id, operation_id
+                    )
         return None
 
     def _settle(

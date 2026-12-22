@@ -129,6 +129,7 @@ from navora.contracts.lifecycle import (
     TransitionRejected,
 )
 from navora.contracts.model import (
+    MODEL_OUTCOME_UNVERIFIED,
     ChargeBasis,
     ChargeLimits,
     ChargeTotals,
@@ -2016,6 +2017,21 @@ class Ledger:
             )
         return f"release:{scope}:{fact.event_id if fact else 'unverified'}"
 
+    def model_outcome_held(self, run_id: UUID, operation_id: UUID) -> bool:
+        with self._connect() as db:
+            row = self._find_row(db, run_id, "model.requested", str(operation_id))
+            requested = decode_ledger_event(row[0]) if row else None
+            if (
+                not isinstance(requested, CommittedEvent)
+                or requested.execution_id is None
+            ):
+                return False
+            latest = self._latest_containment(db, run_id, str(requested.execution_id))
+            return (
+                latest is not None
+                and latest.data.get("reason") == MODEL_OUTCOME_UNVERIFIED
+            )
+
     def _release_model_quarantine(
         self, run_id: UUID, operation_id: UUID, decision_id: UUID
     ) -> bool:
@@ -2038,6 +2054,11 @@ class Ledger:
                 return False
             scope = str(request.execution_id)
             latest = self._latest_containment(db, run_id, scope)
+            if (
+                latest is not None
+                and latest.data.get("reason") == MODEL_OUTCOME_UNVERIFIED
+            ):
+                return False
             if latest is not None and latest.type == "control.released":
                 if latest.operation_id != operation_id:
                     return False

@@ -1137,10 +1137,14 @@ def model_charges(
         elif event.type == "model.settled":
             owner, task, held = charges[event.key]
             usage = Settlement.model_validate(data["settlement"]).usage
-            overrun |= detect_overrun and held.cost_usd > 0 and (
-                usage.input_tokens > held.input_tokens
-                or usage.output_tokens > held.output_tokens
-                or usage.cost_usd > held.cost_usd
+            overrun |= (
+                detect_overrun
+                and held.cost_usd > 0
+                and (
+                    usage.input_tokens > held.input_tokens
+                    or usage.output_tokens > held.output_tokens
+                    or usage.cost_usd > held.cost_usd
+                )
             )
             charges[event.key] = (owner, task, usage)
         elif (

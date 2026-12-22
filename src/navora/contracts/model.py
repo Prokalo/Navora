@@ -17,6 +17,7 @@ from navora.tools.contracts import ToolCall
 
 Money = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+MODEL_OUTCOME_UNVERIFIED = "model_outcome_unverified"
 
 
 class Usage(Record):

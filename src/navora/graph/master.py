@@ -44,6 +44,7 @@ from navora.contracts.execution import (
 from navora.contracts.identity import AttemptIdentity
 from navora.contracts.intake import SpecIntake, orchestrator_input
 from navora.contracts.lifecycle import Cause
+from navora.contracts.model import MODEL_OUTCOME_UNVERIFIED
 from navora.contracts.planning import NormalizedPlan, PlanError, normalize_plan
 from navora.contracts.state import (
     TERMINAL,
@@ -2461,6 +2462,8 @@ class MasterGraph:
         if failure["status"] != Status.PAUSED.value or "escalate" in failure:
             return None
         cancel = ("cancel", step) if failure.get("model_pause") else None
+        if failure.get("code") == MODEL_OUTCOME_UNVERIFIED:
+            return cancel
         node = RESUMABLE.get(step)
         if (
             cancel
