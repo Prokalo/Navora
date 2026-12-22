@@ -615,6 +615,7 @@ def test_safety_checks_distinguish_authorization_and_charges(
 
     for kind in tool_events:
         append(kind, tool)
+    append("model.requested", model)
     append(
         "model.reserved",
         model,

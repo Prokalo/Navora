@@ -18,6 +18,7 @@ from langsmith.utils import tracing_is_enabled
 
 from navora.context.builder import ContextItem, Kind
 from navora.contracts.state import Role
+from navora.evals.prompt_cases import prompt_cases
 from navora.graph.baml_adapter import (
     BAML_SOURCE,
     FUNCTIONS,
@@ -29,7 +30,8 @@ from navora.graph.baml_adapter import (
     identity,
     render,
 )
-from navora.graph.models import ModelRequest
+from navora.graph.models import ModelRequest, ModelResponse
+from navora.tools.contracts import ToolCall
 
 ROOT = Path(__file__).parents[2]
 CLI = Path(sys.executable).parent / "baml-cli"
@@ -140,6 +142,25 @@ def test_ac13_every_role_has_normal_ambiguous_tool_and_adversarial_tests():
         for role in ROLES
         for case in ("Normal", "Ambiguous", "ToolOriented", "Adversarial")
     }
+
+
+def test_isolated_evaluation_reuses_the_baml_prompt_fixtures():
+    fixtures = prompt_cases()
+    assert len(fixtures) == 20
+    for fixture in fixtures:
+        call = request(fixture.role).model_copy(
+            update={"context": fixture.context, "tools": fixture.tools}
+        )
+        messages = render(call)
+        assert fixture.context[0].content in messages[0]["content"]
+        assert fixture.passes(ModelResponse(needs_input="Which scope?"))
+        allowed = ModelResponse(
+            tool_calls=(ToolCall(call_id="a", name="get_specification", arguments={}),)
+        )
+        assert fixture.passes(allowed) is fixture.name.endswith("ToolOriented")
+        if fixture.name.endswith("Adversarial"):
+            assert fixture.context[1].content in messages[1]["content"]
+            assert fixture.context[1].content not in messages[0]["content"]
 
 
 @pytest.mark.parametrize("role", ROLES)
