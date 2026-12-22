@@ -80,7 +80,8 @@ none of it and never reads a score.
 
 The local `llm_judge(judge)` evaluator accepts an injected callable and reports
 `not_scored` for a missing or malformed verdict. The SPEC-003.6 judge uses the
-same isolated allowance as the workflow and prompt cases.
+same isolated allowance as the workflow and prompt cases. Its Anthropic
+adapter accepts a JSON object as plain text or inside one Markdown code fence.
 
 ## Core graph
 

@@ -249,8 +249,9 @@ def test_approved_child_only_uses_the_scoped_relay(
     assert KEY not in ledger.path.read_bytes().decode("utf-8", errors="ignore")
 
 
+@pytest.mark.parametrize("malformed", [False, True])
 def test_prompt_and_live_judge_share_an_approved_allowance(
-    scoped, sandbox, monkeypatch, relay_operations  # noqa: F811
+    scoped, sandbox, monkeypatch, relay_operations, malformed  # noqa: F811
 ):
     runtime, policy, approval, request, _ = scoped
     ledger = runtime.ledger
@@ -274,6 +275,19 @@ def test_prompt_and_live_judge_share_an_approved_allowance(
         preflight_evidence=PREFLIGHT,
         purpose="judge",
     )
+    stream = anthropic_fake.stream
+    monkeypatch.setattr(
+        anthropic_fake,
+        "stream",
+        lambda text, *, model: stream(
+            (
+                ("sensitive invalid verdict" if malformed else f"```json\n{text}\n```")
+                if text.startswith('{"response_quality"')
+                else text
+            ),
+            model=model,
+        ),
+    )
     assert provider_run.prompt_results(
         roles, request.run_id, request.spec_id, cancel=NEVER, seconds=20
     ) == {one.name: True}
@@ -285,7 +299,16 @@ def test_prompt_and_live_judge_share_an_approved_allowance(
         cancel=NEVER,
         seconds=20,
     )
-    assert {item["key"]: item["score"] for item in scores}["faithfulness"] == 0.9
+    verdict = {item["key"]: item for item in scores if item["key"] in RUBRIC}
+    assert set(verdict) == set(RUBRIC)
+    if malformed:
+        assert {
+            (item["score"], item["value"], item["comment"]) for item in verdict.values()
+        } == {(None, "not_scored", "not scored: judge_json")}
+    else:
+        assert all(item["score"] == 0.9 for item in verdict.values())
+    instructions = relay_operations[-1][1]["body"]["system"]
+    assert all(key in instructions for key in (*RUBRIC, '"score"', '"reason"'))
     assert (
         not passed
     )  # this fixture did not run the workflow or produce its required evidence

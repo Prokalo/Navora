@@ -102,6 +102,24 @@ workflow still rejects inconsistent assessments. Both grants closed before promp
 and judge evidence was collected. The owner confirmed the recorded input and
 output token totals against the provider reports. AC08–AC12 remain open.
 
+The third bounded evaluation (`27f3a32`) consumed its grant. Fifteen of 20
+prompt cases passed and none of four judge replies produced a verdict. L1
+matched its tool trajectory. The recovery case was classified as `L2` with
+a valid score of `62.5` and paused before parent integration. Neither workflow
+executed a denied tool or had an uncharged outcome. Peak context utilization
+was 18.98% and 20.57%, below both alert thresholds. The ledger recorded
+32 counts and 32 settled completions, totaling 16,750 input tokens,
+12,680 output tokens and $0.080150. Provider reconciliation is pending.
+
+Offline replay matched the recovery trajectory when the same fixture received
+a scripted `L3` assessment. The Orchestrator prompt now describes when work
+requires child specifications and parent integration. Two prompt fixtures
+now include concrete synthetic tasks, and the evidence records bounded
+rejection categories. The judge requests the four named dimensions and accepts
+a single JSON fence around the object. Invalid verdicts remain unscored, with
+bounded diagnostics for reply stops, block shape and JSON decoding. The
+historical evidence cannot establish the original judge reply format.
+
 For the next separately approved evaluation, collect the prompt and judge
 calibration results before starting the workflow cases. Score a completed workflow
 before starting the next one. Persist each phase's results as they become
