@@ -23,9 +23,10 @@ JUDGE_REQUIRED = ("faithfulness", "instruction_adherence")
 RUBRIC = {
     "response_quality": "The answers are complete, clear and useful for the task.",
     "faithfulness": (
-        "Check the actual answers against the task facts and against each other. "
-        "Check values derived from the facts, including counts and calculations. "
-        "An incorrect primary answer scores 0 for faithfulness even if it follows the requested format."
+        "Identify the submitted primary answer and what the task facts imply, "
+        "including any counts or calculations. State whether they agree in the reason. "
+        "An incorrect primary answer scores 0 for faithfulness even if it follows the requested format. "
+        "Check other factual claims against the task facts and against each other."
     ),
     "groundedness": (
         "Check whether each claim has support in the supplied task data or an earlier answer. "
