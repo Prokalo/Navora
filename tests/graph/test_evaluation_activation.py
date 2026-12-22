@@ -307,8 +307,13 @@ def test_prompt_and_live_judge_share_an_approved_allowance(
         } == {(None, "not_scored", "not scored: judge_json")}
     else:
         assert all(item["score"] == 0.9 for item in verdict.values())
-    instructions = relay_operations[-1][1]["body"]["system"]
+    sent = relay_operations[-1][1]["body"]
+    instructions = sent["system"]
     assert all(key in instructions for key in (*RUBRIC, '"score"', '"reason"'))
+    assert "Derive any verifiable answer from the task facts" in instructions
+    payload = json.loads(sent["messages"][-1]["content"])
+    assert payload["rubric"] == RUBRIC
+    assert "An incorrect primary answer scores 0" in payload["rubric"]["faithfulness"]
     assert (
         not passed
     )  # this fixture did not run the workflow or produce its required evidence
