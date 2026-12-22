@@ -27,6 +27,11 @@ Factory work begins with an input specification (`spec.md`). The Orchestrator as
 
 L1 skips explicit research and planning. L2 follows the full explicit RPI route. L3 decomposes the work, runs L1/L2 sub-pipelines in parallel, and integrates the completed child branches into one parent branch. The scoring rubric for L1–L3 and parallel execution mechanics remain open (Section 6).
 
+The Orchestrator prompt uses these routes as classification guidance. L2 work
+can be planned, implemented and validated as one specification. Work that
+requires separately testable child specifications, ordered integration and
+parent-level verification belongs on the L3 route.
+
 ## 2. Pipeline (standalone spec, child sub-spec, or integrated parent)
 
 ### 2.1 Standalone spec and parent delivery pipeline

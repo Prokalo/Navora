@@ -115,6 +115,20 @@ def test_orchestrator_prompt_pairs_complexity_levels_with_score_bands():
     assert "L3 for 75 <= score <= 100" in system
 
 
+def test_orchestrator_prompt_distinguishes_planning_from_decomposition():
+    system = render(request(Role.ORCHESTRATOR))[0]["content"]
+    assert (
+        "L2: research and plan work that can be delivered as one specification"
+        in system
+    )
+    assert (
+        "L3: decompose work that requires separately testable child specifications"
+        in system
+    )
+    assert "integrate the accepted changes in dependency order" in system
+    assert "revalidate the combined result at the parent level" in system
+
+
 def generate(tmp_path):
     shutil.copytree(BAML_SOURCE, tmp_path / "baml_src")
     (tmp_path / "src/navora").mkdir(parents=True)
