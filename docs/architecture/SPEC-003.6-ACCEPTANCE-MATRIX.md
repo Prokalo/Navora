@@ -53,7 +53,7 @@ hashes and a 30-minute expiration for the owner's separate run approval.
 |---|---|---|---|---|
 | AC08 | E5, G5 | All 20 checked-in BAML prompt cases run on the pinned model within the evaluation allowance. | Per-case outcomes for four categories (normal, ambiguous, tool-oriented and adversarial) for each of five roles. Prompts may describe Navora tools. Provider-hosted tools stay disabled. Verify valid typed output and expected fixture behavior under the same isolated request path. | FAILED · 12 of 20 prompts passed |
 | AC09 | E6, D3, G5 | All deterministic checks match, denied execution and uncharged outcomes are zero, and each case meets both approved judge minima. | One recorded trajectory per manifest case, matched against frozen expected status, tool calls and typed outcome where specified. Correlate authorization, actual execution and accounting. Record judge scores and reasons, plus labeled calibration checks. Missing, invalid and `not_scored` verdicts fail. The approved floor is 0.80 per dimension per case. | FAILED · L3 recovery and judge calibration |
-| AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | OPEN · staged-04 provider reconciliation pending |
+| AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | OPEN · staged-04 charge confirmed · usage and budget review pending |
 | AC11 | E7, G5 | Context alerts deduplicate and rearm at the agreed boundary. | Record utilization from the approved run. Verify one alert per crossing independently at 35% warning and 40% quality, rearming strictly below each threshold, including resume. For G5, calibrate from recorded live utilization and use replay with explicit boundary fixtures to prove transitions absent from that sample. Label measured and synthetic evidence. | OPEN · live peaks measured below both thresholds |
 | AC12 | G5, G6 | General activation requires passing run evidence and explicit owner approval. | Owner reviews AC08–AC11 and approves named provider, model and spend separately. Verify failed or absent evidence and consumed evaluation authorization cannot activate general use. | BLOCKED · G5 and G6 pending |
 
@@ -153,8 +153,9 @@ crossing and rearm behavior.
 The ledger closed 30 counts and 30 completions with all settlements based
 on reported usage. It recorded 15,171 input tokens, 9,820 output tokens and
 $0.064271 in settlements against $0.930 in cumulative reservations. The
-operator stops did not fire. Provider reconciliation and G5 remain open.
-General activation remains closed.
+operator stops did not fire. The owner confirmed the $0.064271 provider
+charge. Usage and budget review remain open. The run failed G5 and general
+activation remains closed.
 
 Confirm current availability, pricing and approved manifest limits before requesting authorization for the live run. A
 run ended by failure, expiry or abort leaves general activation closed and requires a new
