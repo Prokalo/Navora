@@ -108,6 +108,13 @@ def request(role, *extra):
     )
 
 
+def test_orchestrator_prompt_pairs_complexity_levels_with_score_bands():
+    system = render(request(Role.ORCHESTRATOR))[0]["content"]
+    assert "L1 for 0 <= score < 50" in system
+    assert "L2 for 50 <= score < 75" in system
+    assert "L3 for 75 <= score <= 100" in system
+
+
 def generate(tmp_path):
     shutil.copytree(BAML_SOURCE, tmp_path / "baml_src")
     (tmp_path / "src/navora").mkdir(parents=True)

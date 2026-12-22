@@ -14,8 +14,8 @@ class ToolRequest {
 }
 
 class OrchestratorFinal {
-  complexity_level "L1" | "L2" | "L3"
-  complexity_score float @description("0 to 100")
+  complexity_level "L1" | "L2" | "L3" @description("Match the complexity score: L1 for 0 <= score < 50, L2 for 50 <= score < 75, L3 for 75 <= score <= 100.")
+  complexity_score float @description("Score from 0 to 100. Use the matching complexity level without rounding.")
   risk_assessment string
   execution_strategy string
 }

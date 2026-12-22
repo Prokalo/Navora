@@ -105,7 +105,7 @@ def test_a_malformed_assessment_exhausts_correction_and_offers_cancellation(
     assert factory.world.performed == []
 
 
-@pytest.mark.parametrize("claimed", [assessment(20, L3), assessment(90, L1)])
+@pytest.mark.parametrize("claimed", [assessment(42, L2), assessment(90, L1)])
 def test_an_inconsistent_assessment_blocks_without_reclassifying(tmp_path, claimed):
     factory = Factory(tmp_path, scripts={"orchestrator:root": [claimed]})
     outcome = factory.start()

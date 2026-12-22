@@ -90,8 +90,8 @@ class OrchestratorDecision(BaseModel):
     needs_input: typing.Optional[str] = None
 
 class OrchestratorFinal(BaseModel):
-    complexity_level: typing.Union[typing_extensions.Literal['L1'], typing_extensions.Literal['L2'], typing_extensions.Literal['L3']]
-    complexity_score: float = Field(description='0 to 100')
+    complexity_level: typing.Union[typing_extensions.Literal['L1'], typing_extensions.Literal['L2'], typing_extensions.Literal['L3']] = Field(description='Match the complexity score: L1 for 0 <= score < 50, L2 for 50 <= score < 75, L3 for 75 <= score <= 100.')
+    complexity_score: float = Field(description='Score from 0 to 100. Use the matching complexity level without rounding.')
     risk_assessment: str
     execution_strategy: str
 
