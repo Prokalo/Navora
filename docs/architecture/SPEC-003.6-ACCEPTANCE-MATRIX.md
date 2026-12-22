@@ -164,8 +164,10 @@ empty fields and tool argument format. Specification research cites the source
 labels in its prompt and leaves hypotheses empty. Integration diagnosis uses
 the child IDs and evidence references supplied by the diagnostic graph. Offline
 regressions cover the two staged-04 Researcher validation failures and a valid
-reply. The frozen L1 and L3 trajectories matched in a scripted rehearsal using
-the BAML adapter for parent specification research.
+reply. The Researcher guidance is in the BAML prompt so an interrupted
+invocation can still rebuild the same graph context manifest. The frozen L1
+and L3 trajectories matched in a scripted rehearsal using the BAML adapter
+for parent specification research.
 
 The judge compares the submitted answer to the task facts, including derived
 values, when scoring faithfulness. Groundedness assesses evidentiary support.

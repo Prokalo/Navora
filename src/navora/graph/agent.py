@@ -108,11 +108,7 @@ from navora.watchdog import (
 logger = logging.getLogger(__name__)
 INSTRUCTIONS = {
     Role.ORCHESTRATOR: "Assess complexity, risk and dependencies of the specification.",
-    Role.RESEARCHER: (
-        "Investigate the questions and cite evidence for every finding. "
-        "Copy the source labels exactly from the supporting data block headers into source_refs. "
-        "List every source_refs entry in sources. Put questions without supporting evidence in open_questions."
-    ),
+    Role.RESEARCHER: "Investigate the questions and cite evidence for every finding.",
     Role.PLANNER: "Produce ordered steps or an L1/L2 decomposition. Cover the supplied requirement_keys and criterion_keys.",
     Role.BUILDER: "Implement the step inside the assigned workspace using the supplied dependency_versions.",
     Role.REVIEWER: "Independently judge the artifacts against the success criteria.",
@@ -933,20 +929,12 @@ class AgentGraph:
 
     def _items(self, state: AgentState) -> tuple[ContextItem, ...]:
         request = state["request"]
-        instructions = INSTRUCTIONS[request.role]
-        if request.role == Role.RESEARCHER:
-            instructions += (
-                " For failure hypotheses, copy affected_spec_ids only from the supplied child UUIDs "
-                "and evidence_refs only from the supplied diagnostic evidence references."
-                if state["diagnosis_id"] is not None
-                else " Set hypotheses to [] for specification research."
-            )
         return (
             ContextItem(
                 ref="instructions",
                 kind=Kind.INSTRUCTIONS,
                 trusted=True,
-                content=f"{instructions} {_UNTRUSTED}",
+                content=f"{INSTRUCTIONS[request.role]} {_UNTRUSTED}",
             ),
             ContextItem(
                 ref="specification",

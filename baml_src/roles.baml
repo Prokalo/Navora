@@ -73,6 +73,11 @@ function ResearcherStep(instructions: string, tools: string, trusted: ContextTur
     {{ _.role("system") }}
     {{ TrustBoundary() }}
     Role: {{ instructions }}
+    Copy the source labels exactly from the supporting data block headers into source_refs.
+    List every source_refs entry in sources. Put questions without supporting evidence in open_questions.
+    Set hypotheses to [] for ordinary specification research. When diagnosing a recorded integration failure,
+    copy affected_spec_ids only from the supplied child UUIDs and evidence_refs only from the supplied
+    diagnostic evidence references.
     {{ DecisionProtocol() }}
     {% for turn in trusted %}
     {{ turn.content }}
