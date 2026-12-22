@@ -1621,6 +1621,45 @@ def test_ta_baml_prompt_renders_typed_planner_coverage_and_builder_versions(worl
         assert all(field in system["content"] for field in instruction_fields)
 
 
+def test_ta_specification_research_cites_prompt_sources_without_hypotheses(world):
+    research = {
+        "findings": [
+            {
+                "description": "The specification asks q",
+                "source_refs": ["specification"],
+            }
+        ],
+        "sources": ["specification"],
+        "open_questions": [],
+        "hypotheses": [],
+    }
+    model = Script(
+        final(
+            research
+            | {
+                "hypotheses": [
+                    {"origin": "child", "root_cause": "r", "affected_spec_ids": ["api"]}
+                ],
+            }
+        ),
+        final(research | {"sources": ["unknown"]}),
+        final(research),
+    )
+    result = world.run(model, role=Role.RESEARCHER)
+
+    assert result.status == Status.COMPLETED
+    assert result.output.findings[0].source_refs == result.output.sources
+    assert result.output.hypotheses == ()
+    uuid_error, sources_error = world.events("agent.correction")
+    assert "affected_spec_ids" in uuid_error.data["feedback"]
+    assert "Finding references an unknown source" in sources_error.data["feedback"]
+    system, user = render(model.requests[0])
+    assert 'source="specification"' in user["content"]
+    assert "Copy the source labels exactly" in system["content"]
+    assert "List every source_refs entry in sources" in system["content"]
+    assert "Set hypotheses to []" in system["content"]
+
+
 def test_ta_mismatched_tool_reply_never_reaches_model_context(
     world, tmp_path, monkeypatch
 ):
