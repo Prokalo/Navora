@@ -55,6 +55,9 @@ type_map = {
     "types.PlannerFinal": types.PlannerFinal,
     "stream_types.PlannerFinal": stream_types.PlannerFinal,
 
+    "types.QuestionDecision": types.QuestionDecision,
+    "stream_types.QuestionDecision": stream_types.QuestionDecision,
+
     "types.ResearcherDecision": types.ResearcherDecision,
     "stream_types.ResearcherDecision": stream_types.ResearcherDecision,
 
@@ -66,6 +69,9 @@ type_map = {
 
     "types.ReviewerFinal": types.ReviewerFinal,
     "stream_types.ReviewerFinal": stream_types.ReviewerFinal,
+
+    "types.ToolDecision": types.ToolDecision,
+    "stream_types.ToolDecision": stream_types.ToolDecision,
 
     "types.ToolRequest": types.ToolRequest,
     "stream_types.ToolRequest": stream_types.ToolRequest,

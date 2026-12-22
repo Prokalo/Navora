@@ -14,8 +14,9 @@ from importlib.metadata import files as distribution_files
 from importlib.metadata import version
 from pathlib import Path
 
+from baml_py.errors import BamlError
 from langsmith import tracing_context
-from pydantic import JsonValue, ValidationError
+from pydantic import ValidationError
 
 from navora.baml_client.inlinedbaml import get_baml_files
 from navora.baml_client.sync_client import b as _generated
@@ -46,6 +47,12 @@ b = _generated.with_options(env=OFFLINE_ENV)
 FUNCTIONS = {
     role: f"{role.name.capitalize()}Step" for role in Role if role in ROLE_SCHEMAS
 }
+DECISION_PAYLOADS = {
+    "TOOLS": "tool_calls",
+    "FINAL": "final",
+    "NEEDS_INPUT": "needs_input",
+}
+DECISION_SHAPE = "A decision is exactly one of tools, final or a question"
 
 
 class TransportReply(Record):
@@ -130,42 +137,96 @@ def render(request: ModelRequest) -> list[dict[str, str]]:
     return prompt.body.json()["messages"]
 
 
+def _json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON object key")
+    return result
+
+
+def _json_number(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
+
+
+def _parse_json(raw: str):
+    return json.loads(
+        raw,
+        object_pairs_hook=_json_object,
+        parse_float=_json_number,
+        parse_constant=_json_number,
+    )
+
+
 def decode(role: Role, raw: str) -> ModelResponse:
-    """Parse a raw model reply into one decision: tool calls, a final candidate, or a question."""
+    """Validate a tagged BAML reply before producing the existing graph response."""
     try:
-        decision = getattr(b.parse, FUNCTIONS[role])(raw)
-    except Exception as error:
-        raise InvalidDecision("Model reply did not parse") from error
-    chosen = [
-        bool(decision.tool_calls),
-        decision.final is not None,
-        decision.needs_input is not None,
-    ]
-    if sum(chosen) != 1:
-        raise InvalidDecision("A decision is exactly one of tools, final or a question")
-    calls = []
-    for call in decision.tool_calls:
+        envelope = _parse_json(raw)
+    except ValueError, RecursionError:
+        raise InvalidDecision("Model reply did not parse") from None
+    kind = envelope.get("kind") if isinstance(envelope, dict) else None
+    field = DECISION_PAYLOADS.get(kind) if isinstance(kind, str) else None
+    if field is None or set(envelope) != {"kind", field}:
+        raise InvalidDecision(DECISION_SHAPE)
+    payload = envelope[field]
+
+    if kind == "NEEDS_INPUT":
+        if not isinstance(payload, str) or not payload.strip():
+            raise InvalidDecision(DECISION_SHAPE)
+        return ModelResponse(needs_input=payload)
+
+    if kind == "FINAL":
+        if not isinstance(payload, dict):
+            raise InvalidDecision(DECISION_SHAPE)
         try:
-            arguments = json.loads(call.arguments_json or "{}")
-        except json.JSONDecodeError as error:
-            raise InvalidDecision("Tool arguments are not JSON") from error
+            ROLE_SCHEMAS[role][1].model_validate_json(json.dumps(payload), strict=True)
+        except RecursionError:
+            raise InvalidDecision("Model reply did not parse") from None
+        except ValidationError as error:
+            feedback = (
+                "unexpected field"
+                if any(item["type"] == "extra_forbidden" for item in error.errors())
+                else problems(error)
+            )
+            raise InvalidDecision(f"Output failed validation: {feedback}") from None
+        # The native parser fills the BAML transport defaults for the graph.
+        try:
+            decision = getattr(b.parse, FUNCTIONS[role])(raw)
+        except BamlError, ValidationError:
+            raise InvalidDecision("Model reply did not parse") from None
+        return ModelResponse(
+            final=decision.final.model_dump(mode="json", exclude_none=True)
+        )
+
+    if not isinstance(payload, list) or not payload:
+        raise InvalidDecision(DECISION_SHAPE)
+    calls = []
+    for call in payload:
+        if (
+            not isinstance(call, dict)
+            or set(call) != {"call_id", "name", "arguments_json"}
+            or not all(
+                isinstance(value, str) and value.strip() for value in call.values()
+            )
+        ):
+            raise InvalidDecision(DECISION_SHAPE)
+        try:
+            arguments = _parse_json(call["arguments_json"])
+        except ValueError, RecursionError:
+            raise InvalidDecision("Tool arguments are not JSON") from None
         if not isinstance(arguments, dict):
             raise InvalidDecision("Tool arguments must be an object")
-        calls.append(
-            ToolCall(call_id=call.call_id, name=call.name, arguments=arguments)
-        )
-    final: dict[str, JsonValue] | None = None
-    if decision.final is not None:
-        final = decision.final.model_dump(mode="json", exclude_none=True)
         try:
-            ROLE_SCHEMAS[role][1].model_validate(final)
-        except ValidationError as error:
-            raise InvalidDecision(
-                f"Output failed validation: {problems(error)}"
-            ) from error
-    return ModelResponse(
-        tool_calls=tuple(calls), final=final, needs_input=decision.needs_input
-    )
+            calls.append(
+                ToolCall(
+                    call_id=call["call_id"], name=call["name"], arguments=arguments
+                )
+            )
+        except ValidationError:
+            raise InvalidDecision("Tool arguments are not JSON") from None
+    return ModelResponse(tool_calls=tuple(calls))
 
 
 class BamlModelAdapter:

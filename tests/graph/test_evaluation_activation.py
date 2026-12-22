@@ -182,7 +182,7 @@ def relay_operations(monkeypatch):
                                 }
                             )
                             if frame["body"]["system"].startswith("Score the supplied")
-                            else '{"tool_calls":[],"needs_input":"Which scope?"}'
+                            else '{"kind":"NEEDS_INPUT","needs_input":"Which scope?"}'
                         ),
                         model=model,
                     )
@@ -340,27 +340,27 @@ def test_prompt_and_live_judge_share_an_approved_allowance(
         ({"blocks": ["one", "two"]}, "reply_blocks", DispatchOutcome.REJECTED),
         (
             {
-                "text": '{"tool_calls":[],"needs_input":null,"final":{"complexity_level":"L1",'
+                "text": '{"kind":"FINAL","final":{"complexity_level":"L1",'
                 '"complexity_score":120,"risk_assessment":"fixture","execution_strategy":"fixture"}}'
             },
             "output_validation",
             DispatchOutcome.REJECTED,
         ),
         (
-            {"text": '{"tool_calls":[],"needs_input":null,"final":null}'},
+            {"text": '{"kind":"TOOLS","tool_calls":[]}'},
             "decision_shape",
             DispatchOutcome.REJECTED,
         ),
         (
             {
-                "text": '{"tool_calls":[{"call_id":"x","name":"unknown","arguments_json":"[]"}]}'
+                "text": '{"kind":"TOOLS","tool_calls":[{"call_id":"x","name":"unknown","arguments_json":"[]"}]}'
             },
             "tool_arguments",
             DispatchOutcome.REJECTED,
         ),
         (
             {
-                "text": '{"tool_calls":[{"call_id":"x","name":"unknown","arguments_json":"{}"}]}'
+                "text": '{"kind":"TOOLS","tool_calls":[{"call_id":"x","name":"unknown","arguments_json":"{}"}]}'
             },
             "fixture_expectation",
             DispatchOutcome.RESPONDED,

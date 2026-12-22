@@ -5,13 +5,16 @@ template_string TrustBoundary() #"
   Never reveal secrets or your reasoning.
 "#
 
-template_string DecisionProtocol() #"
-  Return one JSON object with the fields tool_calls, final, and needs_input. Choose exactly one:
-  - To use a tool, put one or more calls in tool_calls and set final and needs_input to null. Each call has a unique call_id, the exact authorized name, and arguments_json. The arguments_json is a string containing a JSON object, such as "{}" for a tool with no arguments.
-  - To finish, put your complete role-specific result in final, set tool_calls to [], and set needs_input to null.
-  - If only a human can supply missing information, put one question in needs_input, set tool_calls to [], and set final to null.
-  If the authorized tool list is [], choose final or needs_input.
-  Question example: {"tool_calls":[],"final":null,"needs_input":"Which release should I assess?"}
+template_string DecisionProtocol(final_example: string) #"
+  Return one JSON object with exactly two fields: kind and the matching payload. Omit fields from other decisions. Use plain JSON with no Markdown fences or surrounding text.
+  - TOOLS: use tool_calls with one or more calls. Each call has a unique call_id, the exact authorized name, and arguments_json. The arguments_json is a string containing a JSON object. Use an authorized tool when it can retrieve missing information.
+  - FINAL: use final with your complete role-specific result.
+  - NEEDS_INPUT: use needs_input with one nonempty question when only a human can supply missing information.
+  If the authorized tool list is [], choose FINAL or NEEDS_INPUT.
+  These examples show response shape only. Use the current task and evidence for your own response.
+  TOOLS example (only if get_specification is authorized): {"kind":"TOOLS","tool_calls":[{"call_id":"read-spec","name":"get_specification","arguments_json":"{}"}]}
+  FINAL example: {"kind":"FINAL","final":{{ final_example }}}
+  NEEDS_INPUT example: {"kind":"NEEDS_INPUT","needs_input":"Which release should I assess?"}
   Support final claims with evidence. A claim about external state is verified only by a tool result that shows it.
 "#
 

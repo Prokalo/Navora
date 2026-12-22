@@ -214,8 +214,10 @@ identity uses the same source digest in an installed wheel and a checkout.
 - Regenerate: `uv run baml-cli generate` (`tests/unit/test_baml.py` fails on drift).
 - List the prompt tests: `uv run baml-cli test --list`. Do not run them without
   `--list`: they would call a live model.
-- `navora.graph.baml_adapter` renders prompts and decodes replies locally.
-  Without a configured transport, `complete()` raises `LiveInferenceDisabled`.
+- `navora.graph.baml_adapter` renders prompts and decodes replies locally. A
+  reply has a `kind` of `TOOLS`, `FINAL`, or `NEEDS_INPUT` and only the matching
+  payload (`tool_calls`, `final`, or `needs_input`). Without a configured
+  transport, `complete()` raises `LiveInferenceDisabled`.
 
 ### Scoped provider evaluation
 

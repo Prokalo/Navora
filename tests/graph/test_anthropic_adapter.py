@@ -40,13 +40,13 @@ FINAL = {"artifacts": ["a"], "implementation_notes": ["n"], "self_check_passed":
 CALL = {"call_id": "c1", "name": "delete_everything", "arguments_json": "{}"}
 
 
-def reply(**decision):
-    return json.dumps({"tool_calls": [], "final": None, "needs_input": None} | decision)
+def reply(kind, **decision):
+    return json.dumps({"kind": kind, **decision})
 
 
 def answer(**options):
     """A provider script item: a fresh stream for each request."""
-    return lambda http: stream(reply(final=FINAL), **options)
+    return lambda http: stream(reply("FINAL", final=FINAL), **options)
 
 
 def request(*context, tools=(), config=None):
@@ -176,11 +176,11 @@ def test_p04_the_pinned_provider_and_model_are_accepted():
 UNUSABLE = {
     "empty": lambda: stream(""),
     "not-a-decision": lambda: stream("hello"),
-    "two-decisions": lambda: stream(reply(needs_input="?", tool_calls=[CALL])),
+    "two-decisions": lambda: stream(reply("TOOLS", needs_input="?", tool_calls=[CALL])),
     "breaks-the-role-contract": lambda: stream(
-        reply(final=FINAL | {"artifacts": [""]})
+        reply("FINAL", final=FINAL | {"artifacts": [""]})
     ),
-    "two-blocks": lambda: stream(blocks=[reply(final=FINAL)] * 2),
+    "two-blocks": lambda: stream(blocks=[reply("FINAL", final=FINAL)] * 2),
     "no-block": lambda: stream(blocks=[]),
 }
 
@@ -237,7 +237,7 @@ def test_judge_scores_only_a_complete_verdict(reply_format, score):
 # P06: tools are data.
 def test_p06_no_tool_definition_is_sent_and_a_tool_like_reply_is_only_data():
     schema = {"name": "get_file", "parameters": {}}
-    adapter, transport = make(lambda http: stream(reply(tool_calls=[CALL])))
+    adapter, transport = make(lambda http: stream(reply("TOOLS", tool_calls=[CALL])))
     response = adapter.complete(request(note(), tools=(schema,)))
     (body,) = transport.bodies
     assert "tools" not in body and "tool_choice" not in body
@@ -281,7 +281,9 @@ def test_p07_usage_is_the_providers_with_cached_input_counted_as_input():
 # P08: complete but unusable replies keep their exact usage and add no retry of their own.
 @pytest.mark.parametrize("stop", ["max_tokens", "refusal", "pause_turn"])
 def test_p08_a_reply_that_did_not_finish_is_an_invalid_decision_with_exact_usage(stop):
-    adapter, transport = make(lambda http: stream(reply(final=FINAL), stop=stop))
+    adapter, transport = make(
+        lambda http: stream(reply("FINAL", final=FINAL), stop=stop)
+    )
     with pytest.raises(InvalidDecision) as caught:
         adapter.complete(request(note()))
     assert stop in str(caught.value) and caught.value.usage.output_tokens == 30
@@ -330,14 +332,14 @@ def test_p09_a_failure_after_the_request_left_is_transient_but_never_unbilled(fa
 def test_p09_a_stream_that_ends_cleanly_before_its_final_usage_is_not_a_complete_reply(
     after,
 ):
-    adapter, _ = make(lambda http: stream(reply(final=FINAL), eof_after=after))
+    adapter, _ = make(lambda http: stream(reply("FINAL", final=FINAL), eof_after=after))
     with pytest.raises(ModelTransientFailure) as caught:
         adapter.complete(request(note()))
     assert not caught.value.unbilled and caught.value.usage is None
 
 
 def test_p09_a_dropped_stream_is_transient_and_charged():
-    adapter, _ = make(lambda http: stream(reply(final=FINAL), cut_after=3))
+    adapter, _ = make(lambda http: stream(reply("FINAL", final=FINAL), cut_after=3))
     with pytest.raises(ModelTransientFailure) as caught:
         adapter.complete(request(note()))
     assert not caught.value.unbilled
@@ -372,7 +374,7 @@ def test_p09_a_rejected_request_is_a_terminal_failure_and_still_charged(status):
 def test_p10_the_deadline_ends_a_call_the_provider_never_answers():
     release = threading.Event()
     adapter, transport = make(
-        lambda http: release.wait(30) and stream(reply(final=FINAL))
+        lambda http: release.wait(30) and stream(reply("FINAL", final=FINAL))
     )
     started = time.monotonic()
     with pytest.raises(DeadlineExceeded) as caught:
@@ -385,7 +387,7 @@ def test_p10_the_deadline_ends_a_call_the_provider_never_answers():
 def test_p10_a_cancel_ends_a_call_the_provider_never_answers():
     release, token, outcome = threading.Event(), CancelToken(), []
     adapter, transport = make(
-        lambda http: release.wait(30) and stream(reply(final=FINAL))
+        lambda http: release.wait(30) and stream(reply("FINAL", final=FINAL))
     )
 
     def call():
@@ -415,7 +417,9 @@ def test_p10_the_deadline_is_total_not_a_gap_between_chunks():
 
 
 def test_p10_a_reply_that_arrives_after_the_deadline_is_not_accepted():
-    adapter, _ = make(lambda http: time.sleep(0.5) or stream(reply(final=FINAL)))
+    adapter, _ = make(
+        lambda http: time.sleep(0.5) or stream(reply("FINAL", final=FINAL))
+    )
     with pytest.raises(DeadlineExceeded) as caught:
         adapter.complete(request(note()), seconds=0.2)
     assert not caught.value.unbilled
@@ -425,7 +429,9 @@ def test_p10_a_result_that_lands_after_the_deadline_between_polls_is_dropped(
     monkeypatch,
 ):
     monkeypatch.setattr("navora.providers.anthropic_messages.POLL", 5)
-    adapter, _ = make(lambda http: time.sleep(0.3) or stream(reply(final=FINAL)))
+    adapter, _ = make(
+        lambda http: time.sleep(0.3) or stream(reply("FINAL", final=FINAL))
+    )
     with pytest.raises(DeadlineExceeded) as caught:
         adapter.complete(request(note()), seconds=0.1)
     assert not caught.value.unbilled
@@ -629,7 +635,7 @@ def test_p15_a_retryable_failure_is_charged_and_retried_by_the_runtime_not_the_s
 
 def test_p15_a_refusal_is_charged_what_it_reported_then_corrected(rig):
     result, sends = run(
-        rig, lambda http: stream(reply(final=FINAL), stop="refusal"), answer()
+        rig, lambda http: stream(reply("FINAL", final=FINAL), stop="refusal"), answer()
     )
 
     assert result.status == Status.COMPLETED and len(sends) == 2

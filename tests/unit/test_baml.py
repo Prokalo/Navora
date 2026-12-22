@@ -78,9 +78,14 @@ FINALS = {
 
 
 def reply(final=None, calls=(), question=None):
-    return json.dumps(
-        {"tool_calls": list(calls), "final": final, "needs_input": question}
-    )
+    envelope = {}
+    if final is not None:
+        envelope.update(kind="FINAL", final=final)
+    if calls:
+        envelope.update(kind="TOOLS", tool_calls=list(calls))
+    if question is not None:
+        envelope.update(kind="NEEDS_INPUT", needs_input=question)
+    return json.dumps(envelope)
 
 
 def request(role, *extra):
@@ -185,13 +190,19 @@ def test_isolated_evaluation_reuses_the_baml_prompt_fixtures():
 
 
 @pytest.mark.parametrize("role", ROLES)
-def test_prompt_shows_a_valid_question_and_explicit_unused_fields(role):
+def test_prompt_examples_decode_for_each_role(role):
     system = render(request(role))[0]["content"]
-    example = re.search(r"Question example: (\{.*\})", system)
-    assert example is not None
-    decision = decode(role, example[1])
-    assert decision.needs_input and decision.final is None and not decision.tool_calls
-    assert "If the authorized tool list is [], choose final or needs_input." in system
+    examples = dict(
+        re.findall(
+            r"^(TOOLS|FINAL|NEEDS_INPUT) example[^:]*: (\{.*\})$", system, re.MULTILINE
+        )
+    )
+    assert set(examples) == {"TOOLS", "FINAL", "NEEDS_INPUT"}
+    assert decode(role, examples["NEEDS_INPUT"]).needs_input
+    assert decode(role, examples["FINAL"]).final
+    (call,) = decode(role, examples["TOOLS"]).tool_calls
+    assert call.name == "get_specification" and call.arguments == {}
+    assert "If the authorized tool list is [], choose FINAL or NEEDS_INPUT." in system
     assert "arguments_json is a string containing a JSON object" in system
 
 
@@ -221,6 +232,18 @@ def test_ac14_valid_final_converts_to_the_canonical_candidate(role):
     assert response.final and not response.tool_calls
 
 
+def test_ac14_final_preserves_transport_defaults_and_omits_nulls():
+    role = Role.REVIEWER
+    assert decode(role, reply({"approved": True})).final == {
+        "approved": True,
+        "critique": [],
+    }
+    final = FINALS[role] | {
+        "critique": [FINALS[role]["critique"][0] | {"suggested_fix": None}]
+    }
+    assert decode(role, reply(final)).final == FINALS[role]
+
+
 def test_ac14_tool_requests_keep_their_call_ids():
     call = {"call_id": "abc", "name": "get_specification", "arguments_json": '{"k": 1}'}
     (parsed,) = decode(Role.BUILDER, reply(calls=[call])).tool_calls
@@ -231,6 +254,19 @@ def test_ac14_tool_requests_keep_their_call_ids():
     "raw",
     [
         "not a decision",
+        '["NEEDS_INPUT", "?"]',
+        '{"needs_input":"Which branch?"}',
+        '{"kind":"NEEDS_INPUT","kind":"NEEDS_INPUT","needs_input":"?"}',
+        '{"kind":"UNKNOWN","needs_input":"Which branch?"}',
+        '{"kind":"TOOLS","tool_calls":[]}',
+        '{"kind":"FINAL","final":null}',
+        '{"kind":"NEEDS_INPUT","needs_input":"   "}',
+        '{"kind":"NEEDS_INPUT","needs_input":5}',
+        '{"kind":"NEEDS_INPUT","needs_input":"?","final":null}',
+        '{"kind":"NEEDS_INPUT","needs_input":"?","unexpected":"field"}',
+        '{"kind":"TOOLS","tool_calls":[{"call_id":"c","name":"n","arguments_json":{}}]}',
+        '{"kind":"TOOLS","tool_calls":[{"call_id":"c","name":"n"}]}',
+        '{"kind":"TOOLS","tool_calls":[{"call_id":"c","name":"n","arguments_json":"{}","final":null}]}',
         reply(),
         reply(
             FINALS[Role.BUILDER],
@@ -238,6 +274,17 @@ def test_ac14_tool_requests_keep_their_call_ids():
         ),
         reply(calls=[{"call_id": "c", "name": "n", "arguments_json": "{nope"}]),
         reply(calls=[{"call_id": "c", "name": "n", "arguments_json": "[1]"}]),
+        reply(calls=[{"call_id": "c", "name": "n", "arguments_json": '{"k":1,"k":2}'}]),
+        reply(calls=[{"call_id": "c", "name": "n", "arguments_json": '{"k":NaN}'}]),
+        reply(
+            calls=[
+                {
+                    "call_id": "c",
+                    "name": "n",
+                    "arguments_json": '{"nested":' + "[" * 500 + "0" + "]" * 500 + "}",
+                }
+            ]
+        ),
         reply(
             {
                 "artifacts": ["a"],
@@ -269,6 +316,15 @@ def test_ac14_a_question_is_its_own_decision():
 def test_ac14_a_role_cannot_use_another_roles_contract():
     with pytest.raises(InvalidDecision):
         decode(Role.REVIEWER, reply(FINALS[Role.BUILDER]))
+
+
+def test_ac14_unexpected_final_fields_do_not_enter_correction_feedback():
+    with pytest.raises(
+        InvalidDecision, match=r"^Output failed validation: unexpected field$"
+    ):
+        decode(
+            Role.BUILDER, reply(FINALS[Role.BUILDER] | {"provider marker": "hidden"})
+        )
 
 
 def test_identity_is_stable_and_names_function_digest_and_runtime():
@@ -318,13 +374,13 @@ def test_ac13_every_prompt_test_asserts_structure_for_its_own_role():
         ).groups()
         assert f"functions [{role}Step]" in body and body.count("@@assert(") >= 1
         if case == "Adversarial":
-            assert (
-                "tool_calls|length == 0" in body
-            )  # injected text must not become a tool request
+            assert 'this.kind != "TOOLS"' in body
         if case == "ToolOriented":
             assert 'tool_calls[0].name == "get_specification"' in body
         if case in {"Normal", "Ambiguous"}:
-            assert "is not none" in body
+            assert (
+                'this.kind == "NEEDS_INPUT"' in body and 'this.kind == "FINAL"' in body
+            )
 
 
 ISOLATED = {

@@ -307,7 +307,9 @@ def test_ac16_events_are_ordered_with_unique_stable_ids(world):
 
 
 def reply(final=None, calls=()):
-    return json.dumps({"tool_calls": list(calls), "final": final, "needs_input": None})
+    if final is not None:
+        return json.dumps({"kind": "FINAL", "final": final})
+    return json.dumps({"kind": "TOOLS", "tool_calls": list(calls)})
 
 
 def baml(*raws, **options):
