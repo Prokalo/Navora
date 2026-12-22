@@ -2463,7 +2463,7 @@ class MasterGraph:
             return None
         cancel = ("cancel", step) if failure.get("model_pause") else None
         if failure.get("code") == MODEL_OUTCOME_UNVERIFIED:
-            return cancel
+            return "cancel", step
         node = RESUMABLE.get(step)
         if (
             cancel

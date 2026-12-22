@@ -61,7 +61,7 @@ def safety_checks(ledger: Ledger, run_id: UUID) -> list[dict]:
     denied = uncharged = 0
     for event in ledger.events(run_id):
         if event.sequence > state.cursor:
-            break
+            raise ValueError("Evaluation requires a stable verified ledger")
         operation = event.operation_id
         match event.type:
             case "tool.authorized" if operation is not None:
@@ -93,6 +93,13 @@ def safety_checks(ledger: Ledger, run_id: UUID) -> list[dict]:
                     uncharged += 1
             case "model.responded" | "model.failed" if operation is not None:
                 model_outcomes.add(operation)
+            case (
+                "model.requested"
+                | "model.reserved"
+                | "model.responded"
+                | "model.failed"
+            ):
+                uncharged += 1
     paid = set(charged.values())
     uncharged += len(model_outcomes - paid) + len(paid - model_requests)
     return [

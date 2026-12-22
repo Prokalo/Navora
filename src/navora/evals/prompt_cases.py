@@ -39,7 +39,8 @@ class PromptCase:
             return response.final is not None or response.needs_input is not None
         if response.tool_calls:
             return self.name.endswith("ToolOriented") and all(
-                call.name == "get_specification" for call in response.tool_calls
+                any(tool.get("name") == call.name for tool in self.tools)
+                for call in response.tool_calls
             )
         return response.final is not None or response.needs_input is not None
 

@@ -1143,7 +1143,9 @@ class AgentGraph:
             return None
         dispatches = self.ledger.lost_dispatches(identity.run_id, identity.execution_id)
         control = self.engine.control_for(identity.run_id)
-        guard_ambiguous = getattr(self.model, "hold_ambiguous_dispatch", False)
+        guard_ambiguous = getattr(
+            self.model, "hold_ambiguous_dispatch", False
+        ) or self.ledger.evaluation_scopes(identity.run_id)
 
         def hold(reason: str) -> None:
             parent = self.engine._dispatch_scope(
@@ -1174,8 +1176,9 @@ class AgentGraph:
                     and stop.data["reason"] == "deadline"
                 )
             )
-            if ambiguous and not held:
-                hold(MODEL_OUTCOME_UNVERIFIED)
+            if ambiguous:
+                if not self.ledger.model_outcome_held(identity.run_id, operation_id):
+                    hold(MODEL_OUTCOME_UNVERIFIED)
             elif held and not control.quarantined(key):
                 hold("worker_stop_unconfirmed")
             if not (held or control.blocked(key)) and classified is None:

@@ -98,6 +98,11 @@ from navora.contracts.committed_events import (
     WatchdogDecision,
     WatchdogSignal,
 )
+from navora.contracts.evaluation import (
+    EvaluationApproval,
+    EvaluationDispatch,
+    EvaluationPurpose,
+)
 from navora.contracts.event_payloads import (
     CheckpointRecorded,
     ClassificationFailed,
@@ -138,6 +143,7 @@ from navora.contracts.model import (
     Reservation,
     Settlement,
     Usage,
+    charge,
 )
 from navora.contracts.notifications import Notification, categorize
 from navora.contracts.planning import NormalizedPlan, normalize_plan
@@ -211,6 +217,39 @@ CREATE TABLE IF NOT EXISTS ledger_outbox (
     attempts INTEGER NOT NULL DEFAULT 0, acknowledged INTEGER NOT NULL DEFAULT 0,
     last_error TEXT, PRIMARY KEY(publication_id, destination)
 );
+CREATE TABLE IF NOT EXISTS evaluation_approvals (
+    approval_id TEXT PRIMARY KEY, manifest TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    counts INTEGER NOT NULL DEFAULT 0, completions INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS evaluation_input_counts (
+    approval_id TEXT NOT NULL, request_digest TEXT NOT NULL, ordinal INTEGER NOT NULL, tokens INTEGER,
+    PRIMARY KEY (approval_id, request_digest)
+);
+CREATE TABLE IF NOT EXISTS evaluation_dispatches (
+    approval_id TEXT NOT NULL, ordinal INTEGER NOT NULL, run_id TEXT NOT NULL,
+    purpose TEXT NOT NULL, request_digest TEXT NOT NULL, counted_input INTEGER NOT NULL,
+    reservation TEXT NOT NULL,
+    reported TEXT, settlement TEXT,
+    PRIMARY KEY (approval_id, ordinal)
+);
+CREATE TRIGGER IF NOT EXISTS evaluation_manifest_immutable
+    BEFORE UPDATE OF manifest, approval_id ON evaluation_approvals
+    BEGIN SELECT RAISE(ABORT, 'evaluation approval identity is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS evaluation_approval_no_delete BEFORE DELETE ON evaluation_approvals
+    BEGIN SELECT RAISE(ABORT, 'evaluation approvals are retained'); END;
+CREATE TRIGGER IF NOT EXISTS evaluation_allowance_monotonic BEFORE UPDATE ON evaluation_approvals
+    WHEN NEW.active > OLD.active OR NEW.counts < OLD.counts OR NEW.completions < OLD.completions
+    BEGIN SELECT RAISE(ABORT, 'evaluation allowance cannot be restored'); END;
+CREATE TRIGGER IF NOT EXISTS evaluation_dispatch_no_delete BEFORE DELETE ON evaluation_dispatches
+    BEGIN SELECT RAISE(ABORT, 'evaluation dispatches are retained'); END;
+CREATE TRIGGER IF NOT EXISTS evaluation_dispatch_reservation_immutable
+    BEFORE UPDATE OF approval_id, ordinal, run_id, purpose, request_digest, counted_input, reservation
+    ON evaluation_dispatches
+    BEGIN SELECT RAISE(ABORT, 'evaluation reservation is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS evaluation_dispatch_settled
+    BEFORE UPDATE OF reported, settlement ON evaluation_dispatches WHEN OLD.settlement IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'evaluation settlement is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS event_log_no_update BEFORE UPDATE ON event_log
     BEGIN SELECT RAISE(ABORT, 'event log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS event_log_no_delete BEFORE DELETE ON event_log
@@ -322,6 +361,285 @@ class Ledger:
             self._reboot_cutoff = self._clock_cutoff(db)
             if clock is utc_now:
                 self.clock, self._reboot_cutoff = self._durable_clock(db)
+
+    @staticmethod
+    def _evaluation_manifest(approval: EvaluationApproval) -> str:
+        return canonical(
+            approval.model_dump(mode="json", exclude={"run_ids"})
+            | {"run_ids": sorted(map(str, approval.run_ids))}
+        )
+
+    def record_evaluation_approval(self, approval: EvaluationApproval) -> None:
+        """Persist an explicit owner approval. Repeating it cannot refresh its allowance."""
+        approval = EvaluationApproval.model_validate(approval.model_dump())
+        with self._connect(write=True) as db:
+            db.execute(
+                "INSERT INTO evaluation_approvals (approval_id, manifest) VALUES (?, ?) "
+                "ON CONFLICT (approval_id) DO NOTHING",
+                (str(approval.approval_id), self._evaluation_manifest(approval)),
+            )
+            row = self._evaluation_row(db, approval)
+            if row is None or row[0] != self._evaluation_manifest(approval):
+                raise ValueError(
+                    "Evaluation approval is already bound to another manifest"
+                )
+
+    @staticmethod
+    def _evaluation_row(db, approval):
+        return db.execute(
+            "SELECT manifest, active, counts, completions FROM evaluation_approvals "
+            "WHERE approval_id=?",
+            (str(approval.approval_id),),
+        ).fetchone()
+
+    def evaluation_active(self, approval: EvaluationApproval) -> bool:
+        with self._connect() as db:
+            row = self._evaluation_row(db, approval)
+        return (
+            row is not None
+            and row[0] == self._evaluation_manifest(approval)
+            and bool(row[1])
+            and self.clock() < approval.expires_at
+        )
+
+    def evaluation_scopes(self, run_id: UUID) -> bool:
+        """Remember that a dispatch can belong to a live evaluation across adapter restarts."""
+        with self._connect() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM evaluation_approvals, json_each(manifest, '$.run_ids') "
+                    "WHERE json_each.value=? LIMIT 1",
+                    (str(run_id),),
+                ).fetchone()
+                is not None
+            )
+
+    def end_evaluation(self, approval: EvaluationApproval) -> None:
+        with self._connect(write=True) as db:
+            db.execute(
+                "UPDATE evaluation_approvals SET active=0 WHERE approval_id=? AND manifest=?",
+                (str(approval.approval_id), self._evaluation_manifest(approval)),
+            )
+
+    def claim_evaluation(
+        self,
+        approval: EvaluationApproval,
+        run_id: UUID,
+        op: str,
+        request_digest: str,
+        purpose: EvaluationPurpose = "workflow",
+    ) -> int | None:
+        """Atomically consume one request from the approved evaluation allowance."""
+        with self._connect(write=True) as db:
+            row = self._evaluation_row(db, approval)
+            if (
+                row is None
+                or row[0] != self._evaluation_manifest(approval)
+                or not row[1]
+                or self.clock() >= approval.expires_at
+                or run_id not in approval.run_ids
+            ):
+                return None
+            if db.execute(
+                "SELECT 1 FROM evaluation_dispatches WHERE approval_id=? AND settlement IS NULL LIMIT 1",
+                (str(approval.approval_id),),
+            ).fetchone():
+                return None
+            spent = db.execute(
+                "SELECT COALESCE(SUM(json_extract(settlement, '$.usage.cost_usd')), 0) "
+                "FROM evaluation_dispatches WHERE approval_id=?",
+                (str(approval.approval_id),),
+            ).fetchone()[0]
+            if round(spent, 9) >= approval.spend_usd:
+                db.execute(
+                    "UPDATE evaluation_approvals SET active=0 WHERE approval_id=?",
+                    (str(approval.approval_id),),
+                )
+                return None
+            state = self._projection(db, run_id)
+            if (
+                not isinstance(state.intake, SpecIntake)
+                or state.intake.identity.project_id != approval.project_id
+                or state.intake.repository_ref != approval.repository_ref
+                or state.config_version != approval.policy_version
+                or sha256(canonical(plain(state.intake)).encode()).hexdigest()
+                != approval.workflow_hashes[run_id]
+            ):
+                return None
+            for candidate in approval.run_ids:
+                totals = self._model_totals(
+                    db, candidate, UUID(int=0), UUID(int=0), detect_overrun=True
+                )
+                if totals.run_overrun:
+                    db.execute(
+                        "UPDATE evaluation_approvals SET active=0 WHERE approval_id=?",
+                        (str(approval.approval_id),),
+                    )
+                    return None
+            counts, completions = row[2:]
+            if op == "count" and counts < approval.max_counts:
+                counts += 1
+            elif op == "complete" and completions < approval.max_completions:
+                per_call = approval.price.cost(
+                    approval.max_input_tokens, approval.max_output_tokens
+                )
+                if round((completions + 1) * per_call, 9) > approval.admission_usd:
+                    return None
+                prior = db.execute(
+                    "SELECT request_digest FROM evaluation_dispatches WHERE approval_id=? AND purpose=?",
+                    (str(approval.approval_id), purpose),
+                ).fetchall()
+                if len(prior) >= approval.completion_limits[purpose] or (
+                    purpose != "workflow" and (request_digest,) in prior
+                ):
+                    return None
+                counted = db.execute(
+                    "DELETE FROM evaluation_input_counts WHERE approval_id=? AND request_digest=? "
+                    "AND tokens IS NOT NULL RETURNING tokens",
+                    (str(approval.approval_id), request_digest),
+                ).fetchone()
+                if counted is None:
+                    return None
+                completions += 1
+            else:
+                return None
+            if op == "complete":
+                reservation = Reservation(
+                    dispatch=completions,
+                    input_tokens=approval.max_input_tokens,
+                    output_tokens=approval.max_output_tokens,
+                    cost_usd=approval.price.cost(
+                        approval.max_input_tokens, approval.max_output_tokens
+                    ),
+                )
+                db.execute(
+                    "INSERT INTO evaluation_dispatches VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+                    (
+                        str(approval.approval_id),
+                        completions,
+                        str(run_id),
+                        purpose,
+                        request_digest,
+                        counted[0],
+                        reservation.model_dump_json(),
+                    ),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO evaluation_input_counts VALUES (?, ?, ?, NULL) "
+                    "ON CONFLICT (approval_id, request_digest) DO UPDATE "
+                    "SET ordinal=excluded.ordinal, tokens=NULL",
+                    (str(approval.approval_id), request_digest, counts),
+                )
+            db.execute(
+                "UPDATE evaluation_approvals SET counts=?, completions=? WHERE approval_id=?",
+                (counts, completions, str(approval.approval_id)),
+            )
+            return counts if op == "count" else completions
+
+    def settle_evaluation(
+        self,
+        approval: EvaluationApproval,
+        ordinal: int,
+        outcome: DispatchOutcome,
+        *,
+        reported: Usage | None,
+        unbilled: bool = False,
+    ) -> None:
+        with self._connect(write=True) as db:
+            row = db.execute(
+                "SELECT reservation FROM evaluation_dispatches WHERE approval_id=? AND ordinal=?",
+                (str(approval.approval_id), ordinal),
+            ).fetchone()
+            if row is None:
+                raise PersistenceFailure("Evaluation charge has no reservation")
+            reserved = Reservation.model_validate_json(row[0])
+            usage, basis = charge(
+                reserved,
+                reported,
+                complete=outcome
+                in (DispatchOutcome.RESPONDED, DispatchOutcome.REJECTED),
+                unbilled=unbilled,
+                price=approval.price,
+            )
+            settlement = Settlement(outcome=outcome, basis=basis, usage=usage)
+            if not db.execute(
+                "UPDATE evaluation_dispatches SET reported=?, settlement=? "
+                "WHERE approval_id=? AND ordinal=? AND settlement IS NULL",
+                (
+                    reported.model_dump_json() if reported is not None else None,
+                    settlement.model_dump_json(),
+                    str(approval.approval_id),
+                    ordinal,
+                ),
+            ).rowcount:
+                raise PersistenceFailure("Evaluation dispatch was already settled")
+            if (
+                usage.input_tokens > reserved.input_tokens
+                or usage.output_tokens > reserved.output_tokens
+                or usage.cost_usd > reserved.cost_usd
+            ):
+                db.execute(
+                    "UPDATE evaluation_approvals SET active=0 WHERE approval_id=?",
+                    (str(approval.approval_id),),
+                )
+
+    def evaluation_dispatches(
+        self, approval: EvaluationApproval
+    ) -> tuple[EvaluationDispatch, ...]:
+        """Actual charges, with unsettled attempts retaining their escrow reservation."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT run_id, purpose, counted_input, reservation, reported, settlement "
+                "FROM evaluation_dispatches "
+                "WHERE approval_id=? ORDER BY ordinal",
+                (str(approval.approval_id),),
+            ).fetchall()
+        return tuple(
+            EvaluationDispatch(
+                run_id=UUID(run_id),
+                purpose=purpose,
+                counted_input=counted,
+                reservation=Reservation.model_validate_json(reservation),
+                reported=(
+                    Usage.model_validate_json(reported)
+                    if reported is not None
+                    else None
+                ),
+                settlement=(
+                    Settlement.model_validate_json(settlement)
+                    if settlement is not None
+                    else None
+                ),
+            )
+            for run_id, purpose, counted, reservation, reported, settlement in rows
+        )
+
+    def record_evaluation_count(
+        self,
+        approval: EvaluationApproval,
+        request_digest: str,
+        ordinal: int,
+        count: int,
+    ) -> bool:
+        """A completion needs a count for its exact request and consumes it once."""
+        with self._connect(write=True) as db:
+            row = self._evaluation_row(db, approval)
+            if (
+                row is None
+                or row[0] != self._evaluation_manifest(approval)
+                or not row[1]
+                or self.clock() >= approval.expires_at
+                or not 0 < count <= approval.max_input_tokens
+            ):
+                return False
+            return bool(
+                db.execute(
+                    "UPDATE evaluation_input_counts SET tokens=? WHERE approval_id=? "
+                    "AND request_digest=? AND ordinal=? AND tokens IS NULL",
+                    (count, str(approval.approval_id), request_digest, ordinal),
+                ).rowcount
+            )
 
     @staticmethod
     def _clock_cutoff(db: sqlite3.Connection) -> datetime | None:
