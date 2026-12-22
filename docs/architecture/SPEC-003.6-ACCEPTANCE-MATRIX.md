@@ -198,6 +198,59 @@ tokens, totaling $0.154381. The interrupted Reviewer dispatch retains its
 $0.031 reservation. Provider reconciliation is pending. G5 failed and
 general activation remains closed.
 
+### Phase 1 offline remediation
+
+- **AC08.** The seven staged-05 rejections came from the exact-one check
+  after BAML parsed the reply. Its single error covered both zero and multiple
+  populated fields. The historical raw replies were unavailable, so the
+  per-reply pattern could not be recovered. Offline tests exercise missing
+  and mixed decisions. Each role now requests a tagged `TOOLS`, `FINAL` or
+  `NEEDS_INPUT` reply and shows all three examples. The decoder checks that
+  only the matching payload is present, then returns the existing graph
+  response type. The Orchestrator adversarial and Researcher normal fixtures
+  now supply concrete tasks. The cases to repeat are
+  `OrchestratorToolOriented`, `OrchestratorAdversarial`, `ResearcherNormal`,
+  `ResearcherAmbiguous`, `ResearcherToolOriented`, `PlannerToolOriented`, and
+  `BuilderToolOriented`.
+- **AC09 judge.** The recorded contradiction verdict identified that the
+  answer was `3` and the task had two entries. It assigned groundedness
+  zero and faithfulness `1.00`. The judge prompt now requires the submitted
+  and expected answers and their agreement in the faithfulness reason before
+  the score. It applies the existing zero-faithfulness rule for an incorrect
+  primary answer. Offline tests preserve the raw verdict and keep calibration
+  expectations out of the judge input.
+- **AC09 workflows.** The L1 review precedes mock test execution. The
+  staged-05 Builder named files in a synthetic repository, and the Reviewer
+  paused for missing implementation evidence. Offline replay covers both
+  the filename-only pause and completion with an inline implementation
+  proposal and expected examples for review. The revised L1 fixture matched
+  all eight frozen tool calls. The L3 planner proposed a
+  fourth child for the failure scenario, while the frozen trajectory has
+  three children. The revised L3 fixture pins the child names and dependency
+  order (`db`, `api`, `ui`) and assigns integration recovery to the parent.
+  Its scripted rehearsal attributed the failure to `api` and matched all
+  27 frozen tool calls. Both revised intakes are in `tests/graph/fixtures/`.
+- **AC10.** An offline slow-response simulation exercises relay buffering
+  and the gap between receiving provider bytes and writing a settlement.
+  The staged-05 supervisor could reach its settlement-based idle stop during
+  that gap. The historical records cannot establish whether dispatch 40 was
+  streaming or billed. Its reservation, reconciliation requirement and
+  historical grant status still apply.
+
+Offline regressions include `test_prompt_examples_decode_for_each_role`,
+`test_judge_compares_before_scoring_without_seeing_calibration_label`, and
+the five cases in `tests/graph/test_evaluation_workflow.py`. The first
+`make all` run crossed macOS clamshell sleep and reported 19 mock recovery
+and diagnosis failures. All 19 passed in the targeted rerun after the host
+resumed. The full rerun at `0b0ebb3`, with eight pytest workers and an idle
+sleep assertion, passed Black, Ruff, ty and all 3,760 tests with 95% combined
+coverage. Both offline demos completed on macOS arm64 with Python 3.14.7.
+
+Phase 2 requires separate approval of an exact manifest for the seven failed
+prompt cases and three judge calibration cases. Its results will determine
+whether to proceed to a separately approved full G5 run. General activation
+requires passing G5 evidence and the separate G6 owner decision.
+
 Confirm current availability, pricing and approved manifest limits before requesting authorization for the live run. A
 run ended by failure, expiry or abort leaves general activation closed and requires a new
 explicit decision before any further live evaluation.
