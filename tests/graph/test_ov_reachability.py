@@ -48,6 +48,8 @@ ENTRY_MODULES = {
     # Child entry points: they run only inside an admitted sandbox, started by sandbox/process.py.
     "sandbox/child.py",
     "sandbox/runner.py",
+    # Trusted relay runs one fixed HTTPS operation from the isolated child's pipe.
+    "sandbox/provider_egress.py",
 }
 # Method dispatch by name; the names are graph node names, mock operations and roles.
 DISPATCH = {

@@ -1,0 +1,69 @@
+"""Limits and identity of an owner-approved, single provider evaluation."""
+
+from datetime import datetime
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import Field, model_validator
+
+from navora.contracts.model import (
+    Digest,
+    ModelPrice,
+    Money,
+    Reservation,
+    Settlement,
+    Usage,
+)
+from navora.contracts.state import Budget, Count, Record
+
+MODEL = "claude-haiku-4-5-20251001"
+PRICE = ModelPrice(input_per_mtok=1, output_per_mtok=5)
+PositiveMoney = Annotated[Money, Field(gt=0)]
+EvaluationPurpose = Literal["workflow", "prompt", "judge"]
+
+
+class EvaluationDispatch(Record):
+    run_id: UUID
+    purpose: EvaluationPurpose
+    counted_input: Budget
+    reservation: Reservation
+    reported: Usage | None
+    settlement: Settlement | None
+
+
+class EvaluationApproval(Record):
+    approval_id: UUID
+    project_id: UUID
+    run_ids: frozenset[UUID] = Field(min_length=1)
+    workflow_hashes: dict[UUID, Digest]
+    repository_ref: str = Field(min_length=1)
+    policy_version: str = Field(min_length=1)
+    fixture_sha: Digest
+    rubric_sha: Digest
+    preflight_sha: Digest
+    expires_at: datetime
+    model: Literal["claude-haiku-4-5-20251001"]
+    price: ModelPrice
+    spend_usd: PositiveMoney
+    admission_usd: PositiveMoney
+    max_input_tokens: Budget
+    max_output_tokens: Budget
+    max_counts: Budget
+    max_completions: Budget
+    completion_limits: dict[EvaluationPurpose, Count]
+    judge_minimum: Annotated[float, Field(ge=0.8, le=1)] = 0.8
+
+    @model_validator(mode="after")
+    def bounded(self):
+        if (
+            self.expires_at.utcoffset() is None
+            or self.workflow_hashes.keys() != self.run_ids
+            or self.completion_limits.keys() != {"workflow", "prompt", "judge"}
+            or self.price != PRICE
+            or self.admission_usd >= self.spend_usd
+            or self.max_input_tokens + self.max_output_tokens > 200_000
+        ):
+            raise ValueError(
+                "Evaluation approval does not have compatible finite limits"
+            )
+        return self

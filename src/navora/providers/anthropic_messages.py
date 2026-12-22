@@ -6,6 +6,8 @@ Needs the `anthropic` extra. Nothing opens a connection until the adapter is con
 which only SPEC-003.6 does.
 """
 
+import base64
+import json
 import math
 import os
 import threading
@@ -22,7 +24,9 @@ except ImportError as error:
 
 from navora.backoff import parse_retry_after
 from navora.clock import utc_now
+from navora.contracts.evaluation import MODEL as EVALUATION_MODEL
 from navora.contracts.model import ProviderRecord, Usage
+from navora.contracts.state import Role
 from navora.graph.baml_adapter import (
     BamlModelAdapter,
     TransportReply,
@@ -40,6 +44,7 @@ from navora.graph.models import (
     ModelTransientFailure,
     ProviderFailure,
 )
+from navora.sandbox.provider_egress import ENDPOINTS, MAX_FRAME
 
 PROVIDER = "anthropic"
 BASE_URL = "https://api.anthropic.com"  # never read from the environment (PC12)
@@ -56,6 +61,58 @@ FINISHED = {"end_turn", "stop_sequence"}
 type Call[T] = Callable[[anthropic.Anthropic], T]
 # One absolute deadline per `complete`, started before the prompt is rendered (PC08); `send` runs in the same context.
 DEADLINE: ContextVar[Deadline | None] = ContextVar("anthropic_deadline", default=None)
+
+
+class RelayTransport(httpx2.BaseTransport):
+    """Send one SDK request over the inherited relay pipes instead of opening a network connection."""
+
+    def __init__(self, fds: tuple[int, int]):
+        self.fds = fds
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST" or str(request.url) not in {
+            BASE_URL + path for path in ENDPOINTS.values()
+        }:
+            raise httpx2.ConnectError("Provider endpoint refused", request=request)
+        try:
+            with (
+                os.fdopen(self.fds[0], "rb") as reader,
+                os.fdopen(self.fds[1], "wb") as writer,
+            ):
+                frame = (
+                    json.dumps({"body": json.loads(request.read())}).encode() + b"\n"
+                )
+                if len(frame) > MAX_FRAME:
+                    raise ValueError("Provider relay request exceeded its limit")
+                writer.write(frame)
+                writer.flush()
+                reply = json.loads(reader.readline(MAX_FRAME + 1))
+                return httpx2.Response(
+                    reply["status"],
+                    headers=reply["headers"],
+                    content=base64.b64decode(reply["body"], validate=True),
+                    request=request,
+                )
+        except KeyError, OSError, ValueError, TypeError:
+            raise httpx2.ReadError("Provider relay failed", request=request) from None
+
+
+def relay_adapter(
+    *,
+    capacity: int,
+    output_reserve: int,
+    relay_fds: tuple[int, int],
+    judge: bool = False,
+) -> AnthropicModelAdapter:
+    adapter = AnthropicJudgeAdapter if judge else AnthropicModelAdapter
+    return adapter(
+        EVALUATION_MODEL,
+        api_key="isolated-relay",
+        capacity=capacity,
+        output_reserve=output_reserve,
+        activated=True,
+        http_transport=RelayTransport(relay_fds),
+    )
 
 
 def unsafe_environment() -> list[str]:
@@ -109,6 +166,10 @@ def classify(error: Exception, record: ProviderRecord) -> Exception:
 
 class AnthropicModelAdapter(BamlModelAdapter):
     """One Messages request per `complete`: no SDK retries, no tools, no provider state, no fallback model."""
+
+    @staticmethod
+    def render(request: ModelRequest) -> list[dict[str, str]]:
+        return render(request)
 
     def __init__(
         self,
@@ -281,7 +342,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
         deadline = Deadline(seconds)
         self.admit(request)
         deadline.check(cancel, sent=False)
-        messages = render(request)
+        messages = self.render(request)
         system, turns = split(messages)
         timeout = min(deadline.remaining(), READ_BACKSTOP)
         counted = self.guard(
@@ -307,3 +368,24 @@ class AnthropicModelAdapter(BamlModelAdapter):
             return super().complete(request, cancel=cancel, seconds=seconds)
         finally:
             DEADLINE.reset(token)
+
+
+class AnthropicJudgeAdapter(AnthropicModelAdapter):
+    """A plain JSON transport for the isolated evaluation judge's separate rubric."""
+
+    @staticmethod
+    def render(request: ModelRequest) -> list[dict[str, str]]:
+        return [
+            {"role": "system" if item.trusted else "user", "content": item.content}
+            for item in request.context
+        ]
+
+    @staticmethod
+    def decode(role: Role, raw: str) -> ModelResponse:
+        try:
+            result = json.loads(raw)
+            if not isinstance(result, dict):
+                raise TypeError("Judge output is not an object")
+            return ModelResponse(final=result)
+        except (ValueError, TypeError) as error:
+            raise InvalidDecision("The judge did not return a JSON object") from error

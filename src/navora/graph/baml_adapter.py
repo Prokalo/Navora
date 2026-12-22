@@ -176,6 +176,14 @@ class BamlModelAdapter:
     adapter as a mock so the graph's real-inference budget gates still apply.
     """
 
+    @staticmethod
+    def render(request: ModelRequest) -> list[dict[str, str]]:
+        return render(request)
+
+    @staticmethod
+    def decode(role: Role, raw: str) -> ModelResponse:
+        return decode(role, raw)
+
     def __init__(
         self,
         capacity: int,
@@ -208,7 +216,7 @@ class BamlModelAdapter:
             raise ProviderCancelled("Cancelled before the request", unbilled=True)
         if seconds <= 0:
             raise DeadlineExceeded("No time left for the request", unbilled=True)
-        messages = render(request)
+        messages = self.render(request)
         reply = self.transport(messages, cancel=cancel, seconds=seconds)
         if isinstance(reply, str):
             reply = TransportReply(text=reply)
@@ -220,7 +228,7 @@ class BamlModelAdapter:
                 prompt_digest=prompt_digest(messages),
             )
         try:
-            response = decode(request.role, reply.text)
+            response = self.decode(request.role, reply.text)
         except InvalidDecision as invalid:  # billed, so it keeps what the reply cost
             raise InvalidDecision(
                 str(invalid), usage=reply.usage, provider=provider

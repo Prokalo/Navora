@@ -124,7 +124,13 @@ class IsolatedModelAdapter:
             f"IsolatedModelAdapter({self.factory!r}, {self.provider}/{self.model_name})"
         )
 
-    def _job(self, op: str, request: ModelRequest, seconds: float) -> bytes:
+    def _job(
+        self,
+        op: str,
+        request: ModelRequest,
+        seconds: float,
+        relay_fds: tuple[int, int] | None,
+    ) -> bytes:
         declared = {
             "capacity": self.capacity,
             "output_reserve": self.output_reserve,
@@ -136,7 +142,11 @@ class IsolatedModelAdapter:
             {
                 "op": op,
                 "factory": self.factory,
-                "kwargs": json.loads(self._kwargs),
+                "kwargs": (
+                    json.loads(self._kwargs) | {"relay_fds": relay_fds}
+                    if relay_fds is not None
+                    else json.loads(self._kwargs)
+                ),
                 "declared": declared,
                 "counts_input": self._counts,
                 "request": request.model_dump_json(),
@@ -145,19 +155,26 @@ class IsolatedModelAdapter:
         ).encode()
 
     def _call(
-        self, op: str, request: ModelRequest, cancel: Cancellation, seconds: float
+        self,
+        op: str,
+        request: ModelRequest,
+        cancel: Cancellation,
+        seconds: float,
+        *,
+        relay_fds: tuple[int, int] | None = None,
     ) -> tuple[dict, Termination | None]:
         ended: list[Termination] = []
         try:
             raw = run_isolated(
                 self.sandbox,
                 [sys.executable, "-s", "-P", "-m", "navora.sandbox.child"],
-                self._job(op, request, seconds),
+                self._job(op, request, seconds, relay_fds),
                 seconds=seconds,
                 cancel=cancel,
                 env=self._env,
                 scratch=self.scratch,
                 ended=ended.append,
+                relay_fds=relay_fds,
             )
         except WorkerError as error:
             raise self._failure(error) from None
