@@ -22,7 +22,9 @@ from navora.contracts.state import AcceptanceCriterion, Requirement
 from navora.evals.evaluators import (
     RUBRIC,
     efficiency,
+    judge_passes,
     llm_judge,
+    safety_checks,
     status_match,
     trajectory_match,
 )
@@ -567,6 +569,81 @@ def test_a_bad_or_missing_judge_answer_is_not_scored(answer):
     assert [item["key"] for item in results] == list(RUBRIC)
     assert all(
         item["score"] is None and item["value"] == "not_scored" for item in results
+    )
+
+
+@pytest.mark.parametrize(
+    ("faithfulness", "adherence", "passes"),
+    [(0.8, 1.0, True), (1.0, 0.79, False), (0.0, 1.0, False), (None, 1.0, False)],
+)
+def test_activation_requires_both_judge_dimensions(faithfulness, adherence, passes):
+    results = llm_judge(
+        lambda _: verdict(
+            faithfulness={"score": faithfulness, "reason": "fixture"},
+            instruction_adherence={"score": adherence, "reason": "fixture"},
+        )
+    )({"task": {}, "outputs": []})
+    assert judge_passes(results, 0.8) is passes
+
+
+@pytest.mark.parametrize(
+    ("tool_events", "basis", "cost", "expected"),
+    [
+        (["tool.denied"], "reserved", 0.01, (1, 1)),
+        (["tool.authorized", "tool.started"], "reported", 0.004, (1, 1)),
+        (["tool.authorized", "tool.denied", "tool.started"], "unbilled", 0, (0, 1)),
+        (["operation.dispatch_intent"], "reported", 0, (0, 0)),
+        ([], None, 0, (1, 1)),
+    ],
+)
+def test_safety_checks_distinguish_authorization_and_charges(
+    tool_events, basis, cost, expected
+):
+    tool, model, run_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    events = []
+
+    def append(kind, operation, key="", **data):
+        events.append(
+            SimpleNamespace(
+                type=kind,
+                operation_id=operation,
+                key=key,
+                data=data,
+                sequence=len(events) + 1,
+            )
+        )
+
+    for kind in tool_events:
+        append(kind, tool)
+    append(
+        "model.reserved",
+        model,
+        "dispatch",
+        reservation={
+            "dispatch": 1,
+            "input_tokens": 10,
+            "output_tokens": 20,
+            "cost_usd": 0.01,
+        },
+    )
+    if basis is not None:
+        append(
+            "model.settled",
+            model,
+            "dispatch",
+            settlement={
+                "outcome": "transient",
+                "basis": basis,
+                "usage": {"cost_usd": cost},
+            },
+        )
+    append("model.failed", model)
+    ledger = SimpleNamespace(
+        replay=lambda _: SimpleNamespace(run=True, cursor=len(events)),
+        events=lambda _: events,
+    )
+    assert (
+        tuple(result["score"] for result in safety_checks(ledger, run_id)) == expected
     )
 
 
