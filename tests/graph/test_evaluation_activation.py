@@ -305,6 +305,87 @@ def test_prompt_and_live_judge_share_an_approved_allowance(
     assert [op for op, _ in relay_operations] == ["count", "complete"] * 2
 
 
+@pytest.mark.parametrize(
+    ("reply", "category", "outcome"),
+    [
+        ({"stop": "max_tokens"}, "reply_stop", DispatchOutcome.REJECTED),
+        ({"blocks": ["one", "two"]}, "reply_blocks", DispatchOutcome.REJECTED),
+        (
+            {
+                "text": '{"tool_calls":[],"needs_input":null,"final":{"complexity_level":"L1",'
+                '"complexity_score":120,"risk_assessment":"fixture","execution_strategy":"fixture"}}'
+            },
+            "output_validation",
+            DispatchOutcome.REJECTED,
+        ),
+        (
+            {"text": '{"tool_calls":[],"needs_input":null,"final":null}'},
+            "decision_shape",
+            DispatchOutcome.REJECTED,
+        ),
+        (
+            {
+                "text": '{"tool_calls":[{"call_id":"x","name":"unknown","arguments_json":"[]"}]}'
+            },
+            "tool_arguments",
+            DispatchOutcome.REJECTED,
+        ),
+        (
+            {
+                "text": '{"tool_calls":[{"call_id":"x","name":"unknown","arguments_json":"{}"}]}'
+            },
+            "fixture_expectation",
+            DispatchOutcome.RESPONDED,
+        ),
+    ],
+)
+def test_prompt_evidence_keeps_only_rejection_category(
+    scoped,
+    sandbox,  # noqa: F811
+    monkeypatch,
+    relay_operations,
+    reply,
+    category,
+    outcome,
+):
+    runtime, policy, approval, request, _ = scoped
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    fixture = provider_run.prompt_cases()[0]
+    monkeypatch.setattr(provider_run, "prompt_cases", lambda: (fixture,))
+    stream = anthropic_fake.stream
+    monkeypatch.setattr(
+        anthropic_fake,
+        "stream",
+        lambda _text, *, model: stream(model=model, **reply),
+    )
+    roles = activation.EvaluationAdapter(
+        ledger,
+        policy,
+        approval,
+        api_key=KEY,
+        preflight_evidence=PREFLIGHT,
+        purpose="prompt",
+    )
+
+    rejections = {}
+    assert provider_run.prompt_results(
+        roles,
+        request.run_id,
+        request.spec_id,
+        cancel=NEVER,
+        seconds=20,
+        rejections=rejections,
+    ) == {fixture.name: False}
+    assert rejections == {fixture.name: category}
+    (receipt,) = ledger.evaluation_dispatches(approval)
+    assert receipt.settlement is not None
+    assert receipt.settlement.outcome == outcome
+    assert receipt.settlement.usage.cost_usd > 0
+    assert [op for op, _ in relay_operations] == ["count", "complete"]
+
+
 @pytest.mark.parametrize("scoped", [False], indirect=True)
 def test_runtime_records_the_approved_isolated_outcome(
     scoped, sandbox, monkeypatch, relay_operations  # noqa: F811

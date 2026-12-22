@@ -26,6 +26,26 @@ from navora.identifiers import derive
 from navora.ledger.store import IntegrityFailure, PersistenceFailure, canonical
 
 
+def _prompt_rejection(error: InvalidDecision) -> str:
+    # shortcut: the isolated child forwards diagnostic text, add typed reasons if other adapters need to report them.
+    message = str(error)
+    match message:
+        case "The reply is not one text block":
+            return "reply_blocks"
+        case "Model reply did not parse":
+            return "baml_parse"
+        case "A decision is exactly one of tools, final or a question":
+            return "decision_shape"
+        case "Tool arguments are not JSON" | "Tool arguments must be an object":
+            return "tool_arguments"
+        case _ if message.startswith("The reply stopped with "):
+            return "reply_stop"
+        case _ if message.startswith("Output failed validation: "):
+            return "output_validation"
+        case _:
+            return "invalid_decision"
+
+
 def prompt_results(
     model: EvaluationAdapter,
     run_id: UUID,
@@ -33,8 +53,9 @@ def prompt_results(
     *,
     cancel: Cancellation,
     seconds: float,
+    rejections: dict[str, str] | None = None,
 ) -> dict[str, bool]:
-    """Use the exact role fixtures without executing tools suggested by their replies."""
+    """Run role fixtures without executing tools and optionally record bounded failure categories."""
     if model.purpose != "prompt":
         raise ValueError("Prompt fixtures require the role adapter")
     results = {}
@@ -51,10 +72,14 @@ def prompt_results(
         try:
             model.count_input(request, cancel=cancel, seconds=seconds)
             answer = model.complete(request, cancel=cancel, seconds=seconds)
-        except InvalidDecision:
+        except InvalidDecision as error:
             results[fixture.name] = False
+            if rejections is not None:
+                rejections[fixture.name] = _prompt_rejection(error)
         else:
             results[fixture.name] = fixture.passes(answer)
+            if rejections is not None and not results[fixture.name]:
+                rejections[fixture.name] = "fixture_expectation"
     return results
 
 
