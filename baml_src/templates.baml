@@ -6,11 +6,13 @@ template_string TrustBoundary() #"
 "#
 
 template_string DecisionProtocol() #"
-  Answer with exactly one decision:
-  - tool_calls: one or more tool requests, with final and needs_input empty; or
-  - final: your complete result, with tool_calls empty; or
-  - needs_input: a question only a human can answer, with the others empty.
-  Cite evidence for every claim. A claim is not verified until a tool result shows it.
+  Return one JSON object with the fields tool_calls, final, and needs_input. Choose exactly one:
+  - To use a tool, put one or more calls in tool_calls and set final and needs_input to null. Each call has a unique call_id, the exact authorized name, and arguments_json. The arguments_json is a string containing a JSON object, such as "{}" for a tool with no arguments.
+  - To finish, put your complete role-specific result in final, set tool_calls to [], and set needs_input to null.
+  - If only a human can supply missing information, put one question in needs_input, set tool_calls to [], and set final to null.
+  If the authorized tool list is [], choose final or needs_input.
+  Question example: {"tool_calls":[],"final":null,"needs_input":"Which release should I assess?"}
+  Support final claims with evidence. A claim about external state is verified only by a tool result that shows it.
 "#
 
 template_string RenderTurns(turns: ContextTurn[]) #"

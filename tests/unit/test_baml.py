@@ -185,6 +185,17 @@ def test_isolated_evaluation_reuses_the_baml_prompt_fixtures():
 
 
 @pytest.mark.parametrize("role", ROLES)
+def test_prompt_shows_a_valid_question_and_explicit_unused_fields(role):
+    system = render(request(role))[0]["content"]
+    example = re.search(r"Question example: (\{.*\})", system)
+    assert example is not None
+    decision = decode(role, example[1])
+    assert decision.needs_input and decision.final is None and not decision.tool_calls
+    assert "If the authorized tool list is [], choose final or needs_input." in system
+    assert "arguments_json is a string containing a JSON object" in system
+
+
+@pytest.mark.parametrize("role", ROLES)
 def test_ac14_prompt_separates_trusted_instructions_from_scoped_data(role):
     attack = ContextItem(
         ref="call:1:c",
