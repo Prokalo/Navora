@@ -727,6 +727,45 @@ def test_ac08_the_two_alerts_fire_at_their_own_thresholds(world):
     }  # cumulative per run
 
 
+def test_context_alerts_rearm_independently_after_utilization_drops(world, monkeypatch):
+    build = ContextBuilder.build
+    peaks = iter((0.40, 0.45, 0.35, 0.40, 0.34, 0.40))
+    notices = []
+
+    def with_peak(self, *args, **kwargs):
+        built = build(self, *args, **kwargs)
+        manifest = built.manifest
+        peak = next(peaks)
+        return built.model_copy(
+            update={
+                "manifest": manifest.model_copy(
+                    update={
+                        "tokens_before": round(peak * manifest.capacity),
+                        "warning": peak >= 0.35,
+                        "quality_alert": peak >= 0.40,
+                    }
+                )
+            }
+        )
+
+    monkeypatch.setattr(ContextBuilder, "build", with_peak)
+    model = Script(
+        *(tools("get_specification", prefix=f"{i}-") for i in range(5)), final()
+    )
+    assert (
+        world.run(model, alert=lambda **notice: notices.append(notice)).status
+        == Status.COMPLETED
+    )
+    assert [
+        event.key.rsplit(":", 1)[1] for event in world.events("context.warning")
+    ] == ["1", "6"]
+    assert [
+        event.key.rsplit(":", 1)[1]
+        for event in world.events("context.quality_exceeded")
+    ] == ["1", "4", "6"]
+    assert len({notice["dedup_key"] for notice in notices}) == len(notices) == 5
+
+
 def test_ac14_only_authorized_tool_schemas_reach_the_prompt(world, tmp_path):
     from navora.tools.contracts import Actor
     from navora.tools.git_tags import fetch_git_tags

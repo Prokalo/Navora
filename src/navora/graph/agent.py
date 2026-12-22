@@ -31,6 +31,7 @@ from navora.context.builder import (
 from navora.contracts.agent import ROLE_SCHEMAS, AgentInput, AgentResult
 from navora.contracts.budgets import counter_key
 from navora.contracts.committed_events import RetryClassified, TimerRecorded
+from navora.contracts.event_payloads import ContextManifest
 from navora.contracts.execution import BudgetKind, Route, ToolStatus, route
 from navora.contracts.handoffs import InvocationBinding
 from navora.contracts.model import (
@@ -1236,7 +1237,16 @@ class AgentGraph:
                 state,
                 _failure(ErrorCategory.INVALID_OUTPUT, "context_invalid", str(error)),
             )
-        key = f"{identity.execution_id}:{state['steps'] + 1}"
+        step = state["steps"] + 1
+        key = f"{identity.execution_id}:{step}"
+        previous = self.ledger.find(
+            identity.run_id, "context.built", f"{identity.execution_id}:{step - 1}"
+        )
+        previous_manifest = (
+            ContextManifest.model_validate(previous.data["manifest"])
+            if previous is not None
+            else None
+        )
         manifest = built.manifest
 
         def record(event_type, data, evidence=()):
@@ -1256,19 +1266,19 @@ class AgentGraph:
                 {"manifest": manifest},
                 tuple(built.offloaded_content.values()),
             )
-        for crossed, event_type, threshold in (
-            (manifest.warning, "context.warning", "warning"),
-            (manifest.quality_alert, "context.quality_exceeded", "quality"),
+        for flag, event_type in (
+            ("warning", "context.warning"),
+            ("quality_alert", "context.quality_exceeded"),
         ):
-            if crossed:
+            if getattr(manifest, flag) and not getattr(previous_manifest, flag, False):
                 record(event_type, {"utilization": manifest.utilization})
                 if self.policy.notifications.emit_context_alerts:
                     self.alert(
                         run_id=identity.run_id,
                         spec_id=identity.spec_id,
                         kind=event_type,
-                        dedup_key=f"context:{identity.execution_id}:{threshold}",
-                        message=f"Context utilization {manifest.utilization:.0%}",
+                        dedup_key=f"context:{key}:{event_type}",
+                        message=f"Context utilization {manifest.tokens_before / manifest.capacity:.0%}",
                     )
         return {"built": built, "context_manifest_ref": evidence_ref(manifest)}
 
