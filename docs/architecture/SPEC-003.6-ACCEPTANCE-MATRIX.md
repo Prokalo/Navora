@@ -157,6 +157,22 @@ operator stops did not fire. The owner confirmed the $0.064271 provider
 charge. Usage and budget review remain open. The run failed G5 and general
 activation remains closed.
 
+### Offline changes after staged-04
+
+Role prompts now define a single JSON decision envelope, including the exact
+empty fields and tool argument format. Specification research cites the source
+labels in its prompt and leaves hypotheses empty. Integration diagnosis uses
+the child IDs and evidence references supplied by the diagnostic graph. Offline
+regressions cover the two staged-04 Researcher validation failures and a valid
+reply. The frozen L1 and L3 trajectories matched in a scripted rehearsal using
+the BAML adapter for parent specification research.
+
+The judge compares the submitted answer to the task facts, including derived
+values, when scoring faithfulness. Groundedness assesses evidentiary support.
+The rubric digest and BAML prompt digest changed. The verdict schema,
+calibration labels and acceptance thresholds still apply. Live acceptance
+requires a new approved manifest and recorded results.
+
 Confirm current availability, pricing and approved manifest limits before requesting authorization for the live run. A
 run ended by failure, expiry or abort leaves general activation closed and requires a new
 explicit decision before any further live evaluation.
