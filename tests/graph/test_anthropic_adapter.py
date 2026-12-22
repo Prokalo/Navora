@@ -17,6 +17,7 @@ from navora.context.builder import ContextItem, Kind
 from navora.contracts.model import ChargeBasis, DispatchOutcome, Usage
 from navora.contracts.state import Role, Status
 from navora.control import CancelToken
+from navora.evals.evaluators import RUBRIC, llm_judge
 from navora.graph.baml_adapter import prompt_digest, render
 from navora.graph.models import (
     DeadlineExceeded,
@@ -28,7 +29,11 @@ from navora.graph.models import (
     ProviderFailure,
 )
 from navora.policy import Policy
-from navora.providers.anthropic_messages import AnthropicModelAdapter, split
+from navora.providers.anthropic_messages import (
+    AnthropicJudgeAdapter,
+    AnthropicModelAdapter,
+    split,
+)
 from navora.tools.contracts import ToolCall
 
 FINAL = {"artifacts": ["a"], "implementation_notes": ["n"], "self_check_passed": True}
@@ -61,10 +66,10 @@ def note(text="build it", kind=Kind.INSTRUCTIONS, trusted=True):
     return ContextItem(ref="note", kind=kind, content=text, trusted=trusted)
 
 
-def make(*script, **options):
+def make(*script, adapter_type=AnthropicModelAdapter, **options):
     transport = Transport(*script)
     options = {"activated": True, "api_key": KEY} | options
-    adapter = AnthropicModelAdapter(
+    adapter = adapter_type(
         MODEL,
         capacity=100_000,
         output_reserve=1_000,
@@ -197,6 +202,36 @@ def test_p05_a_valid_reply_is_a_typed_response():
     adapter, _ = make(answer())
     response = adapter.complete(request(note()))
     assert response.final == FINAL and response.tool_calls == ()
+
+
+@pytest.mark.parametrize(
+    ("reply_format", "score"),
+    [
+        pytest.param("{verdict}", 0.9, id="plain-json"),
+        pytest.param("\n```json\r\n{verdict}\r\n```\n", 0.9, id="json-fence"),
+        pytest.param("```\n{verdict}\n```", 0.9, id="untagged-fence"),
+        pytest.param("```json\n{{\n```", None, id="malformed"),
+        pytest.param("```json\n{{}}\n```", None, id="incomplete"),
+        pytest.param("```json\n[{verdict}]\n```", None, id="array"),
+        pytest.param(
+            "```json\n{verdict}\n```\n```json\n{{}}\n```", None, id="two-fences"
+        ),
+        pytest.param("```json\n{verdict}\n```\nDone.", None, id="trailing-prose"),
+    ],
+)
+def test_judge_scores_only_a_complete_verdict(reply_format, score):
+    verdict = json.dumps({key: {"score": 0.9, "reason": "Evidence"} for key in RUBRIC})
+    raw = reply_format.format(verdict=verdict)
+    adapter, _ = make(lambda http: stream(raw), adapter_type=AnthropicJudgeAdapter)
+    evaluate = llm_judge(lambda _: adapter.complete(request(note())).final)
+
+    scores = evaluate({"task": {}, "outputs": []})
+
+    assert {mark["key"]: mark["score"] for mark in scores} == dict.fromkeys(
+        RUBRIC, score
+    )
+    if score is None:
+        assert all(mark["value"] == "not_scored" for mark in scores)
 
 
 # P06: tools are data.

@@ -371,7 +371,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
 
 
 class AnthropicJudgeAdapter(AnthropicModelAdapter):
-    """A plain JSON transport for the isolated evaluation judge's separate rubric."""
+    """A JSON transport for the isolated evaluation judge's separate rubric."""
 
     @staticmethod
     def render(request: ModelRequest) -> list[dict[str, str]]:
@@ -382,6 +382,9 @@ class AnthropicJudgeAdapter(AnthropicModelAdapter):
 
     @staticmethod
     def decode(role: Role, raw: str) -> ModelResponse:
+        opening, _, body = raw.strip().partition("\n")
+        if opening.rstrip() in {"```", "```json"} and body.endswith("\n```"):
+            raw = body.removesuffix("\n```")
         try:
             result = json.loads(raw)
             if not isinstance(result, dict):
