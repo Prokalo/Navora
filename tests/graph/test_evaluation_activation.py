@@ -291,6 +291,18 @@ def test_prompt_and_live_judge_share_an_approved_allowance(
     )  # this fixture did not run the workflow or produce its required evidence
     assert len(ledger.evaluation_dispatches(approval)) == 2
     assert [op for op, _ in relay_operations] == ["count", "complete"] * 2
+    ledger.end_evaluation(approval)
+    with pytest.raises(LiveInferenceDisabled):
+        provider_run.judge_case(
+            judge,
+            request.run_id,
+            request.spec_id,
+            {"task": {}, "outputs": []},
+            case_id="calibration",
+            cancel=NEVER,
+            seconds=20,
+        )
+    assert [op for op, _ in relay_operations] == ["count", "complete"] * 2
 
 
 @pytest.mark.parametrize("scoped", [False], indirect=True)

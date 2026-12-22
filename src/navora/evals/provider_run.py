@@ -15,9 +15,15 @@ from navora.evals.evaluators import (
 )
 from navora.evals.prompt_cases import prompt_cases
 from navora.evals.trajectory import trajectory
-from navora.graph.models import Cancellation, InvalidDecision, ModelRequest
+from navora.graph.models import (
+    Cancellation,
+    InvalidDecision,
+    ModelRequest,
+    ModelTransientFailure,
+    ProviderFailure,
+)
 from navora.identifiers import derive
-from navora.ledger.store import canonical
+from navora.ledger.store import IntegrityFailure, PersistenceFailure, canonical
 
 
 def prompt_results(
@@ -52,24 +58,25 @@ def prompt_results(
     return results
 
 
-def workflow_scores(
+def judge_case(
     judge: EvaluationAdapter,
     run_id: UUID,
     spec_id: UUID,
-    expected: dict,
+    recorded: dict,
     *,
+    case_id: str,
     cancel: Cancellation,
     seconds: float,
-) -> tuple[list[dict], bool]:
-    """Judge sanitized task and answers from the verified ledger and apply D3."""
+) -> list[dict]:
+    """Score a frozen calibration case or a sanitized workflow trajectory."""
     if judge.purpose != "judge":
-        raise ValueError("Workflow scoring requires the judge adapter")
+        raise ValueError("Case scoring requires the judge adapter")
 
     def evaluate(payload: dict) -> object:
         request = ModelRequest(
             run_id=run_id,
             spec_id=spec_id,
-            execution_id=derive(run_id, "evaluation-judge", str(spec_id)),
+            execution_id=derive(run_id, "evaluation-judge", case_id),
             role=Role.REVIEWER,
             step=1,
             context=(
@@ -94,6 +101,27 @@ def workflow_scores(
         judge.count_input(request, cancel=cancel, seconds=seconds)
         return judge.complete(request, cancel=cancel, seconds=seconds).final
 
+    return llm_judge(
+        evaluate,
+        propagate=(
+            ProviderFailure,
+            ModelTransientFailure,
+            IntegrityFailure,
+            PersistenceFailure,
+        ),
+    )(recorded)
+
+
+def workflow_scores(
+    judge: EvaluationAdapter,
+    run_id: UUID,
+    spec_id: UUID,
+    expected: dict,
+    *,
+    cancel: Cancellation,
+    seconds: float,
+) -> tuple[list[dict], bool]:
+    """Judge sanitized task and answers from the verified ledger and apply D3."""
     recorded = trajectory(judge.ledger, run_id)
     deterministic = [
         status_match(recorded, expected),
@@ -107,7 +135,15 @@ def workflow_scores(
                 "score": int(recorded["outputs"] == expected["outputs"]),
             }
         )
-    scores = llm_judge(evaluate)(recorded)
+    scores = judge_case(
+        judge,
+        run_id,
+        spec_id,
+        recorded,
+        case_id=str(spec_id),
+        cancel=cancel,
+        seconds=seconds,
+    )
     dispatches = judge.ledger.evaluation_dispatches(judge.approval)
     deterministic.append(
         {

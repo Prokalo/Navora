@@ -94,6 +94,21 @@ checks passed on macOS with 65 tests. Both offline demos passed.
 
 ## Evidence and closeout
 
+Two bounded live attempts reached Anthropic. The first paused when the L1 builder
+asked for the synthetic function's location or source. The second supplied both
+and passed the L1 tool trajectory. L3 blocked before decomposition when the model
+returned `L2` with a score of `42`. The prompt now states the score bands and the
+workflow still rejects inconsistent assessments. Both grants closed before prompt
+and judge evidence was collected. The owner confirmed the recorded input and
+output token totals against the provider reports. AC08–AC12 remain open.
+
+For the next separately approved evaluation, collect the prompt and judge
+calibration results before starting the workflow cases. Score a completed workflow
+before starting the next one. Persist each phase's results as they become
+available. Prompt and verdict quality failures count against acceptance. Grant,
+provider, ledger, denied-execution and uncharged-outcome failures stop later
+dispatch across phases. Keep the approved operating spend and inactivity stops.
+
 Record exact case or test IDs, commands, outcomes, host and commit per row. Keep
 the effective redacted config, price, suite and rubric versions, charge evidence
 and discrepancies with the run record. Mark an unobserved behavior as such.

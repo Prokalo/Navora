@@ -159,7 +159,9 @@ def judge_passes(scores: list[dict], minimum: float) -> bool:
     )
 
 
-def llm_judge(judge: Judge) -> Callable[[dict], list[dict]]:
+def llm_judge(
+    judge: Judge, *, propagate: tuple[type[Exception], ...] = ()
+) -> Callable[[dict], list[dict]]:
     """Make an evaluator of the four rubric dimensions. A bad answer is never a score."""
 
     def llm_judge(outputs: dict) -> list[dict]:
@@ -173,6 +175,8 @@ def llm_judge(judge: Judge) -> Callable[[dict], list[dict]]:
                     }
                 )
             )
+        except propagate:
+            raise
         except Exception as error:  # noqa: BLE001 - whatever the caller's judge does
             why = f"not scored: {type(error).__name__}"
             return [
