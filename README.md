@@ -79,8 +79,8 @@ none of it and never reads a score.
   runs, and a failed export leaves the run's state intact.
 
 The local `llm_judge(judge)` evaluator accepts an injected callable and reports
-`not_scored` for a missing or malformed verdict. Live judge activation is deferred
-to SPEC-003.6.
+`not_scored` for a missing or malformed verdict. The SPEC-003.6 judge uses the
+same isolated allowance as the workflow and prompt cases.
 
 ## Core graph
 
@@ -213,5 +213,23 @@ identity uses the same source digest in an installed wheel and a checkout.
 - Regenerate: `uv run baml-cli generate` (`tests/unit/test_baml.py` fails on drift).
 - List the prompt tests: `uv run baml-cli test --list`. Do not run them without
   `--list`: they would call a live model.
-- `navora.graph.baml_adapter` renders prompts and decodes replies locally; its
-  `complete()` always raises `LiveInferenceDisabled` until SPEC-003.3 and activation (SPEC-003.6).
+- `navora.graph.baml_adapter` renders prompts and decodes replies locally.
+  Without a configured transport, `complete()` raises `LiveInferenceDisabled`.
+
+### Scoped provider evaluation
+
+The [SPEC-003.6 acceptance matrix](docs/architecture/SPEC-003.6-ACCEPTANCE-MATRIX.md)
+tracks the offline evidence and the separate approvals for a bounded evaluation
+and general activation. Normal runtime and the demos continue to use offline
+models.
+
+The evaluation adapter takes a recorded owner-approved manifest. It pins the
+project, workflows, policy, model price, prompt fixtures, rubric, request
+allowance and expiry. An isolated macOS child prepares each request. The trusted
+relay holds the provider key and connects to the fixed Anthropic HTTPS endpoint
+with hostname verification.
+Workflow, prompt and judge calls share the persisted evaluation allowance.
+An ambiguous lost live reply holds its charge and permits cancellation only.
+
+Run the scoped activation and relay checks offline with
+`uv run --locked pytest tests/graph/test_evaluation_activation.py tests/unit/test_provider_egress.py`.
