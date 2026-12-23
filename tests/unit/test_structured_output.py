@@ -216,7 +216,33 @@ def change_a_kind(schema):
     return schema
 
 
-@pytest.mark.parametrize("lossy", [drop_a_field, drop_a_branch, change_a_kind])
+def change_a_type(schema):
+    schema["$defs"]["ToolCallDecision"]["properties"]["name"]["type"] = "integer"
+    return schema
+
+
+def change_an_item(schema):
+    tools = schema["$defs"]["ToolsDecision"]["properties"]["tool_calls"]
+    tools["items"] = {"type": "string"}
+    return schema
+
+
+def retarget_a_reference(schema):
+    schema["anyOf"][0] = dict(schema["anyOf"][1])
+    return schema
+
+
+@pytest.mark.parametrize(
+    "lossy",
+    [
+        drop_a_field,
+        drop_a_branch,
+        change_a_kind,
+        change_a_type,
+        change_an_item,
+        retarget_a_reference,
+    ],
+)
 def test_a_lossy_projection_fails_closed(monkeypatch, lossy):
     real = anthropic_messages.anthropic.transform_schema
     monkeypatch.setattr(

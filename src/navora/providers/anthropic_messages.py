@@ -69,6 +69,18 @@ OUTPUT_CONFIG: ContextVar[OutputConfigParam | anthropic.Omit] = ContextVar(
 )
 # Anthropic's documented structured-output limits for this model.
 MAX_OPTIONAL, MAX_UNIONS = 24, 16
+SHAPE = {
+    "$defs",
+    "$ref",
+    "additionalProperties",
+    "anyOf",
+    "const",
+    "enum",
+    "items",
+    "properties",
+    "required",
+    "type",
+}
 
 
 class RelayTransport(httpx2.BaseTransport):
@@ -165,27 +177,23 @@ def _required_first(node: object) -> None:
             )
 
 
-def _facts(node: object) -> list[str]:
-    """What a projection must keep: object fields and required sets, const and enum values, unions, $defs."""
-    facts = []
-    for schema in _nodes(node):
-        if "properties" in schema:
-            facts.append(
-                [
-                    "object",
-                    sorted(schema["properties"]),
-                    sorted(schema.get("required", [])),
-                ]
-            )
-        if "const" in schema:
-            facts.append(["const", schema["const"]])
-        if "enum" in schema:
-            facts.append(["enum", schema["enum"]])
-        if "anyOf" in schema:
-            facts.append(["anyOf", len(schema["anyOf"])])
-        if "$defs" in schema:
-            facts.append(["defs", sorted(schema["$defs"])])
-    return sorted(json.dumps(fact, sort_keys=True) for fact in facts)
+def _shape(node: object) -> object:
+    """What a projection must keep: every branch, field, type, reference and literal, regardless of property order."""
+    if isinstance(node, list):
+        return [_shape(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    # The SDK drops the redundant `type` beside a literal.
+    kept = SHAPE - {"type"} if node.keys() & {"const", "enum"} else SHAPE
+    return {
+        key: (
+            {name: _shape(schema) for name, schema in value.items()}
+            if key in ("properties", "$defs")
+            else _shape(value)
+        )
+        for key, value in node.items()
+        if key in kept
+    }
 
 
 def output_format(role: Role, model: str = EVALUATION_MODEL) -> JSONOutputFormatParam:
@@ -203,7 +211,7 @@ def output_format(role: Role, model: str = EVALUATION_MODEL) -> JSONOutputFormat
     )
     unions = sum("anyOf" in node for node in _nodes(schema))
     if (
-        _facts(source) != _facts(schema)
+        _shape(source) != _shape(schema)
         or any(node.get("additionalProperties") is not False for node in objects)
         or optional > MAX_OPTIONAL
         or unions > MAX_UNIONS
