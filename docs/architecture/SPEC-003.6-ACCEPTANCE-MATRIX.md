@@ -510,7 +510,11 @@ explicit decision before any further live evaluation.
 
 ### Structured output candidate
 
-Status: implemented offline at the owner's direction on 2026-12-23. The scope is the boundary amendment and offline implementation only. No manifest, live call, activation or merge exists for this candidate. Implementation commits: `dc1653c` (relay and provider), `02283ab` (grant binding) and `eb0830c` (projection loss check).
+Status: implemented offline at the owner's direction on 2026-12-23. The scope is the boundary amendment, the offline implementation and the offline remediation below. No live call, activation or merge exists for this candidate, and G5 remains FAILED.
+
+Implementation commits: `dc1653c` (relay and provider), `02283ab` (grant binding), `eb0830c` (projection loss check), `77628b0` (acceptance tests), `4ecdf81` (closed failure diagnostics), `dbaad82` (failed-case evidence, `--inputs`, backstop field) and `5efb33a` (approval order and attribute naming, from `make all`).
+
+A first draft smoke manifest was prepared at `77628b0` in `specs/003-provider-integration/live-evaluation-candidate/structured-output-smoke/`. It was never approved or run, and it is superseded. Its commit no longer matches HEAD, so `--verify-only` refuses it. A fresh manifest pinned to the final commit needs separate owner approval of its exact SHA-256 before any live run.
 
 Boundary amendment:
 
@@ -530,12 +534,37 @@ Offline evidence (`tests/graph/test_structured_acceptance.py`, 46 tests):
 - A schema-valid but unauthorized `TOOLS` call, decoded by `structured.decode`, is denied on first dispatch, on retry, on resume after a crash, and on a cached-result replay once authority is revoked or the actor changes. The handler never runs.
 - The acceptance grant gives the planner a token ceiling through the live policy. The adapter refuses a pinned role without one (AC01).
 - Focused run: `uv run --locked pytest tests/graph/test_structured_acceptance.py -q`, 46 passed.
-- `make all`: passed on macOS with 3,976 tests and 95% combined coverage. Both credential-free demos passed.
+- Focused runs: `tests/graph/test_evaluation_activation.py`, `tests/unit/test_provider_egress.py`, `tests/unit/test_sandbox_model.py` and `tests/graph/test_structured_acceptance.py`, 190 passed at `dbaad82`; `tests/unit/test_phase_two.py`, `tests/graph/test_ov_reachability.py` and `tests/graph/test_evaluation_activation.py`, 92 passed at `5efb33a`.
+- `make all` at `5efb33a`: 4,002 tests passed, 95% combined coverage, with black, ruff and ty clean. The one pytest warning is LangSmith's beta notice.
 
-Verification: `python -m navora.evals.phase_two --structured-smoke --verify-only` checks the checkout, manifest, frozen prompt, limits and relay without credentials. It currently stops with `FileNotFoundError` because the structured-output smoke manifest does not exist. It read no credential and made no provider call.
+Provider failure diagnostics (`4ecdf81`, `dbaad82`):
+
+- A failed call carries a frozen `ProviderDiagnostic`. Its `kind` is `http_status`, `read_timeout`, `operation_deadline`, `transport` or `relay_rejected`. `http_status` is the HTTP status, and an error event inside an HTTP 200 stream is recorded as 200. `error_type` is one of Anthropic's documented types, or `unrecognized`. No body, message, header, key or unknown provider string is kept.
+- The relay answers a code, never text. `rejected` means the request was refused before any connection began (a bad frame, an altered or unpinned format, or an expired deadline). `timeout` and `transport` mean the connection had started. An unknown code is a transport failure. Ledger records and `ProviderRecord` are unchanged, so existing ledgers replay as before.
+- `evidence.json` records a failed case as `failure: {operation, class, diagnostic}`, where `operation` is `count` or `completion` as the parent was running it. The parent re-validates the child's diagnostic and drops an invalid one. Example for a 400 at completion: `{"operation": "completion", "class": "ProviderFailure", "diagnostic": {"kind": "http_status", "http_status": 400, "error_type": "invalid_request_error"}}`.
+- Accounting is unchanged. A failure at count claims one count, no completion, and no settlement. A failure at completion consumes the one-shot grant, sends no second request, and settles at its reservation ($0.031) unless the provider reported usage. A relay rejection still holds the reservation; the diagnostic only labels it.
+
+Time limits (`READ_BACKSTOP` and the operation deadline):
+
+- `READ_BACKSTOP` is 60 seconds. It is passed to the SDK as the read timeout, but the relay transport does not apply SDK timeouts, so on the relay path the backstop never ends a read. A test patches it to 0.2 seconds and delays the relay reply by one second; the call still succeeds.
+- The per-operation deadline is 180 seconds (`CALL_SECONDS`). On the relay path it governs: the child is killed at the remaining deadline, the relay socket times out after that same remaining time, and an operation past the deadline settles as `timed_out`.
+- The smoke manifest records both: `per_operation_deadline_seconds` is 180 and `sdk_read_backstop_seconds` is 60. `--structured-smoke` requires the backstop field to equal `READ_BACKSTOP`; the researcher replay does not need it.
+- The structured-output documentation states a 180-second compilation timeout for schemas. The first request for a schema can spend part of the 180-second operation deadline compiling, so a slow compile is counted against it.
+
+Verification:
+
+- `python -m navora.evals.phase_two --structured-smoke --verify-only --inputs DIR` verifies a reviewed copy of `manifest.json` and `preflight.txt` from DIR. It needs no credential and makes no provider call. The option is resolved against the caller's directory before the checkout is entered. The inputs are git-ignored, so a clean checkout needs it.
+- Live modes refuse `--inputs`: a live run reads only its reviewed manifest directory, because its evidence directory is one-shot. Without `--inputs`, verify-only reads that reviewed directory and needs both files there. A missing file exits with a message that names it and the option.
+
+Pricing check (2026-12-23, against https://platform.claude.com/docs/en/about-claude/pricing):
+
+- Claude Haiku 4.5 is $1 per million input tokens and $5 per million output tokens. The $0.031 reservation is one completion at 16,000 input and 3,000 output tokens: $0.016 plus $0.015.
+- Token counting is free to use (https://platform.claude.com/docs/en/build-with-claude/token-counting), subject to requests-per-minute limits. The count step adds no charge.
 
 Status of the gates:
 
-- No manifest exists and no live call was made. Live compatibility is unverified: provider grammar acceptance, cold-compilation delay, schema-instruction token overhead, and whether valid JSON carries correct task behavior.
-- The one-case smoke (`ResearcherToolOriented` on `claude-haiku-4-5-20251001`, one count and one completion, 16,000 reserved input tokens, 3,000 maximum output tokens, $0.031 aggregate admission) needs a fresh manifest and separate owner approval. A valid `FINAL` or `NEEDS_INPUT` would pass only the smoke. Live `TOOLS` behavior stays unverified.
-- G5 remains FAILED. AC08 through AC12 keep their statuses. Independent provider billing reconciliation (AC10) is still pending.
+- No live call was made. Live compatibility is unverified: provider grammar acceptance, cold-compilation delay, schema-instruction token overhead, enum capitalization and whether valid JSON carries correct task behavior.
+- The one-case smoke (`ResearcherToolOriented` on `claude-haiku-4-5-20251001`, one count and one completion, 16,000 reserved input tokens, 3,000 maximum output tokens, $0.031 aggregate admission) needs a fresh manifest pinned to the final commit and separate owner approval of its SHA-256. A valid `FINAL` or `NEEDS_INPUT` would pass only the smoke. Live `TOOLS` behavior stays unverified.
+- Fault checks: at `5efb33a`, 14 distinct mutations each removing one fix (diagnostic on connection failures, relay timeout code, error type allowlist, relay rejection type, operation-deadline kind, child diagnostic validation, backstop field requirement, verify-only copy, live refusal, failure record, operation stamp, relay rejection code, preflight presence) each fail their targeted test. The tree was restored after each.
+- Not done: the dedicated workspace credential was not confirmed locally (no Keychain or .env access in this remediation), and provider billing reconciliation (AC10) is pending.
+- G5 remains FAILED. AC08 through AC12 keep their statuses.
