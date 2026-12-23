@@ -611,3 +611,10 @@ Reading the pattern (one count per variant, no spend):
 - A `schema_too_complex` reason: the internal compilation limit, not a shape rule.
 
 No pattern changes the production format or the decoder. Any result needs a separate owner review, and any later live run needs a new manifest and approval.
+
+Local verification at `c3696f8` (code; the matrix commit changes no code), 2026-12-23:
+
+- `make all`: black, ruff and ty clean. pytest 4040 passed, 1 warning. Coverage total 95% (14858 statements, 595 missed; 5186 branches, 387 partial). The run exits 0.
+- Focused suites: count-probe and phase-two 47 passed; with the adapter and structured-output suites 205 passed; with the SDK-boundary test 85 passed.
+- Mutation checks, one change at a time with the file restored after each: 7 of 8 failed the tests. Changes caught: the ledger gate reverted, reasons off, pin dropped, the 401 stop removed, the control no longer stopping, the spend code lost, and the unset-reason serializer removed. The eighth, widening the 4xx check to 5xx, was not caught by any test, so a 5xx is not pinned as a stop by a mutation-sensitive assertion. The stopping test for 500 passed under that change. Not investigated further.
+- Live: none. No provider, Keychain or `.env` access, and no `phase_two` run without `--verify-only`.
