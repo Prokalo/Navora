@@ -595,7 +595,7 @@ The mode sends only `count_tokens` requests for the frozen ResearcherToolOriente
 
 An object root over the root `anyOf` was not chosen: the published rules return 400 for `anyOf` beside `type`, so its result is predictable. `minItems` 0 or 1 and `title`/`description` annotations are documented as supported, so they were not chosen either.
 
-Grant: six counts and no completion allowance (`completion_limits` zero for every purpose). `max_completions` is 1, and the spend and admission are $0.001. The completion limits are zero; they are what stop completions. The ledger refuses every completion, the adapter refuses `complete`, and no completion is sent. Each variant's format digest is pinned in the grant and enforced by the relay before egress. For grants without the field, ledger manifests and rows are unchanged.
+Verification also refuses a manifest whose factory spend or per-role token budget is unset, since the live call needs them. Grant: six counts and no completion allowance (`completion_limits` zero for every purpose). `max_completions` is 1, and the spend and admission are $0.001. The completion limits are zero; they are what stop completions. The ledger refuses every completion, the adapter refuses `complete`, and no completion is sent. Each variant's format digest is pinned in the grant and enforced by the relay before egress. For grants without the field, ledger manifests and rows are unchanged.
 
 Stop rules: a 400 or other 4xx answer is recorded and the probe continues, except for the control, where it stops. 401, 402, 403, 408, 409, 429, any 5xx, a timeout, a transport failure, a relay rejection, an unrecognized failure, or a `spend_limit` reason on any status stops it at once. Each variant runs once. Evidence keeps the variant name, the digest, the outcome (accepted with its token count, or the diagnostic) and an optional closed reason: `spend_limit` for the documented spend-cap code, `schema_too_complex` for the documented compilation message, or `unrecognized`. No message, body, header or key is kept.
 
@@ -612,9 +612,9 @@ Reading the pattern (one count per variant, no spend):
 
 No pattern changes the production format or the decoder. Any result needs a separate owner review, and any later live run needs a new manifest and approval.
 
-Local verification at `c3696f8` (code; the matrix commit changes no code), 2026-12-23:
+Local verification at `7ccd291` (code; later commits change only this document), 2026-12-23:
 
-- `make all`: black, ruff and ty clean. pytest 4040 passed, 1 warning. Coverage total 95% (14858 statements, 595 missed; 5186 branches, 387 partial). The run exits 0.
-- Focused suites: count-probe and phase-two 47 passed; with the adapter and structured-output suites 205 passed; with the SDK-boundary test 85 passed.
-- Mutation checks, one change at a time with the file restored after each: 7 of 8 failed the tests. Changes caught: the ledger gate reverted, reasons off, pin dropped, the 401 stop removed, the control no longer stopping, the spend code lost, and the unset-reason serializer removed. The eighth, widening the 4xx check to 5xx, was not caught by any test, so a 5xx is not pinned as a stop by a mutation-sensitive assertion. The stopping test for 500 passed under that change. Not investigated further.
+- `make all`: black, ruff and ty clean. pytest 4051 passed, 1 warning. Coverage total 95% (14879 statements, 595 missed; 5196 branches, 387 partial). The run exits 0.
+- Focused suites at this code: count-probe and phase-two 58 passed.
+- Mutation checks, one change at a time with the file restored after each: all 9 caught by the tests. Changes: ledger gate reverted, reasons off, pin dropped, 401 stop removed, control no longer stopping, spend code lost, unset-reason serializer removed, the 4xx bound widened to 5xx, and the spend-limit stop removed.
 - Live: none. No provider, Keychain or `.env` access, and no `phase_two` run without `--verify-only`.
