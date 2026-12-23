@@ -1,6 +1,7 @@
 """SPEC-003.6 count-only structured-format diagnostic: pinned variants, one count each, no completion, fail-closed stops."""
 
 import json
+import re
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -428,6 +429,16 @@ def test_each_variant_changes_the_exact_format_in_one_way():
         variant_format("exact")
     ).count('"type": "string"')
     assert format_digest(variant_format("trivial")) != EXACT_DIGEST
+
+
+def test_the_single_branch_keeps_only_definitions_it_reaches():
+    schema = variant_format("single_branch")["schema"]
+    text = json.dumps(schema)
+    referenced = set(re.findall(r'"#/\$defs/([^"]+)"', text))
+    assert (
+        set(schema["$defs"]) == referenced
+    )  # no unused definition, and every reference resolves
+    assert "anyOf" not in text
 
 
 def count_doc(source, **changes):

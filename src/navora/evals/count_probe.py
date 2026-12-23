@@ -76,6 +76,24 @@ def _inlined(node: object, defs: dict, stack: tuple[str, ...] = ()) -> object:
     }
 
 
+def _reachable(root: dict, defs: dict) -> dict:
+    """The root with only the `$defs` its references reach, directly or through one another."""
+    used: dict = {}
+    pending: list = [root]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            pending.extend(node.values())
+            if "$ref" in node:
+                name = node["$ref"].removeprefix("#/$defs/")
+                if name not in used:
+                    used[name] = defs[name]
+                    pending.append(defs[name])
+    return root | ({"$defs": used} if used else {})
+
+
 def variant_format(name: str) -> JSONOutputFormatParam | None:
     """The `format` object for one variant, or None for the control, which sends no format."""
     if name == "control":
@@ -90,8 +108,10 @@ def variant_format(name: str) -> JSONOutputFormatParam | None:
         _typed_literals(schema)
     elif name == "inline_refs":
         schema = _inlined(schema, schema["$defs"])
-    elif name == "single_branch":  # the FINAL branch alone, with the same definitions
-        schema = {"$defs": schema["$defs"]} | schema["$defs"]["ResearcherDecision"]
+    elif (
+        name == "single_branch"
+    ):  # the FINAL branch alone, with only the definitions it reaches
+        schema = _reachable(schema["$defs"]["ResearcherDecision"], schema["$defs"])
     else:
         raise ValueError(f"Unknown probe variant: {name}")
     return cast(JSONOutputFormatParam, {"type": "json_schema", "schema": schema})
