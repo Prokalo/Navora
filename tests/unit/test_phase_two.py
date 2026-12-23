@@ -1,4 +1,6 @@
 import json
+import sys
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -15,7 +17,13 @@ from navora.contracts.model import (
     Usage,
 )
 from navora.contracts.state import Role
-from navora.evals.baml_diagnostic import DiagnosticModelAdapter, PromptModelAdapter
+from navora.evals import phase_two
+from navora.evals.baml_diagnostic import (
+    REPLAY_LIMIT,
+    DiagnosticModelAdapter,
+    PromptModelAdapter,
+    ResearcherDiagnosticModelAdapter,
+)
 from navora.evals.evaluators import RUBRIC
 from navora.evals.phase_two import DIAGNOSTIC_PROMPTS, run_cases
 from navora.graph.models import ProviderFailure
@@ -195,6 +203,48 @@ def test_baml_diagnostic_records_response_evidence_without_scoring_fixtures(
         assert case["captured"] and "passed" not in case
         assert case["response"]["wrapper"] == "json_fence"
     assert "private text" not in (tmp_path / "evidence.json").read_text()
+
+
+@pytest.mark.parametrize(
+    ("raw", "status"),
+    [
+        ('{"secret1": 100, "secret2": 200}', "changed"),
+        ("secret" * REPLAY_LIMIT, "size_limit"),
+        ('{"kind":"TOOLS","tool_calls":[]}', "unchanged"),
+    ],
+)
+def test_researcher_replay_withholds_out_of_scope_samples(raw, status):
+    response = ResearcherDiagnosticModelAdapter.decode(Role.RESEARCHER, raw)
+    assert response.final["replay_status"] == status
+    assert response.final["replay"] is None
+    assert "secret" not in response.model_dump_json()
+
+
+def test_researcher_live_requires_capture_approval_before_preflight(
+    tmp_path, monkeypatch
+):
+    raw = b"{}"
+    (tmp_path / "manifest.json").write_bytes(raw)
+    monkeypatch.setattr(phase_two, "RESEARCHER_DIRECTORY", tmp_path)
+    monkeypatch.setattr(phase_two.os, "chdir", lambda _: None)
+    monkeypatch.setattr(
+        phase_two.subprocess, "check_output", Mock(return_value=str(tmp_path))
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "phase_two",
+            "--researcher-tool-diagnostic",
+            "--owner-approved-manifest",
+            sha256(raw).hexdigest(),
+        ],
+    )
+    with pytest.raises(SystemExit, match="explicit approval.*capture scope"):
+        phase_two.main()
+    phase_two.subprocess.check_output.assert_called_once_with(
+        ["git", "rev-parse", "--show-toplevel"], text=True
+    )
 
 
 def test_normal_prompt_validation_retains_structure_and_enforces_tool_expectations(

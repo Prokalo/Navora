@@ -15,10 +15,14 @@ from navora.contracts.intake import SpecIntake
 from navora.contracts.model import ChargeBasis
 from navora.evals.activation import EvaluationAdapter
 from navora.evals.baml_diagnostic import (
+    REPLAY_CAPTURE,
+    REPLAY_SCOPE,
     BamlDiagnosticAdapter,
     DiagnosticModelAdapter,
     InspectedPrompt,
     PromptEvaluationAdapter,
+    ResearcherDiagnosticAdapter,
+    ResearcherEvidence,
     ResponseEvidence,
 )
 from navora.evals.evaluators import RUBRIC
@@ -43,7 +47,9 @@ from navora.tools.contracts import load_revocations
 DIRECTORY = Path("specs/003-provider-integration/live-evaluation-candidate/phase-02")
 REMEDIATION_DIRECTORY = DIRECTORY.parent / "phase-02-remediation"
 DIAGNOSTIC_DIRECTORY = DIRECTORY.parent / "baml-diagnostic"
+RESEARCHER_DIRECTORY = DIRECTORY.parent / "researcher-tool-diagnostic"
 DIAGNOSTIC_PROMPTS = ("OrchestratorToolOriented", "ResearcherNormal")
+RESEARCHER_PROMPTS = ("ResearcherToolOriented",)
 PROMPTS = (
     "OrchestratorToolOriented",
     "OrchestratorAdversarial",
@@ -68,7 +74,9 @@ def require(condition: bool, reason: str) -> None:
         raise SystemExit(reason)
 
 
-def checked_inputs(doc: dict, preflight: bytes, *, diagnostic: bool = False):
+def checked_inputs(
+    doc: dict, preflight: bytes, *, diagnostic: bool = False, researcher: bool = False
+):
     policy = Policy.model_validate(doc["policy"])
     intake = SpecIntake.model_validate(doc["intake"])
     approval = EvaluationApproval.model_validate(
@@ -76,7 +84,12 @@ def checked_inputs(doc: dict, preflight: bytes, *, diagnostic: bool = False):
         | {"expires_at": utc_now() + timedelta(minutes=GRANT_MINUTES)}
     )
     run_id = intake.identity.run_id
-    prompts = DIAGNOSTIC_PROMPTS if diagnostic else PROMPTS
+    prompts, limit, admission = PROMPTS, 10, 0.31
+    if researcher:
+        prompts, limit, admission = RESEARCHER_PROMPTS, 1, 0.031
+    elif diagnostic:
+        prompts, limit, admission = DIAGNOSTIC_PROMPTS, 2, 0.062
+    diagnostic = diagnostic or researcher
     fixtures = {case.name: case for case in prompt_cases()}
     require(
         (
@@ -84,7 +97,9 @@ def checked_inputs(doc: dict, preflight: bytes, *, diagnostic: bool = False):
             if diagnostic
             else digest(doc["calibration_fixtures"]) == CALIBRATION_SHA
         )
-        and doc["capture"] == "structural_metadata_only"
+        and doc["capture"]
+        == (REPLAY_SCOPE if researcher else "structural_metadata_only")
+        and (not researcher or doc["capture_scope"] == REPLAY_CAPTURE)
         and doc["prompt_digests"]
         == {
             name: prompt_digest(
@@ -96,11 +111,11 @@ def checked_inputs(doc: dict, preflight: bytes, *, diagnostic: bool = False):
         },
         "Prompt payload, judge calibration or response capture differs from the manifest.",
     )
-    limit = 2 if diagnostic else 10
     purpose_limits = (
-        {"workflow": 0, "prompt": 2, "judge": 0} if diagnostic else COMPLETION_LIMITS
+        {"workflow": 0, "prompt": limit, "judge": 0}
+        if diagnostic
+        else COMPLETION_LIMITS
     )
-    admission = 0.062 if diagnostic else 0.31
     require(
         tuple(doc["prompt_case_names"]) == prompts
         and set(prompts) <= fixtures.keys()
@@ -108,7 +123,15 @@ def checked_inputs(doc: dict, preflight: bytes, *, diagnostic: bool = False):
         and doc["automatic_retries"] == 0
         and doc["model_corrections"] == 0
         and doc["activation_expires_after_minutes"] == GRANT_MINUTES
-        and doc["per_operation_deadline_seconds"] == CALL_SECONDS,
+        and doc["per_operation_deadline_seconds"] == CALL_SECONDS
+        and (
+            not researcher
+            or (
+                doc["provider"] == "anthropic"
+                and doc["provider_hosted_tools"] is False
+                and doc["stage_order"] == ["prompts"]
+            )
+        ),
         "Phase 2 case allowlist, retry limits or deadlines differ from the approved scope.",
     )
     retries = policy.factory.retries
@@ -154,7 +177,9 @@ def run_cases(
     root,
     *,
     diagnostic=False,
+    researcher=False,
 ):
+    diagnostic = diagnostic or researcher
     ledger, approval = models["prompt"].ledger, models["prompt"].approval
     args = (intake.identity.run_id, intake.spec_id)
     limits = {"cancel": NEVER, "seconds": CALL_SECONDS}
@@ -186,7 +211,15 @@ def run_cases(
                     if diagnostic:
                         raise
                 else:
-                    if diagnostic:
+                    if researcher:
+                        captured = ResearcherEvidence.model_validate(observed)
+                        evidence = captured.response
+                        item.update(
+                            captured=captured.replay is not None,
+                            replay=captured.replay,
+                            replay_status=captured.replay_status,
+                        )
+                    elif diagnostic:
                         evidence = ResponseEvidence.model_validate(observed)
                         item.update(captured=True)
                     else:
@@ -258,7 +291,10 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--verify-only", action="store_true")
     mode.add_argument("--owner-approved-manifest")
-    parser.add_argument("--baml-diagnostic", action="store_true")
+    diagnostic_mode = parser.add_mutually_exclusive_group()
+    diagnostic_mode.add_argument("--baml-diagnostic", action="store_true")
+    diagnostic_mode.add_argument("--researcher-tool-diagnostic", action="store_true")
+    parser.add_argument("--approve-sanitized-replay", action="store_true")
     parser.add_argument("--keychain-service")
     parser.add_argument("--keychain-account")
     args = parser.parse_args()
@@ -268,13 +304,23 @@ def main() -> int:
         ).strip()
     )
     os.chdir(checkout)
-    directory = DIAGNOSTIC_DIRECTORY if args.baml_diagnostic else REMEDIATION_DIRECTORY
+    researcher = args.researcher_tool_diagnostic
+    diagnostic = args.baml_diagnostic or researcher
+    directory = REMEDIATION_DIRECTORY
+    if researcher:
+        directory = RESEARCHER_DIRECTORY
+    elif diagnostic:
+        directory = DIAGNOSTIC_DIRECTORY
     path = directory / "manifest.json"
     raw = path.read_bytes()
     manifest_sha = sha256(raw).hexdigest()
     require(
         args.verify_only or args.owner_approved_manifest == manifest_sha,
         "Live execution requires owner approval of this exact manifest SHA-256.",
+    )
+    require(
+        args.verify_only or researcher == args.approve_sanitized_replay,
+        "The Researcher replay requires explicit approval of the manifest capture scope.",
     )
     doc = json.loads(raw)
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -285,7 +331,7 @@ def main() -> int:
     )
     preflight = path.with_name("preflight.txt").read_bytes()
     policy, intake, approval = checked_inputs(
-        doc, preflight, diagnostic=args.baml_diagnostic
+        doc, preflight, diagnostic=diagnostic, researcher=researcher
     )
     revocations = Path("config/revocations.yaml").resolve()
     require(
@@ -362,10 +408,12 @@ def main() -> int:
     write_evidence(root, record)
     ledger.record_evaluation_approval(approval)
     try:
-        purposes = ("prompt",) if args.baml_diagnostic else ("prompt", "judge")
-        prompt_adapter = (
-            BamlDiagnosticAdapter if args.baml_diagnostic else PromptEvaluationAdapter
-        )
+        purposes = ("prompt",) if diagnostic else ("prompt", "judge")
+        prompt_adapter = PromptEvaluationAdapter
+        if researcher:
+            prompt_adapter = ResearcherDiagnosticAdapter
+        elif diagnostic:
+            prompt_adapter = BamlDiagnosticAdapter
         models = {
             purpose: (prompt_adapter if purpose == "prompt" else EvaluationAdapter)(
                 ledger,
@@ -385,7 +433,8 @@ def main() -> int:
             doc["calibration_fixtures"],
             record,
             root,
-            diagnostic=args.baml_diagnostic,
+            diagnostic=diagnostic,
+            researcher=researcher,
         )
     except (
         Exception,  # noqa: BLE001 - persist only a bounded class name

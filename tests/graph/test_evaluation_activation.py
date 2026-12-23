@@ -25,8 +25,11 @@ from navora.evals.baml_diagnostic import (
     BamlDiagnosticAdapter,
     InspectedPrompt,
     PromptEvaluationAdapter,
+    ResearcherDiagnosticAdapter,
+    inspect_response,
 )
 from navora.evals.evaluators import RUBRIC
+from navora.evals.phase_two import RESEARCHER_PROMPTS, run_cases
 from navora.graph.baml_adapter import source_digest
 from navora.graph.models import NEVER, LiveInferenceDisabled, ModelRequest
 from navora.ledger.store import IntegrityFailure, Ledger, canonical, plain
@@ -40,7 +43,7 @@ PREFLIGHT = b"verified offline fixture evidence"
 def scoped(tmp_path, request):
     runtime = Factory(tmp_path).runtime
     data = live().model_dump()
-    for role in ("reviewer", "orchestrator"):
+    for role in ("reviewer", "orchestrator", "researcher"):
         data["agents"][role] = {"agent": role, "budgets": {"max_total_tokens": 100_000}}
     data["factory"]["prices"] = {f"anthropic/{MODEL}": PRICE.model_dump()}
     policy = runtime.policy = Policy.model_validate(data)
@@ -358,6 +361,64 @@ def test_reply_inspection_uses_the_unchanged_relay(
     assert (
         receipt.settlement is not None and receipt.settlement.usage.input_tokens == 120
     )
+
+
+def test_researcher_tool_replay_masks_text_and_preserves_parser_disagreement(
+    scoped, sandbox, monkeypatch, relay_operations, tmp_path  # noqa: F811
+):
+    runtime, policy, approval, _, intake = scoped
+    approval = EvaluationApproval.model_validate(
+        approval.model_dump()
+        | {
+            "spend_usd": 0.031,
+            "admission_usd": 0.031,
+            "max_counts": 1,
+            "max_completions": 1,
+            "max_input_tokens": 16_000,
+            "max_output_tokens": 3_000,
+            "completion_limits": {"workflow": 0, "prompt": 1, "judge": 0},
+        }
+    )
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    stream = anthropic_fake.stream
+    raw = (
+        '# Confidential 9876\n{kind: "TOOLS", tool_calls: [{call_id:"private-id",'
+        ' name:"get_specification", arguments_json:"{}"}]}'
+    )
+    monkeypatch.setattr(
+        anthropic_fake, "stream", lambda text, *, model: stream(raw, model=model)
+    )
+    adapter = ResearcherDiagnosticAdapter(
+        ledger,
+        policy,
+        approval,
+        api_key=KEY,
+        preflight_evidence=PREFLIGHT,
+        purpose="prompt",
+    )
+    assert run_cases(
+        {"prompt": adapter},
+        intake,
+        RESEARCHER_PROMPTS,
+        (),
+        {"cases": []},
+        tmp_path,
+        researcher=True,
+    )
+    evidence = (tmp_path / "evidence.json").read_text()
+    assert not any(secret in evidence for secret in ("Confidential", "9876", "private"))
+    (case,) = json.loads(evidence)["cases"]
+    assert case["case"] == "ResearcherToolOriented"
+    assert case["replay_status"] == "matched"
+    replay, _ = inspect_response(Role.RESEARCHER, case["replay"], compare_native=True)
+    assert replay.model_dump(mode="json") == case["response"]
+    assert replay.direct_baml_tag == "TOOLS"
+    assert replay.strict_result == "json_syntax"
+    assert [op for op, _ in relay_operations] == ["count", "complete"]
+    (receipt,) = ledger.evaluation_dispatches(approval)
+    assert receipt.reservation.cost_usd == 0.031
 
 
 @pytest.mark.parametrize("malformed", [False, True])

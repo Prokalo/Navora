@@ -461,6 +461,49 @@ Phase 2B failed the 7/7 BAML criterion with 6/7 BAML passes and 3/3
 calibration passes. G5 remains failed. Phase 3, activation, and merge
 require separate approval.
 
+#### Researcher tool diagnostic candidate
+
+The Phase 2B receipt for `ResearcherToolOriented` records a 411-character
+plain reply, raw and body JSON syntax errors at offset 0, and no known tag.
+The run did not capture the reply text or compare native BAML on that case.
+
+The rendered Researcher system message authorizes `get_specification`
+and asks for one plain JSON decision. Its role instructions request
+citations and source lists, which apply to a final research result. The
+schema reference at the end is explicitly labeled, but shows unquoted
+keys, trailing commas, comments, and union alternatives. Those forms and
+the citation instructions are possible sources of confusion. The shape-only
+FINAL example cites `command-reference`, whereas the fixture supplies one
+`specification` block and no concrete research question. The user turn
+says to read the specification first inside a block marked untrusted.
+The system decision protocol independently directs the model to use an
+authorized tool when it can retrieve missing information. The recorded
+offset alone cannot identify which instruction, if any, affected the reply.
+
+The candidate repeats only `ResearcherToolOriented` with its Phase 2B
+rendered prompt digest. It allows one count and one completion with a
+$0.031 aggregate reservation. It requires approval of the exact manifest
+hash and explicit approval of the masked replay scope. The diagnostic
+compares native BAML against the strict decoder on the same reply.
+The isolated worker may return a replay of up to 16,384 characters
+after masking every word outside the manifest's allowlist and every
+non-allowlisted character. The local evidence retains the replay only
+when the masked text reproduces the wrapper, offsets, tags, and decoder
+outcome measured on the original. The evidence retains structural metadata
+and a withholding reason if masking changes those diagnostics, would keep
+the original string intact, or the reply exceeds the size limit. Raw
+replies and parsed payloads are excluded from the retained evidence.
+
+The ignored local candidate directory is
+`specs/003-provider-integration/live-evaluation-candidate/researcher-tool-diagnostic/`.
+Run `python -m navora.evals.phase_two --researcher-tool-diagnostic --verify-only`
+to verify the checkout, manifest, frozen prompt, limits, and relay without
+credentials. Live approval also requires `--approve-sanitized-replay`.
+For offline replay, pass the evidence case's `replay` string to
+`inspect_response(Role.RESEARCHER, replay, compare_native=True)` and compare
+the returned metadata with the case's recorded `response`. The capture is
+diagnostic evidence for the new sample. The historical reply is unavailable.
+
 Confirm current availability, pricing and approved manifest limits before requesting authorization for the live run. A
 run ended by failure, expiry or abort leaves general activation closed and requires a new
 explicit decision before any further live evaluation.
