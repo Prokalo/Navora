@@ -10,9 +10,15 @@ from hashlib import sha256
 from pathlib import Path
 
 from navora.clock import utc_now
-from navora.contracts.evaluation import MODEL, PRICE, EvaluationApproval
+from navora.contracts.evaluation import (
+    MODEL,
+    PRICE,
+    EvaluationApproval,
+    StructuredOutput,
+)
 from navora.contracts.intake import SpecIntake
 from navora.contracts.model import ChargeBasis
+from navora.contracts.state import Role
 from navora.evals.activation import EvaluationAdapter
 from navora.evals.baml_diagnostic import (
     REPLAY_CAPTURE,
@@ -39,15 +45,21 @@ from navora.graph.runtime import Runtime
 from navora.human import MockTelegram
 from navora.ledger.store import canonical, plain
 from navora.policy import Policy
-from navora.providers.anthropic_messages import unsafe_environment
+from navora.providers.anthropic_messages import (
+    SDK_VERSION,
+    output_format,
+    unsafe_environment,
+)
+from navora.providers.structured import decision_schema
 from navora.sandbox import backend
-from navora.sandbox.provider_egress import verify_relay
+from navora.sandbox.provider_egress import API_VERSION, format_digest, verify_relay
 from navora.tools.contracts import load_revocations
 
 DIRECTORY = Path("specs/003-provider-integration/live-evaluation-candidate/phase-02")
 REMEDIATION_DIRECTORY = DIRECTORY.parent / "phase-02-remediation"
 DIAGNOSTIC_DIRECTORY = DIRECTORY.parent / "baml-diagnostic"
 RESEARCHER_DIRECTORY = DIRECTORY.parent / "researcher-tool-diagnostic"
+STRUCTURED_DIRECTORY = DIRECTORY.parent / "structured-output-smoke"
 DIAGNOSTIC_PROMPTS = ("OrchestratorToolOriented", "ResearcherNormal")
 RESEARCHER_PROMPTS = ("ResearcherToolOriented",)
 PROMPTS = (
@@ -75,7 +87,12 @@ def require(condition: bool, reason: str) -> None:
 
 
 def checked_inputs(
-    doc: dict, preflight: bytes, *, diagnostic: bool = False, researcher: bool = False
+    doc: dict,
+    preflight: bytes,
+    *,
+    diagnostic: bool = False,
+    researcher: bool = False,
+    structured: bool = False,
 ):
     policy = Policy.model_validate(doc["policy"])
     intake = SpecIntake.model_validate(doc["intake"])
@@ -84,12 +101,23 @@ def checked_inputs(
         | {"expires_at": utc_now() + timedelta(minutes=GRANT_MINUTES)}
     )
     run_id = intake.identity.run_id
+    scoped = researcher or structured
     prompts, limit, admission = PROMPTS, 10, 0.31
-    if researcher:
+    if scoped:
         prompts, limit, admission = RESEARCHER_PROMPTS, 1, 0.031
     elif diagnostic:
         prompts, limit, admission = DIAGNOSTIC_PROMPTS, 2, 0.062
-    diagnostic = diagnostic or researcher
+    diagnostic = diagnostic or scoped
+    if structured:
+        role = Role.RESEARCHER
+        pins = {
+            role: StructuredOutput(
+                schema_sha=format_digest(decision_schema(role)),
+                format_sha=format_digest(output_format(role, MODEL)),
+            )
+        }
+    else:
+        pins = {}
     fixtures = {case.name: case for case in prompt_cases()}
     require(
         (
@@ -125,12 +153,16 @@ def checked_inputs(
         and doc["activation_expires_after_minutes"] == GRANT_MINUTES
         and doc["per_operation_deadline_seconds"] == CALL_SECONDS
         and (
-            not researcher
+            not scoped
             or (
                 doc["provider"] == "anthropic"
                 and doc["provider_hosted_tools"] is False
                 and doc["stage_order"] == ["prompts"]
             )
+        )
+        and (
+            not structured
+            or (doc["sdk"] == SDK_VERSION and doc["api_version"] == API_VERSION)
         ),
         "Phase 2 case allowlist, retry limits or deadlines differ from the approved scope.",
     )
@@ -152,6 +184,7 @@ def checked_inputs(
         and approval.completion_limits == purpose_limits
         and approval.admission_usd == approval.spend_usd == admission
         and approval.judge_minimum == 0.80
+        and approval.structured_outputs == pins
         and retries.runtime == retries.model_correction == retries.specification == 0,
         "Phase 2 authorization does not match the frozen fixtures, policy or limits.",
     )
@@ -294,6 +327,7 @@ def main() -> int:
     diagnostic_mode = parser.add_mutually_exclusive_group()
     diagnostic_mode.add_argument("--baml-diagnostic", action="store_true")
     diagnostic_mode.add_argument("--researcher-tool-diagnostic", action="store_true")
+    diagnostic_mode.add_argument("--structured-smoke", action="store_true")
     parser.add_argument("--approve-sanitized-replay", action="store_true")
     parser.add_argument("--keychain-service")
     parser.add_argument("--keychain-account")
@@ -305,10 +339,13 @@ def main() -> int:
     )
     os.chdir(checkout)
     researcher = args.researcher_tool_diagnostic
+    structured = args.structured_smoke
     diagnostic = args.baml_diagnostic or researcher
     directory = REMEDIATION_DIRECTORY
     if researcher:
         directory = RESEARCHER_DIRECTORY
+    elif structured:
+        directory = STRUCTURED_DIRECTORY
     elif diagnostic:
         directory = DIAGNOSTIC_DIRECTORY
     path = directory / "manifest.json"
@@ -331,7 +368,11 @@ def main() -> int:
     )
     preflight = path.with_name("preflight.txt").read_bytes()
     policy, intake, approval = checked_inputs(
-        doc, preflight, diagnostic=diagnostic, researcher=researcher
+        doc,
+        preflight,
+        diagnostic=diagnostic,
+        researcher=researcher,
+        structured=structured,
     )
     revocations = Path("config/revocations.yaml").resolve()
     require(
@@ -408,7 +449,7 @@ def main() -> int:
     write_evidence(root, record)
     ledger.record_evaluation_approval(approval)
     try:
-        purposes = ("prompt",) if diagnostic else ("prompt", "judge")
+        purposes = ("prompt",) if diagnostic or structured else ("prompt", "judge")
         prompt_adapter = PromptEvaluationAdapter
         if researcher:
             prompt_adapter = ResearcherDiagnosticAdapter

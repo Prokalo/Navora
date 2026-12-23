@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import Field, model_validator
 
+from navora.contracts.agent import ROLE_SCHEMAS
 from navora.contracts.model import (
     Digest,
     ModelPrice,
@@ -14,12 +15,17 @@ from navora.contracts.model import (
     Settlement,
     Usage,
 )
-from navora.contracts.state import Budget, Count, Record
+from navora.contracts.state import Budget, Count, Record, Role
 
 MODEL = "claude-haiku-4-5-20251001"
 PRICE = ModelPrice(input_per_mtok=1, output_per_mtok=5)
 PositiveMoney = Annotated[Money, Field(gt=0)]
 EvaluationPurpose = Literal["workflow", "prompt", "judge"]
+
+
+class StructuredOutput(Record):
+    schema_sha: Digest
+    format_sha: Digest
 
 
 class EvaluationDispatch(Record):
@@ -52,6 +58,7 @@ class EvaluationApproval(Record):
     max_completions: Budget
     completion_limits: dict[EvaluationPurpose, Count]
     judge_minimum: Annotated[float, Field(ge=0.8, le=1)] = 0.8
+    structured_outputs: dict[Role, StructuredOutput] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def bounded(self):
@@ -59,6 +66,7 @@ class EvaluationApproval(Record):
             self.expires_at.utcoffset() is None
             or self.workflow_hashes.keys() != self.run_ids
             or self.completion_limits.keys() != {"workflow", "prompt", "judge"}
+            or not self.structured_outputs.keys() <= ROLE_SCHEMAS.keys()
             or self.price != PRICE
             or self.admission_usd > self.spend_usd
             or self.max_input_tokens + self.max_output_tokens > 200_000

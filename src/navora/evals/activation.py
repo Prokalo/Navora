@@ -20,9 +20,10 @@ from navora.graph.models import (
 )
 from navora.ledger.store import Ledger, canonical
 from navora.policy import Policy
+from navora.providers.structured import decision_schema
 from navora.sandbox import backend
 from navora.sandbox.model import IsolatedModelAdapter
-from navora.sandbox.provider_egress import relay_pipes, verify_relay
+from navora.sandbox.provider_egress import format_digest, relay_pipes, verify_relay
 
 SOURCE = "navora.providers.anthropic_messages:relay_adapter"
 
@@ -54,8 +55,13 @@ class EvaluationAdapter(IsolatedModelAdapter):
             or approval.preflight_sha != sha256(preflight_evidence).hexdigest()
             or approval.fixture_sha != source_digest()
             or approval.rubric_sha != sha256(canonical(RUBRIC).encode()).hexdigest()
+            or any(
+                pin.schema_sha != format_digest(decision_schema(role))
+                for role, pin in approval.structured_outputs.items()
+            )
         ):
             raise LiveInferenceDisabled
+        structured = bool(approval.structured_outputs) and purpose != "judge"
         sandbox = backend.probe()
         verify_relay(sandbox)
         super().__init__(
@@ -71,10 +77,12 @@ class EvaluationAdapter(IsolatedModelAdapter):
                 "capacity": approval.max_input_tokens + approval.max_output_tokens,
                 "output_reserve": approval.max_output_tokens,
                 "judge": purpose == "judge",
-            },
+            }
+            | ({"structured": True} if structured else {}),
         )
         self.ledger, self.approval, self.policy = ledger, approval, policy
         self.purpose = purpose
+        self.structured = structured
         # Keep the key in the redactor without adding it to the model child's environment.
         self._credentials = {"relay_key": api_key}
 
@@ -88,8 +96,15 @@ class EvaluationAdapter(IsolatedModelAdapter):
         relay_fds: tuple[int, int] | None = None,
     ):
         remaining = (self.approval.expires_at - self.ledger.clock()).total_seconds()
+        format_sha = None
+        if self.structured:
+            pin = self.approval.structured_outputs.get(request.role)
+            if pin is None:
+                raise LiveInferenceDisabled
+            format_sha = pin.format_sha
+        text = self.purpose + ":" + request.model_dump_json()
         digest = sha256(
-            (self.purpose + ":" + request.model_dump_json()).encode()
+            (text if format_sha is None else text + ":" + format_sha).encode()
         ).hexdigest()
         seconds = min(seconds, remaining)
         deadline = monotonic() + seconds
@@ -118,6 +133,7 @@ class EvaluationAdapter(IsolatedModelAdapter):
                 self.output_reserve,
                 seconds,
                 key=self._credentials["relay_key"],
+                format_sha=format_sha,
             ) as fd:
                 body, termination = super()._call(
                     op, request, cancel, deadline - monotonic(), relay_fds=fd

@@ -277,3 +277,26 @@ def test_normal_prompt_validation_retains_structure_and_enforces_tool_expectatio
         == "markdown_wrapper"
     )
     assert "private marker" not in (tmp_path / "evidence.json").read_text()
+
+
+def test_structured_smoke_keeps_the_replay_approval_separate(tmp_path, monkeypatch):
+    raw = b"{}"
+    (tmp_path / "manifest.json").write_bytes(raw)
+    monkeypatch.setattr(phase_two, "STRUCTURED_DIRECTORY", tmp_path)
+    monkeypatch.setattr(phase_two.os, "chdir", lambda _: None)
+    monkeypatch.setattr(
+        phase_two.subprocess, "check_output", Mock(return_value=str(tmp_path))
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "phase_two",
+            "--structured-smoke",
+            "--owner-approved-manifest",
+            sha256(raw).hexdigest(),
+            "--approve-sanitized-replay",
+        ],
+    )
+    with pytest.raises(SystemExit, match="explicit approval.*capture scope"):
+        phase_two.main()

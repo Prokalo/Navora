@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from functools import partial
 from typing import Literal, Self
 
@@ -21,7 +22,12 @@ from navora.graph.baml_adapter import (
     decode,
 )
 from navora.graph.models import InvalidDecision, LiveInferenceDisabled, ModelResponse
-from navora.providers.anthropic_messages import AnthropicModelAdapter, RelayTransport
+from navora.providers.anthropic_messages import (
+    AnthropicModelAdapter,
+    RelayTransport,
+    StructuredModelAdapter,
+)
+from navora.providers.structured import decode as decode_structured
 
 type DecisionTag = Literal["TOOLS", "FINAL", "NEEDS_INPUT"]
 
@@ -49,7 +55,11 @@ class ResponseEvidence(Record):
 
 
 def inspect_response(
-    role: Role, raw: str, *, compare_native: bool = False
+    role: Role,
+    raw: str,
+    *,
+    compare_native: bool = False,
+    decoder: Callable[[Role, str], ModelResponse] = decode,
 ) -> tuple[ResponseEvidence, ModelResponse | None]:
     wrapper, body = decision_body(raw)
     syntax_offset = body_offset = None
@@ -78,7 +88,7 @@ def inspect_response(
             pass
     answer = None
     try:
-        answer = decode(role, raw)
+        answer = decoder(role, raw)
         result = "accepted"
     except InvalidDecision as error:
         result = reply_rejection(error)
@@ -205,15 +215,27 @@ class InspectedPrompt(Record):
     decision: ModelResponse | None
 
 
+def inspected_prompt(
+    role: Role, raw: str, decoder: Callable[[Role, str], ModelResponse] = decode
+) -> ModelResponse:
+    evidence, answer = inspect_response(role, raw, decoder=decoder)
+    return ModelResponse(
+        final=InspectedPrompt(response=evidence, decision=answer).model_dump(
+            mode="json"
+        )
+    )
+
+
 class PromptModelAdapter(AnthropicModelAdapter):
     @staticmethod
     def decode(role: Role, raw: str) -> ModelResponse:
-        evidence, answer = inspect_response(role, raw)
-        return ModelResponse(
-            final=InspectedPrompt(response=evidence, decision=answer).model_dump(
-                mode="json"
-            )
-        )
+        return inspected_prompt(role, raw)
+
+
+class StructuredPromptModelAdapter(PromptModelAdapter, StructuredModelAdapter):
+    @staticmethod
+    def decode(role: Role, raw: str) -> ModelResponse:
+        return inspected_prompt(role, raw, decode_structured)
 
 
 def relay_prompt(
@@ -222,10 +244,12 @@ def relay_prompt(
     output_reserve: int,
     relay_fds: tuple[int, int],
     judge: bool = False,
+    structured: bool = False,
 ) -> PromptModelAdapter:
     if judge:
         raise LiveInferenceDisabled
-    return PromptModelAdapter(
+    adapter = StructuredPromptModelAdapter if structured else PromptModelAdapter
+    return adapter(
         MODEL,
         api_key="isolated-relay",
         capacity=capacity,

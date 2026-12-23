@@ -3,12 +3,13 @@
 import base64
 import json
 import os
+import sqlite3
 import sys
 import threading
-from contextlib import contextmanager
-from datetime import timedelta
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import anthropic_fake
 import pytest
@@ -17,23 +18,50 @@ from pydantic import ValidationError
 from test_mr_dispatch import live
 from test_sb_supervision import sandbox  # noqa: F401
 
-from navora.contracts.evaluation import MODEL, PRICE, EvaluationApproval
-from navora.contracts.model import DispatchOutcome, Usage
+from navora.contracts.evaluation import (
+    MODEL,
+    PRICE,
+    EvaluationApproval,
+    StructuredOutput,
+)
+from navora.contracts.model import ChargeBasis, DispatchOutcome, Usage
 from navora.contracts.state import AcceptanceCriterion, Requirement, Role, Status
 from navora.evals import activation, provider_run
 from navora.evals.baml_diagnostic import (
+    REPLAY_CAPTURE,
+    REPLAY_SCOPE,
     BamlDiagnosticAdapter,
+    DiagnosticModelAdapter,
     InspectedPrompt,
     PromptEvaluationAdapter,
     ResearcherDiagnosticAdapter,
     inspect_response,
 )
 from navora.evals.evaluators import RUBRIC
-from navora.evals.phase_two import RESEARCHER_PROMPTS, run_cases
-from navora.graph.baml_adapter import source_digest
-from navora.graph.models import NEVER, LiveInferenceDisabled, ModelRequest
+from navora.evals.phase_two import (
+    CALL_SECONDS,
+    GRANT_MINUTES,
+    RESEARCHER_PROMPTS,
+    checked_inputs,
+    digest,
+    run_cases,
+)
+from navora.evals.prompt_cases import prompt_cases
+from navora.graph.baml_adapter import prompt_digest, source_digest
+from navora.graph.models import (
+    NEVER,
+    InvalidDecision,
+    LiveInferenceDisabled,
+    ModelRequest,
+    ModelTransientFailure,
+    ProviderFailure,
+)
 from navora.ledger.store import IntegrityFailure, Ledger, canonical, plain
 from navora.policy import Policy
+from navora.providers.anthropic_messages import SDK_VERSION, output_format
+from navora.providers.structured import decision_schema
+from navora.sandbox import provider_egress
+from navora.sandbox.provider_egress import API_VERSION, format_digest
 
 KEY = "canary-only-for-the-relay"
 PREFLIGHT = b"verified offline fixture evidence"
@@ -217,6 +245,37 @@ def test_phase_two_admits_exact_reservation_and_denies_workflow_requests(scoped)
     assert Ledger(ledger.path).evaluation_request_totals(approval) == (10, 10)
 
 
+def pinned(body, format_sha):
+    """The trusted relay's rule: a format pin is exact, and an unpinned request carries no output_config."""
+    if format_sha is None:
+        return "output_config" not in body
+    output = body.get("output_config")
+    return (
+        isinstance(output, dict)
+        and set(output) == {"format"}
+        and format_digest(output["format"]) == format_sha
+    )
+
+
+def structured_grant(
+    approval, role=Role.BUILDER, *, schema_sha=None, format_sha=None, **changes
+):
+    pin = StructuredOutput(
+        schema_sha=schema_sha or format_digest(decision_schema(role)),
+        format_sha=format_sha or format_digest(output_format(role, MODEL)),
+    )
+    return EvaluationApproval.model_validate(
+        approval.model_dump() | changes | {"structured_outputs": {role: pin}}
+    )
+
+
+def request_digest(request, purpose, format_sha=None):
+    text = f"{purpose}:{request.model_dump_json()}"
+    return sha256(
+        (text if format_sha is None else f"{text}:{format_sha}").encode()
+    ).hexdigest()
+
+
 @pytest.fixture
 def relay_operations(monkeypatch):
     if sys.platform != "darwin":
@@ -224,7 +283,7 @@ def relay_operations(monkeypatch):
     operations = []
 
     @contextmanager
-    def fake_relay(op, model, output, seconds, *, key):
+    def fake_relay(op, model, output, seconds, *, key, format_sha=None):
         assert key == KEY
         child_in, relay_out = os.pipe()
         relay_in, child_out = os.pipe()
@@ -236,6 +295,10 @@ def relay_operations(monkeypatch):
             ):
                 frame = json.loads(reader.readline())
                 operations.append((op, frame))
+                if not pinned(frame["body"], format_sha):
+                    writer.write(b'{"error": true}\n')  # the relay refuses
+                    writer.flush()
+                    return
                 reply = (
                     anthropic_fake.counted()
                     if op == "count"
@@ -604,3 +667,591 @@ def test_runtime_records_the_approved_isolated_outcome(
     assert sum(event.type == "model.settled" for event in events) == 1
     assert sum(event.type == "model.responded" for event in events) == 1
     assert [op for op, _ in relay_operations] == ["count", "complete"]
+
+
+class Reached(Exception):
+    """The relay forwarded a request, the only outcome a pinned and valid request may have."""
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "pinned",
+        "unpinned_format_present",
+        "pinned_format_missing",
+        "swapped_schema",
+        "extra_format_field",
+        "extra_request_field",
+        "unsupported_model",
+        "malformed_pin",
+    ],
+)
+def test_the_relay_forwards_only_the_exact_pinned_request(monkeypatch, case):
+    format_object = output_format(Role.BUILDER, MODEL)
+    body = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Review"}],
+        "system": "Respond using the decision envelope.",
+        "output_config": {"format": format_object},
+    }
+    pin = format_digest(format_object)
+    cases = {
+        "pinned": (body, pin, MODEL),
+        "unpinned_format_present": (body, None, MODEL),
+        "pinned_format_missing": (
+            {key: value for key, value in body.items() if key != "output_config"},
+            pin,
+            MODEL,
+        ),
+        "swapped_schema": (
+            body | {"output_config": {"format": output_format(Role.RESEARCHER, MODEL)}},
+            pin,
+            MODEL,
+        ),
+        "extra_format_field": (
+            body | {"output_config": {"format": format_object, "effort": "low"}},
+            pin,
+            MODEL,
+        ),
+        "extra_request_field": (body | {"temperature": 0}, pin, MODEL),
+        "unsupported_model": (body, pin, "claude-other"),
+        "malformed_pin": (body, "not-a-digest", MODEL),
+    }
+
+    def connect(*_args, **_kwargs):
+        raise Reached
+
+    monkeypatch.setattr(provider_egress.http.client, "HTTPSConnection", connect)
+    sent, format_sha, model = cases[case]
+    message = {"body": sent}
+    if case == "pinned":
+        with pytest.raises(Reached):
+            provider_egress._exchange(
+                message, "count", model, 3000, 20, KEY, format_sha
+            )
+    else:
+        with pytest.raises(ValueError):
+            provider_egress._exchange(
+                message, "count", model, 3000, 20, KEY, format_sha
+            )
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_count_and_completion_share_one_format_and_request_digest(
+    scoped, sandbox, monkeypatch, relay_operations, structured  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    if structured:
+        approval = structured_grant(approval)
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    adapter = activation.EvaluationAdapter(
+        ledger, policy, approval, api_key=KEY, preflight_evidence=PREFLIGHT
+    )
+    assert adapter.count_input(request, cancel=NEVER, seconds=20) == 77
+    assert (
+        adapter.complete(request, cancel=NEVER, seconds=20).needs_input
+        == "Which scope?"
+    )
+
+    assert [op for op, _ in relay_operations] == ["count", "complete"]
+    wire = [frame["body"].get("output_config") for _, frame in relay_operations]
+    expected_format = (
+        approval.structured_outputs[Role.BUILDER].format_sha if structured else None
+    )
+    if structured:
+        assert wire == [{"format": output_format(Role.BUILDER, MODEL)}] * 2
+    else:
+        assert wire == [None, None]
+    with closing(sqlite3.connect(ledger.path)) as db:
+        (stored,) = db.execute(
+            "SELECT request_digest FROM evaluation_dispatches"
+        ).fetchone()
+    assert stored == request_digest(request, "workflow", expected_format)
+    assert all(KEY not in json.dumps(message) for _, message in relay_operations)
+    assert KEY not in ledger.path.read_bytes().decode("utf-8", errors="ignore")
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("missing_role", LiveInferenceDisabled),
+        ("changed_schema", LiveInferenceDisabled),
+        ("revoked", LiveInferenceDisabled),
+        ("expired", LiveInferenceDisabled),
+    ],
+)
+def test_structured_grants_refuse_before_any_relay_operation(
+    scoped, sandbox, monkeypatch, relay_operations, change, expected  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    ledger = runtime.ledger
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    if change == "missing_role":
+        approval = structured_grant(approval, role=Role.RESEARCHER)
+    elif change == "changed_schema":
+        approval = structured_grant(approval, schema_sha="0" * 64)
+    ledger.record_evaluation_approval(approval)
+    reader = ledger
+    if change == "revoked":
+        ledger.end_evaluation(approval)
+    if change == "expired":
+        reader = Ledger(ledger.path, clock=lambda: approval.expires_at)
+    with pytest.raises(expected):
+        adapter = activation.EvaluationAdapter(
+            reader, policy, approval, api_key=KEY, preflight_evidence=PREFLIGHT
+        )
+        adapter.count_input(request, cancel=NEVER, seconds=20)
+    assert relay_operations == []
+
+
+def test_a_consumed_structured_grant_cannot_be_reused(
+    scoped, sandbox, monkeypatch, relay_operations  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    approval = structured_grant(approval, max_counts=1, max_completions=1)
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    adapter = activation.EvaluationAdapter(
+        ledger, policy, approval, api_key=KEY, preflight_evidence=PREFLIGHT
+    )
+    assert adapter.count_input(request, cancel=NEVER, seconds=20) == 77
+    assert (
+        adapter.complete(request, cancel=NEVER, seconds=20).needs_input
+        == "Which scope?"
+    )
+    reused = activation.EvaluationAdapter(
+        Ledger(ledger.path), policy, approval, api_key=KEY, preflight_evidence=PREFLIGHT
+    )
+    for attempt in (adapter, reused):
+        with pytest.raises(LiveInferenceDisabled):
+            attempt.count_input(request, cancel=NEVER, seconds=20)
+    assert [op for op, _ in relay_operations] == ["count", "complete"]
+
+
+def test_a_wrong_format_pin_never_yields_an_accepted_count(
+    scoped, sandbox, monkeypatch, relay_operations  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    approval = structured_grant(approval, format_sha="1" * 64)
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    adapter = activation.EvaluationAdapter(
+        ledger, policy, approval, api_key=KEY, preflight_evidence=PREFLIGHT
+    )
+    with pytest.raises(ModelTransientFailure, match="connection failed"):
+        adapter.count_input(
+            request, cancel=NEVER, seconds=20
+        )  # the relay refused the pin
+    assert ledger.evaluation_request_totals(approval) == (1, 0)
+    with pytest.raises(LiveInferenceDisabled):
+        adapter.complete(request, cancel=NEVER, seconds=20)
+    assert [op for op, _ in relay_operations] == ["count"]
+
+
+def test_an_over_budget_count_blocks_the_completion(
+    scoped, sandbox, monkeypatch, relay_operations  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    approval = structured_grant(approval)
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    counted = anthropic_fake.counted
+    monkeypatch.setattr(anthropic_fake, "counted", lambda: counted(tokens=9000))
+    adapter = activation.EvaluationAdapter(
+        ledger, policy, approval, api_key=KEY, preflight_evidence=PREFLIGHT
+    )
+    with pytest.raises(ProviderFailure, match="approved envelope"):
+        adapter.count_input(request, cancel=NEVER, seconds=20)
+    with pytest.raises(LiveInferenceDisabled):
+        adapter.complete(request, cancel=NEVER, seconds=20)
+    assert [op for op, _ in relay_operations] == ["count"]
+
+
+ORCHESTRATOR_NEEDS = '{"kind":"NEEDS_INPUT","needs_input":"Which scope?"}'
+
+
+@pytest.mark.parametrize(
+    ("reply", "outcome"),
+    [
+        ({"text": ORCHESTRATOR_NEEDS}, DispatchOutcome.RESPONDED),
+        ({"stop": "max_tokens"}, DispatchOutcome.REJECTED),
+        ({"text": "not a decision"}, DispatchOutcome.REJECTED),
+        (
+            {
+                "text": '{"kind":"FINAL","final":{"complexity_level":"L1",'
+                '"complexity_score":120,"risk_assessment":"fixture","execution_strategy":"fixture"}}'
+            },
+            DispatchOutcome.REJECTED,
+        ),
+    ],
+)
+def test_billed_structured_replies_settle_their_reported_usage(
+    scoped, sandbox, monkeypatch, relay_operations, reply, outcome  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    request = request.model_copy(update={"role": Role.ORCHESTRATOR})
+    approval = structured_grant(approval, role=Role.ORCHESTRATOR)
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    stream = anthropic_fake.stream
+    monkeypatch.setattr(
+        anthropic_fake, "stream", lambda _text, *, model: stream(model=model, **reply)
+    )
+    adapter = activation.EvaluationAdapter(
+        ledger, policy, approval, api_key=KEY, preflight_evidence=PREFLIGHT
+    )
+    assert adapter.count_input(request, cancel=NEVER, seconds=20) == 77
+    if outcome == DispatchOutcome.RESPONDED:
+        assert (
+            adapter.complete(request, cancel=NEVER, seconds=20).needs_input
+            == "Which scope?"
+        )
+    else:
+        with pytest.raises(InvalidDecision):
+            adapter.complete(request, cancel=NEVER, seconds=20)
+
+    (receipt,) = ledger.evaluation_dispatches(approval)
+    assert receipt.settlement.outcome == outcome
+    assert receipt.settlement.basis == ChargeBasis.REPORTED
+    assert receipt.reported.input_tokens == receipt.settlement.usage.input_tokens == 120
+    assert [op for op, _ in relay_operations] == ["count", "complete"]
+
+
+def test_an_ambiguous_structured_completion_keeps_its_reservation(
+    scoped, sandbox, monkeypatch, relay_operations  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    request = request.model_copy(update={"role": Role.ORCHESTRATOR})
+    approval = structured_grant(approval, role=Role.ORCHESTRATOR)
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    stream = anthropic_fake.stream
+    monkeypatch.setattr(
+        anthropic_fake,
+        "stream",
+        lambda _text, *, model: stream(model=model, eof_after=2),
+    )
+    adapter = activation.EvaluationAdapter(
+        ledger, policy, approval, api_key=KEY, preflight_evidence=PREFLIGHT
+    )
+    assert adapter.count_input(request, cancel=NEVER, seconds=20) == 77
+    with pytest.raises((ProviderFailure, ModelTransientFailure)):
+        adapter.complete(request, cancel=NEVER, seconds=20)
+
+    (receipt,) = ledger.evaluation_dispatches(approval)
+    assert receipt.settlement.basis == ChargeBasis.RESERVED
+    assert receipt.settlement.usage.cost_usd == receipt.reservation.cost_usd
+
+
+def test_an_overrun_settlement_closes_the_structured_grant(
+    scoped, sandbox, monkeypatch, relay_operations  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    request = request.model_copy(update={"role": Role.ORCHESTRATOR})
+    approval = structured_grant(approval, role=Role.ORCHESTRATOR)
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    stream = anthropic_fake.stream
+    monkeypatch.setattr(
+        anthropic_fake,
+        "stream",
+        lambda _text, *, model: stream(
+            ORCHESTRATOR_NEEDS, model=model, input_tokens=9000
+        ),
+    )
+    adapter = activation.EvaluationAdapter(
+        ledger, policy, approval, api_key=KEY, preflight_evidence=PREFLIGHT
+    )
+    assert adapter.count_input(request, cancel=NEVER, seconds=20) == 77
+    assert (
+        adapter.complete(request, cancel=NEVER, seconds=20).needs_input
+        == "Which scope?"
+    )
+    assert not ledger.evaluation_active(approval)
+    with pytest.raises(LiveInferenceDisabled):
+        adapter.count_input(request, cancel=NEVER, seconds=20)
+
+
+def test_judge_calls_under_a_structured_grant_send_no_output_config(
+    scoped, sandbox, monkeypatch, relay_operations  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    approval = structured_grant(approval)
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    judge = activation.EvaluationAdapter(
+        ledger,
+        policy,
+        approval,
+        api_key=KEY,
+        preflight_evidence=PREFLIGHT,
+        purpose="judge",
+    )
+    scores, _ = provider_run.workflow_scores(
+        judge,
+        request.run_id,
+        request.spec_id,
+        {"status": "COMPLETED", "tools": []},
+        cancel=NEVER,
+        seconds=20,
+    )
+    assert {item["key"] for item in scores if item["key"] in RUBRIC} == set(RUBRIC)
+    assert [op for op, _ in relay_operations] == ["count", "complete"]
+    assert all("output_config" not in frame["body"] for _, frame in relay_operations)
+
+
+def researcher_smoke(approval):
+    return structured_grant(
+        approval,
+        role=Role.RESEARCHER,
+        spend_usd=0.031,
+        admission_usd=0.031,
+        max_counts=1,
+        max_completions=1,
+        max_input_tokens=16_000,
+        max_output_tokens=3_000,
+        completion_limits={"workflow": 0, "prompt": 1, "judge": 0},
+    )
+
+
+RESEARCHER_FINAL = (
+    '{"kind":"FINAL","final":{"findings":[{"description":"CSV export is available",'
+    '"source_refs":["command-reference"]}],"sources":["command-reference"],'
+    '"open_questions":[],"hypotheses":[]}}'
+)
+RESEARCHER_TOOLS = (
+    '{"kind":"TOOLS","tool_calls":[{"call_id":"lookup-1",'
+    '"name":"get_specification","arguments_json":"{}"}]}'
+)
+RESEARCHER_NEEDS = '{"kind":"NEEDS_INPUT","needs_input":"Which scope?"}'
+
+
+@pytest.mark.parametrize(
+    ("raw", "tag", "passed"),
+    [
+        (RESEARCHER_TOOLS, "TOOLS", True),
+        (RESEARCHER_FINAL, "FINAL", True),
+        (RESEARCHER_NEEDS, "NEEDS_INPUT", True),
+        ("not json", None, False),
+    ],
+)
+def test_structured_smoke_runs_one_case_through_the_canonical_gate(
+    scoped,
+    sandbox,  # noqa: F811
+    monkeypatch,
+    relay_operations,
+    tmp_path,
+    raw,
+    tag,
+    passed,
+):
+    runtime, policy, approval, _, intake = scoped
+    approval = researcher_smoke(approval)
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    stream = anthropic_fake.stream
+    monkeypatch.setattr(
+        anthropic_fake, "stream", lambda _text, *, model: stream(raw, model=model)
+    )
+    adapter = PromptEvaluationAdapter(
+        ledger,
+        policy,
+        approval,
+        api_key=KEY,
+        preflight_evidence=PREFLIGHT,
+        purpose="prompt",
+    )
+    record = {"cases": []}
+    assert (
+        run_cases({"prompt": adapter}, intake, RESEARCHER_PROMPTS, (), record, tmp_path)
+        is passed
+    )
+    (case,) = record["cases"]
+    assert case["passed"] is passed
+    assert case["count_claims"] == case["completion_claims"] == 1
+    assert case["response"]["known_tag"] == tag
+    assert case["response"]["strict_result"] == (
+        "accepted" if passed else "json_syntax"
+    )
+    (charge,) = case["dispatches"]
+    assert charge["counted_input"] == 77
+    assert charge["settlement"]["basis"] == "reported"
+    assert [op for op, _ in relay_operations] == ["count", "complete"]
+    assert all("output_config" in frame["body"] for _, frame in relay_operations)
+    assert all(KEY not in json.dumps(frame) for _, frame in relay_operations)
+
+
+def fixed_grant():
+    return EvaluationApproval(
+        approval_id=UUID("11111111-1111-4111-8111-111111111111"),
+        project_id=UUID("22222222-2222-4222-8222-222222222222"),
+        run_ids=frozenset({UUID("33333333-3333-4333-8333-333333333333")}),
+        workflow_hashes={UUID("33333333-3333-4333-8333-333333333333"): "a" * 64},
+        repository_ref="example-repository",
+        policy_version="policy-fixture-v1",
+        fixture_sha="b" * 64,
+        rubric_sha="c" * 64,
+        preflight_sha="d" * 64,
+        expires_at=datetime(2100, 1, 1, tzinfo=UTC),
+        model=MODEL,
+        price=PRICE,
+        spend_usd=0.031,
+        admission_usd=0.031,
+        max_input_tokens=16000,
+        max_output_tokens=3000,
+        max_counts=1,
+        max_completions=1,
+        completion_limits={"workflow": 0, "prompt": 1, "judge": 0},
+    )
+
+
+HISTORICAL_MANIFEST = '{"admission_usd":0.031,"approval_id":"11111111-1111-4111-8111-111111111111","completion_limits":{"judge":0,"prompt":1,"workflow":0},"expires_at":"2100-01-01T00:00:00Z","fixture_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","judge_minimum":0.8,"max_completions":1,"max_counts":1,"max_input_tokens":16000,"max_output_tokens":3000,"model":"claude-haiku-4-5-20251001","policy_version":"policy-fixture-v1","preflight_sha":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","price":{"input_per_mtok":1.0,"output_per_mtok":5.0},"project_id":"22222222-2222-4222-8222-222222222222","repository_ref":"example-repository","rubric_sha":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","run_ids":["33333333-3333-4333-8333-333333333333"],"spend_usd":0.031,"workflow_hashes":{"33333333-3333-4333-8333-333333333333":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'
+
+
+def test_grants_without_structured_outputs_keep_their_historical_manifest(scoped):
+    runtime, *_ = scoped
+    ledger = runtime.ledger
+    grant = fixed_grant()
+    assert Ledger._evaluation_manifest(grant) == HISTORICAL_MANIFEST
+    with closing(sqlite3.connect(ledger.path)) as db, db:
+        db.execute(
+            "INSERT INTO evaluation_approvals (approval_id, manifest) VALUES (?, ?)",
+            (str(grant.approval_id), HISTORICAL_MANIFEST),
+        )
+    assert ledger.evaluation_active(grant)
+    assert ledger.evaluation_request_totals(grant) == (0, 0)
+    assert ledger.evaluation_dispatches(grant) == ()
+    ledger.end_evaluation(grant)
+    assert not ledger.evaluation_active(grant)
+    assert ledger.evaluation_request_totals(grant) == (0, 0)
+
+
+def test_a_changed_structured_pin_is_a_different_grant(scoped):
+    runtime, _, approval, _, _ = scoped
+    ledger = runtime.ledger
+    approval = structured_grant(approval)
+    ledger.record_evaluation_approval(approval)
+    changed = structured_grant(approval, format_sha="1" * 64)
+    assert not ledger.evaluation_active(changed)
+    with pytest.raises(ValueError, match="another manifest"):
+        ledger.record_evaluation_approval(changed)
+
+
+def structured_pins():
+    role = Role.RESEARCHER
+    return {
+        role: StructuredOutput(
+            schema_sha=format_digest(decision_schema(role)),
+            format_sha=format_digest(output_format(role, MODEL)),
+        )
+    }
+
+
+def phase_doc(scoped, *, researcher, pins):
+    _, policy, approval, _, intake = scoped
+    data = policy.model_dump()
+    data["factory"]["retries"] |= {
+        "runtime": 0,
+        "model_correction": 0,
+        "specification": 0,
+    }
+    policy = Policy.model_validate(data)  # the version is derived from the content
+    intake = intake.model_copy(update={"config_ref": policy.version})
+    run_id = intake.identity.run_id
+    fixtures = {case.name: case for case in prompt_cases()}
+    grant = EvaluationApproval.model_validate(
+        approval.model_dump()
+        | {
+            "policy_version": policy.version,
+            "repository_ref": intake.repository_ref,
+            "workflow_hashes": {run_id: digest(plain(intake))},
+            "spend_usd": 0.031,
+            "admission_usd": 0.031,
+            "max_counts": 1,
+            "max_completions": 1,
+            "max_input_tokens": 16_000,
+            "max_output_tokens": 3_000,
+            "completion_limits": {"workflow": 0, "prompt": 1, "judge": 0},
+            "structured_outputs": pins,
+        }
+    )
+    return {
+        "policy": policy.model_dump(mode="json"),
+        "intake": intake.model_dump(mode="json"),
+        "grant_fields": grant.model_dump(mode="json"),
+        "calibration_fixtures": [],
+        "capture": REPLAY_SCOPE if researcher else "structural_metadata_only",
+        "capture_scope": REPLAY_CAPTURE,
+        "prompt_digests": {
+            name: prompt_digest(
+                DiagnosticModelAdapter.render(
+                    provider_run.prompt_request(fixtures[name], run_id, intake.spec_id)
+                )
+            )
+            for name in RESEARCHER_PROMPTS
+        },
+        "prompt_case_names": list(RESEARCHER_PROMPTS),
+        "workflow_cases": [],
+        "automatic_retries": 0,
+        "model_corrections": 0,
+        "activation_expires_after_minutes": GRANT_MINUTES,
+        "per_operation_deadline_seconds": CALL_SECONDS,
+        "provider": "anthropic",
+        "provider_hosted_tools": False,
+        "stage_order": ["prompts"],
+        "sdk": SDK_VERSION,
+        "api_version": API_VERSION,
+    }
+
+
+def test_structured_smoke_accepts_exactly_its_pins(scoped):
+    doc = phase_doc(scoped, researcher=False, pins=structured_pins())
+    _, _, approval = checked_inputs(doc, PREFLIGHT, structured=True)
+    assert approval.structured_outputs == structured_pins()
+
+
+def pins_of(doc):
+    return doc["grant_fields"]["structured_outputs"]
+
+
+MUTATIONS = {
+    "schema": lambda doc: pins_of(doc)["researcher"].update(schema_sha="0" * 64),
+    "format": lambda doc: pins_of(doc)["researcher"].update(format_sha="1" * 64),
+    "extra_role": lambda doc: pins_of(doc).update(
+        builder=dict(pins_of(doc)["researcher"])
+    ),
+    "no_pin": lambda doc: doc["grant_fields"].update(structured_outputs={}),
+    "sdk": lambda doc: doc.update(sdk="anthropic 0.0.0"),
+    "api_version": lambda doc: doc.update(api_version="2020-01-01"),
+    "capture": lambda doc: doc.update(capture=REPLAY_SCOPE),
+}
+
+
+@pytest.mark.parametrize("change", MUTATIONS)
+def test_structured_smoke_rejects_each_altered_pin(scoped, change):
+    doc = phase_doc(scoped, researcher=False, pins=structured_pins())
+    MUTATIONS[change](doc)
+    with pytest.raises(SystemExit):
+        checked_inputs(doc, PREFLIGHT, structured=True)
+
+
+def test_the_researcher_replay_rejects_a_structured_grant(scoped):
+    checked_inputs(
+        phase_doc(scoped, researcher=True, pins={}), PREFLIGHT, researcher=True
+    )
+    with pytest.raises(SystemExit):
+        checked_inputs(
+            phase_doc(scoped, researcher=True, pins=structured_pins()),
+            PREFLIGHT,
+            researcher=True,
+        )

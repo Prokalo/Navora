@@ -364,8 +364,12 @@ class Ledger:
 
     @staticmethod
     def _evaluation_manifest(approval: EvaluationApproval) -> str:
+        exclude = {"run_ids"}
+        if not approval.structured_outputs:
+            # Keeps grants made before structured outputs byte-identical to their stored manifests.
+            exclude.add("structured_outputs")
         return canonical(
-            approval.model_dump(mode="json", exclude={"run_ids"})
+            approval.model_dump(mode="json", exclude=exclude)
             | {"run_ids": sorted(map(str, approval.run_ids))}
         )
 
