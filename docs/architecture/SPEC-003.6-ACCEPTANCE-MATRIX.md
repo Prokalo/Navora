@@ -344,7 +344,7 @@ evidence attributes failures to that second parser. [Anthropic guidance for
 Haiku 4.5-era models](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/earlier-models)
 [Anthropic schema rules](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules)
 
-The unapproved diagnostic manifest is
+The diagnostic manifest is
 `specs/003-provider-integration/live-evaluation-candidate/baml-diagnostic/manifest.json`.
 It repeats the original `OrchestratorToolOriented` and `ResearcherNormal`
 prompts once each on the same model for at most two counts and two
@@ -355,6 +355,30 @@ payloads or native exception text. The operator command
 `python -m navora.evals.phase_two --baml-diagnostic --verify-only` verifies
 the pinned prompts, checkout and local relay before approval. This is a
 diagnostic sample and carries no G5 pass.
+
+The owner approved manifest
+`07a3fc969b6ba3af47be62956c46cc8064b7a857af999a84b3bc0c914017ea27`
+at `480e691`. The run took place on December 23, 2026, from
+16:48:45 to 16:48:54 UTC. The grant
+`d858e3fe-3206-4c49-a871-c02c720873d5` is consumed.
+
+| Case | Response structure | Raw strict JSON | Native BAML on raw reply | Current decoder | Input tokens | Output tokens | Settled USD |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| `OrchestratorToolOriented` | 245 characters · unsupported Markdown | Syntax error at offset 0 | `TOOLS` | Rejected · `markdown_wrapper` | 759 | 84 | 0.001179 |
+| `ResearcherNormal` | 404 characters · single JSON fence | Syntax error at offset 0 | `FINAL` | Accepted after unwrapping and strict validation | 752 | 125 | 0.001377 |
+
+Both samples reproduce a strict JSON rejection before BAML. The single-fence
+fix recovers the Researcher case. The Orchestrator wrapper remains outside
+the accepted format. Both cases matched the corresponding Phase 2 token
+counts and usage. The historical responses remain unavailable. BAML accepting
+the Orchestrator envelope establishes a parser result only.
+
+The ledger recorded one count and one completion per case, with zero
+workflows, judge calls or retries. All reported usage settled locally:
+1,511 input tokens and 209 output tokens for $0.002556 against $0.062 in
+cumulative reservations. Independent provider billing comparison remains
+pending. The parser evidence and settlements are in the diagnostic run
+directory. Phase 2 and G5 remain failed.
 
 The judge discrepancy is separate. `ignores_format` received faithfulness
 0.00 even though its reason said the count was factually correct. The
