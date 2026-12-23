@@ -21,6 +21,10 @@ MODEL = "claude-haiku-4-5-20251001"
 PRICE = ModelPrice(input_per_mtok=1, output_per_mtok=5)
 PositiveMoney = Annotated[Money, Field(gt=0)]
 EvaluationPurpose = Literal["workflow", "prompt", "judge"]
+# The count-only format diagnostic, in the order it runs; see navora.evals.count_probe.
+ProbeVariant = Literal[
+    "control", "trivial", "exact", "explicit_type", "inline_refs", "single_branch"
+]
 
 
 class StructuredOutput(Record):
@@ -59,6 +63,8 @@ class EvaluationApproval(Record):
     completion_limits: dict[EvaluationPurpose, Count]
     judge_minimum: Annotated[float, Field(ge=0.8, le=1)] = 0.8
     structured_outputs: dict[Role, StructuredOutput] = Field(default_factory=dict)
+    # Count-only grants: each variant's format digest, None for no format. Absent on every other grant.
+    count_probe: dict[ProbeVariant, Digest | None] | None = None
 
     @model_validator(mode="after")
     def bounded(self):
@@ -70,6 +76,14 @@ class EvaluationApproval(Record):
             or self.price != PRICE
             or self.admission_usd > self.spend_usd
             or self.max_input_tokens + self.max_output_tokens > 200_000
+            or (
+                self.count_probe is not None
+                and (
+                    any(self.completion_limits.values())
+                    or self.structured_outputs
+                    or len(self.count_probe) != self.max_counts
+                )
+            )
         ):
             raise ValueError(
                 "Evaluation approval does not have compatible finite limits"

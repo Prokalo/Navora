@@ -9,7 +9,13 @@ from decimal import ROUND_CEILING, Decimal
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, JsonValue, model_validator
+from pydantic import (
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from navora.config import NonEmptyString
 from navora.contracts.state import Budget, Count, Record
@@ -53,6 +59,10 @@ ProviderErrorType = Literal[
 ]
 
 
+# Closed causes for the count probe only; a provider message is never kept.
+ProviderReason = Literal["spend_limit", "schema_too_complex", "unrecognized"]
+
+
 class ProviderDiagnostic(Record):
     """Why a provider call failed, without any provider text: a closed kind, an HTTP status and an allowlisted type."""
 
@@ -65,6 +75,15 @@ class ProviderDiagnostic(Record):
     ]
     http_status: int | None = None
     error_type: ProviderErrorType | None = None
+    reason: ProviderReason | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_unset_reason(self, handler: SerializerFunctionWrapHandler) -> dict:
+        """An unset reason is left out, so every record that predates it serializes as before."""
+        data = handler(self)
+        if self.reason is None:
+            data.pop("reason", None)
+        return data
 
 
 class ModelResponse(Record):

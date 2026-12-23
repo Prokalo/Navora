@@ -29,6 +29,7 @@ from navora.contracts.evaluation import MODEL as EVALUATION_MODEL
 from navora.contracts.model import (
     ProviderDiagnostic,
     ProviderErrorType,
+    ProviderReason,
     ProviderRecord,
     Usage,
 )
@@ -263,6 +264,25 @@ def provider_error_type(body: object) -> ProviderErrorType | None:
     return cast(ProviderErrorType, value) if value in ERROR_TYPES else "unrecognized"
 
 
+# The documented spend-cap code (error.details.error_code) and the documented compilation-limit message.
+SPEND_CODE = "enforced_spend_limit_reached"
+SCHEMA_MESSAGE = "Schema is too complex for compilation."
+
+
+def provider_reason(body: object) -> ProviderReason | None:
+    """A closed cause for a documented provider error; the provider's own text is compared and never kept."""
+    inner = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(inner, dict):
+        return None
+    details = inner.get("details")
+    if isinstance(details, dict) and details.get("error_code") == SPEND_CODE:
+        return "spend_limit"
+    message = inner.get("message")
+    if isinstance(message, str) and SCHEMA_MESSAGE in message:
+        return "schema_too_complex"
+    return "unrecognized"
+
+
 def connection_diagnostic(cause: BaseException | None) -> ProviderDiagnostic:
     """A failed connection as a closed kind: the relay's refusal, a read timeout, or another transport failure."""
     if isinstance(cause, RelayRefused | RelayRejected):
@@ -272,7 +292,9 @@ def connection_diagnostic(cause: BaseException | None) -> ProviderDiagnostic:
     return ProviderDiagnostic(kind="transport")
 
 
-def classify(error: Exception, record: ProviderRecord) -> Exception:
+def classify(
+    error: Exception, record: ProviderRecord, *, reasons: bool = False
+) -> Exception:
     """The 003.2 failure for an SDK error. Only a connection that failed before any byte was sent is unbilled."""
     if isinstance(error, anthropic.APIResponseValidationError):
         return ProviderFailure("The provider's reply was not valid", provider=record)
@@ -284,6 +306,7 @@ def classify(error: Exception, record: ProviderRecord) -> Exception:
             kind="http_status",
             http_status=status,
             error_type=provider_error_type(error.body),
+            reason=provider_reason(error.body) if reasons else None,
         )
         if status in (408, 409, 429) or status >= 500 or status < 400:
             return ModelTransientFailure(
@@ -322,6 +345,8 @@ def classify(error: Exception, record: ProviderRecord) -> Exception:
 
 class AnthropicModelAdapter(BamlModelAdapter):
     """One Messages request per `complete`: no SDK retries, no tools, no provider state, no fallback model."""
+
+    reasons = False  # only the count probe asks for a closed reason on a provider error
 
     @staticmethod
     def render(request: ModelRequest) -> list[dict[str, str]]:
@@ -431,7 +456,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
         ok, value = outcome[0]
         if ok:
             return value
-        raise classify(value, record) from None
+        raise classify(value, record, reasons=self.reasons) from None
 
     def provenance(self, messages: list[dict[str, str]]) -> ProviderRecord:
         return ProviderRecord(

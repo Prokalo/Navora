@@ -43,6 +43,7 @@ class EvaluationAdapter(IsolatedModelAdapter):
         api_key: str,
         preflight_evidence: bytes,
         purpose: EvaluationPurpose = "workflow",
+        variant: str | None = None,
     ):
         limits = policy.factory.budgets
         if (
@@ -78,13 +79,23 @@ class EvaluationAdapter(IsolatedModelAdapter):
                 "output_reserve": approval.max_output_tokens,
                 "judge": purpose == "judge",
             }
-            | ({"structured": True} if structured else {}),
+            | ({"structured": True} if structured else {})
+            | ({"variant": variant} if variant is not None else {}),
         )
         self.ledger, self.approval, self.policy = ledger, approval, policy
         self.purpose = purpose
         self.structured = structured
         # Keep the key in the redactor without adding it to the model child's environment.
         self._credentials = {"relay_key": api_key}
+
+    def format_pin(self, request: ModelRequest) -> str | None:
+        """The format digest the grant pins for this request: none, unless the grant pins a format for its role."""
+        if not self.structured:
+            return None
+        pin = self.approval.structured_outputs.get(request.role)
+        if pin is None:
+            raise LiveInferenceDisabled
+        return pin.format_sha
 
     def _call(
         self,
@@ -111,12 +122,7 @@ class EvaluationAdapter(IsolatedModelAdapter):
         relay_fds: tuple[int, int] | None = None,
     ):
         remaining = (self.approval.expires_at - self.ledger.clock()).total_seconds()
-        format_sha = None
-        if self.structured:
-            pin = self.approval.structured_outputs.get(request.role)
-            if pin is None:
-                raise LiveInferenceDisabled
-            format_sha = pin.format_sha
+        format_sha = self.format_pin(request)
         text = self.purpose + ":" + request.model_dump_json()
         digest = sha256(
             (text if format_sha is None else text + ":" + format_sha).encode()

@@ -368,6 +368,9 @@ class Ledger:
         if not approval.structured_outputs:
             # Keeps grants made before structured outputs byte-identical to their stored manifests.
             exclude.add("structured_outputs")
+        if approval.count_probe is None:
+            # Keeps grants made before the count probe byte-identical to their stored manifests.
+            exclude.add("count_probe")
         return canonical(
             approval.model_dump(mode="json", exclude=exclude)
             | {"run_ids": sorted(map(str, approval.run_ids))}
@@ -447,7 +450,8 @@ class Ledger:
     ) -> int | None:
         """Atomically consume one request from the approved evaluation allowance."""
         limit = approval.completion_limits.get(purpose, 0)
-        if not limit:
+        # A count-only grant allows counts with no completion allowance; completions stay impossible.
+        if not limit and not (op == "count" and approval.count_probe is not None):
             return None
         with self._connect(write=True) as db:
             row = self._evaluation_row(db, approval)

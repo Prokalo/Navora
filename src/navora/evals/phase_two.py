@@ -31,6 +31,7 @@ from navora.evals.baml_diagnostic import (
     ResearcherEvidence,
     ResponseEvidence,
 )
+from navora.evals.count_probe import VARIANTS, CountProbeAdapter, variant_digests
 from navora.evals.evaluators import RUBRIC
 from navora.evals.prompt_cases import prompt_cases
 from navora.evals.provider_run import (
@@ -40,7 +41,7 @@ from navora.evals.provider_run import (
 )
 from navora.graph.baml_adapter import prompt_digest, source_digest
 from navora.graph.mocks import MockModel, MockWorld
-from navora.graph.models import NEVER, InvalidDecision
+from navora.graph.models import NEVER, InvalidDecision, ProviderFailure
 from navora.graph.runtime import Runtime
 from navora.human import MockTelegram
 from navora.ledger.store import canonical, plain
@@ -61,6 +62,7 @@ REMEDIATION_DIRECTORY = DIRECTORY.parent / "phase-02-remediation"
 DIAGNOSTIC_DIRECTORY = DIRECTORY.parent / "baml-diagnostic"
 RESEARCHER_DIRECTORY = DIRECTORY.parent / "researcher-tool-diagnostic"
 STRUCTURED_DIRECTORY = DIRECTORY.parent / "structured-output-smoke"
+COUNT_PROBE_DIRECTORY = DIRECTORY.parent / "structured-count-probe"
 DIAGNOSTIC_PROMPTS = ("OrchestratorToolOriented", "ResearcherNormal")
 RESEARCHER_PROMPTS = ("ResearcherToolOriented",)
 PROMPTS = (
@@ -76,6 +78,8 @@ CALIBRATION_SHA = "d97830a841667d63bb9bd8eee939148100c62a3981aa80a675a4765fb47bd
 COMPLETION_LIMITS = {"workflow": 0, "prompt": 7, "judge": 3}
 GRANT_MINUTES = 30
 CALL_SECONDS = 180
+# A 4xx for one count-probe variant is recorded; these answers stop the probe at once.
+COUNT_STOPS = frozenset({401, 402, 403, 408, 409, 429})
 
 
 def digest(value: object) -> str:
@@ -94,6 +98,7 @@ def checked_inputs(
     diagnostic: bool = False,
     researcher: bool = False,
     structured: bool = False,
+    count_probe: bool = False,
 ):
     policy = Policy.model_validate(doc["policy"])
     intake = SpecIntake.model_validate(doc["intake"])
@@ -102,12 +107,14 @@ def checked_inputs(
         | {"expires_at": utc_now() + timedelta(minutes=GRANT_MINUTES)}
     )
     run_id = intake.identity.run_id
-    scoped = researcher or structured
+    scoped = researcher or structured or count_probe
     prompts, limit, admission = PROMPTS, 10, 0.31
     if scoped:
         prompts, limit, admission = RESEARCHER_PROMPTS, 1, 0.031
     elif diagnostic:
         prompts, limit, admission = DIAGNOSTIC_PROMPTS, 2, 0.062
+    if count_probe:  # one count per variant, and an admission no completion can use
+        limit, admission = len(VARIANTS), 0.001
     diagnostic = diagnostic or scoped
     if structured:
         role = Role.RESEARCHER
@@ -141,9 +148,13 @@ def checked_inputs(
         "Prompt payload, judge calibration or response capture differs from the manifest.",
     )
     purpose_limits = (
-        {"workflow": 0, "prompt": limit, "judge": 0}
-        if diagnostic
-        else COMPLETION_LIMITS
+        {"workflow": 0, "prompt": 0, "judge": 0}
+        if count_probe
+        else (
+            {"workflow": 0, "prompt": limit, "judge": 0}
+            if diagnostic
+            else COMPLETION_LIMITS
+        )
     )
     require(
         tuple(doc["prompt_case_names"]) == prompts
@@ -162,7 +173,7 @@ def checked_inputs(
             )
         )
         and (
-            not structured
+            not (structured or count_probe)
             or (
                 doc["sdk"] == SDK_VERSION
                 and doc["api_version"] == API_VERSION
@@ -184,7 +195,10 @@ def checked_inputs(
         and approval.fixture_sha == source_digest()
         and approval.rubric_sha == digest(RUBRIC)
         and approval.preflight_sha == sha256(preflight).hexdigest()
-        and approval.max_counts == approval.max_completions == limit
+        and approval.max_counts == limit
+        and approval.max_completions == (1 if count_probe else limit)
+        and approval.count_probe == (variant_digests() if count_probe else None)
+        and (not count_probe or doc.get("variants") == list(VARIANTS))
         and approval.max_input_tokens == 16_000
         and approval.max_output_tokens == 3_000
         and approval.completion_limits == purpose_limits
@@ -354,6 +368,79 @@ def run_cases(
     )
 
 
+def recorded_rejection(error: Exception) -> bool:
+    """A 4xx answer is a recorded outcome. Authentication, billing, rate, timeout, 5xx and transport failures stop the probe."""
+    diagnostic = getattr(error, "diagnostic", None)
+    return (
+        type(error) is ProviderFailure
+        and diagnostic is not None
+        and diagnostic.kind == "http_status"
+        and 400 <= (diagnostic.http_status or 0) < 500
+        and diagnostic.http_status not in COUNT_STOPS
+    )
+
+
+def run_count_probe(
+    ledger, policy, approval, intake, key, preflight, record, root
+) -> bool:
+    """One count per variant, in fixed order and never twice. A recorded 4xx continues, except for the control."""
+    fixtures = {case.name: case for case in prompt_cases()}
+    request = prompt_request(
+        fixtures[RESEARCHER_PROMPTS[0]], intake.identity.run_id, intake.spec_id
+    )
+    for variant in VARIANTS:
+        if not ledger.evaluation_active(approval):
+            raise RuntimeError("Evaluation authorization stopped")
+        before = ledger.evaluation_request_totals(approval)
+        item = {
+            "variant": variant,
+            "format_sha": approval.count_probe[variant],
+            "outcome": None,
+        }
+        record["cases"].append(item)
+        write_evidence(root, record)
+        error = None
+        try:
+            adapter = CountProbeAdapter(
+                ledger,
+                policy,
+                approval,
+                api_key=key,
+                preflight_evidence=preflight,
+                variant=variant,
+            )
+            item.update(
+                outcome="accepted",
+                input_tokens=adapter.count_input(
+                    request, cancel=NEVER, seconds=CALL_SECONDS
+                ),
+            )
+        except Exception as caught:  # noqa: BLE001 - recorded below
+            error = caught
+            item.update(
+                outcome="rejected" if recorded_rejection(caught) else "stopped",
+                failure=failure_evidence(caught),
+            )
+        finally:
+            counts, completions = ledger.evaluation_request_totals(approval)
+            item.update(
+                count_claims=counts - before[0],
+                completion_claims=completions - before[1],
+            )
+            write_evidence(root, record)
+        if item["outcome"] != "stopped" and (
+            item["count_claims"] != 1
+            or item["completion_claims"] != 0
+            or ledger.evaluation_dispatches(approval)
+        ):
+            raise RuntimeError("Unreconciled count probe")
+        if error is not None and (variant == "control" or item["outcome"] == "stopped"):
+            raise error  # the control decides whether later answers mean anything
+    return len(record["cases"]) == len(VARIANTS) and (
+        ledger.evaluation_request_totals(approval) == (len(VARIANTS), 0)
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -363,6 +450,7 @@ def main() -> int:
     diagnostic_mode.add_argument("--baml-diagnostic", action="store_true")
     diagnostic_mode.add_argument("--researcher-tool-diagnostic", action="store_true")
     diagnostic_mode.add_argument("--structured-smoke", action="store_true")
+    diagnostic_mode.add_argument("--structured-count-probe", action="store_true")
     parser.add_argument("--approve-sanitized-replay", action="store_true")
     parser.add_argument("--keychain-service")
     parser.add_argument("--keychain-account")
@@ -386,12 +474,15 @@ def main() -> int:
     os.chdir(checkout)
     researcher = args.researcher_tool_diagnostic
     structured = args.structured_smoke
+    count_probe = args.structured_count_probe
     diagnostic = args.baml_diagnostic or researcher
     directory = REMEDIATION_DIRECTORY
     if researcher:
         directory = RESEARCHER_DIRECTORY
     elif structured:
         directory = STRUCTURED_DIRECTORY
+    elif count_probe:
+        directory = COUNT_PROBE_DIRECTORY
     elif diagnostic:
         directory = DIAGNOSTIC_DIRECTORY
     path = manifest_source(inputs, directory) / "manifest.json"
@@ -420,6 +511,7 @@ def main() -> int:
         diagnostic=diagnostic,
         researcher=researcher,
         structured=structured,
+        count_probe=count_probe,
     )
     revocations = Path("config/revocations.yaml").resolve()
     require(
@@ -496,34 +588,40 @@ def main() -> int:
     write_evidence(root, record)
     ledger.record_evaluation_approval(approval)
     try:
-        purposes = ("prompt",) if diagnostic or structured else ("prompt", "judge")
-        prompt_adapter = PromptEvaluationAdapter
-        if researcher:
-            prompt_adapter = ResearcherDiagnosticAdapter
-        elif diagnostic:
-            prompt_adapter = BamlDiagnosticAdapter
-        models = {
-            purpose: (prompt_adapter if purpose == "prompt" else EvaluationAdapter)(
-                ledger,
-                policy,
-                approval,
-                api_key=key,
-                preflight_evidence=preflight,
-                purpose=purpose,
+        if count_probe:
+            record["local_checks_passed"] = run_count_probe(
+                ledger, policy, approval, intake, key, preflight, record, root
             )
-            for purpose in purposes
-        }
-        del key
-        record["local_checks_passed"] = run_cases(
-            models,
-            intake,
-            doc["prompt_case_names"],
-            doc["calibration_fixtures"],
-            record,
-            root,
-            diagnostic=diagnostic,
-            researcher=researcher,
-        )
+            del key
+        else:
+            purposes = ("prompt",) if diagnostic or structured else ("prompt", "judge")
+            prompt_adapter = PromptEvaluationAdapter
+            if researcher:
+                prompt_adapter = ResearcherDiagnosticAdapter
+            elif diagnostic:
+                prompt_adapter = BamlDiagnosticAdapter
+            models = {
+                purpose: (prompt_adapter if purpose == "prompt" else EvaluationAdapter)(
+                    ledger,
+                    policy,
+                    approval,
+                    api_key=key,
+                    preflight_evidence=preflight,
+                    purpose=purpose,
+                )
+                for purpose in purposes
+            }
+            del key
+            record["local_checks_passed"] = run_cases(
+                models,
+                intake,
+                doc["prompt_case_names"],
+                doc["calibration_fixtures"],
+                record,
+                root,
+                diagnostic=diagnostic,
+                researcher=researcher,
+            )
     except (
         Exception,  # noqa: BLE001 - persist only a bounded class name
         KeyboardInterrupt,
