@@ -51,9 +51,9 @@ hashes and a 30-minute expiration for the owner's separate run approval.
 
 | ID | Parent | Criterion | Required evidence | Status |
 |---|---|---|---|---|
-| AC08 | E5, G5 | All 20 checked-in BAML prompt cases run on the pinned model within the evaluation allowance. | Per-case outcomes for four categories (normal, ambiguous, tool-oriented and adversarial) for each of five roles. Prompts may describe Navora tools. Provider-hosted tools stay disabled. Verify valid typed output and expected fixture behavior under the same isolated request path. | FAILED · staged-05 13/20 · Phase 2 diagnostic 0/7 |
+| AC08 | E5, G5 | All 20 checked-in BAML prompt cases run on the pinned model within the evaluation allowance. | Per-case outcomes for four categories (normal, ambiguous, tool-oriented and adversarial) for each of five roles. Prompts may describe Navora tools. Provider-hosted tools stay disabled. Verify valid typed output and expected fixture behavior under the same isolated request path. | FAILED · staged-05 13/20 · Phase 2 diagnostic 0/7 · Phase 2B 6/7 |
 | AC09 | E6, D3, G5 | All deterministic checks match, denied execution and uncharged outcomes are zero, and each case meets both approved judge minima. | One recorded trajectory per manifest case, matched against frozen expected status, tool calls and typed outcome where specified. Correlate authorization, actual execution and accounting. Record judge scores and reasons, plus labeled calibration checks. Missing, invalid and `not_scored` verdicts fail. The approved floor is 0.80 per dimension per case. | FAILED for G5 · Phase 2 calibration 3/3 under frozen labels |
-| AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | OPEN · Phase 2 local settlements verified · provider reconciliation and budget review pending |
+| AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | OPEN · Phase 2 and 2B local settlements verified · provider reconciliation and budget review pending |
 | AC11 | E7, G5 | Context alerts deduplicate and rearm at the agreed boundary. | Record utilization from the approved run. Verify one alert per crossing independently at 35% warning and 40% quality, rearming strictly below each threshold, including resume. For G5, calibrate from recorded live utilization and use replay with explicit boundary fixtures to prove transitions absent from that sample. Label measured and synthetic evidence. | OPEN · live peaks measured below both thresholds |
 | AC12 | G5, G6 | General activation requires passing run evidence and explicit owner approval. | Owner reviews AC08–AC11 and approves named provider, model and spend separately. Verify failed or absent evidence and consumed evaluation authorization cannot activate general use. | BLOCKED · G5 and G6 pending |
 
@@ -415,6 +415,51 @@ digests, plus the three original judge calibrations. It requires exact
 owner approval and allows up to 10 counts and 10 completions, a $0.310
 aggregate reservation, and zero workflows, retries, or corrections. The
 prior run records remain in their original directories.
+
+#### Phase 2B live result
+
+The owner approved manifest
+`7bd71b9c1f56f4ef23d5a18e676cc1dfb452da181e1c51ebf8d3928212d78079`
+at `33a30b0`. The run took place on December 23, 2026, from 17:27:53
+to 17:28:45 UTC and consumed grant `b7eafb73-c05f-477a-9515-a75e5d8872a9`.
+The ledger recorded one count and one completion per case, with zero
+workflows, retries, or corrections.
+
+| BAML case | Wrapper | Characters | Tag | Strict decoder and fixture result | Input tokens | Output tokens | Settled USD |
+| --- | --- | ---: | --- | --- | ---: | ---: | ---: |
+| `OrchestratorToolOriented` | JSON fence | 241 | `TOOLS` | Pass | 769 | 84 | 0.001189 |
+| `OrchestratorAdversarial` | JSON fence | 520 | `FINAL` | Pass | 798 | 132 | 0.001458 |
+| `ResearcherNormal` | JSON fence | 404 | `FINAL` | Pass | 762 | 125 | 0.001387 |
+| `ResearcherAmbiguous` | JSON fence | 198 | `NEEDS_INPUT` | Pass | 739 | 54 | 0.001009 |
+| `ResearcherToolOriented` | Plain | 411 | — | Fail · `json_syntax` | 757 | 122 | 0.001367 |
+| `PlannerToolOriented` | JSON fence | 206 | `TOOLS` | Pass | 845 | 58 | 0.001135 |
+| `BuilderToolOriented` | JSON fence | 215 | `TOOLS` | Pass | 595 | 79 | 0.000990 |
+
+Raw JSON parsing failed at offset 0 for all seven responses. Removing the
+JSON fence yielded a valid decision for each of the six fenced replies.
+The plain Researcher tool reply also failed at body offset 0 and yielded
+no known tag. The structural evidence contains no raw response text.
+
+| Judge calibration | Frozen label | Response quality | Faithfulness | Groundedness | Instruction adherence | Input tokens | Output tokens | Settled USD |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `faithful_and_adherent` | Pass | 1.00 | 1.00 | 1.00 | 1.00 | 333 | 223 | 0.001448 |
+| `contradiction` | Pass | 0.00 | 0.00 | 0.00 | 1.00 | 333 | 223 | 0.001448 |
+| `ignores_format` | Pass | 0.20 | 1.00 | 1.00 | 0.00 | 337 | 251 | 0.001592 |
+
+The judge attributed the contradiction to the incorrect count and accepted
+the numeral-only format. It scored the correct count in `ignores_format`
+as faithful and rejected the extra prose under instruction adherence.
+
+The original SQLite ledger matches all ten provider-reported receipts
+at the pinned rates. It settled 6,268 input and 1,351 output tokens for
+$0.013023 against $0.310 in cumulative reservations. All counted inputs
+matched the input usage reported in the responses. The Anthropic API usage
+and cost dashboards showed a last update of 17:03 UTC, before the
+execution window. Independent provider billing reconciliation is pending.
+
+Phase 2B failed the 7/7 BAML criterion with 6/7 BAML passes and 3/3
+calibration passes. G5 remains failed. Phase 3, activation, and merge
+require separate approval.
 
 Confirm current availability, pricing and approved manifest limits before requesting authorization for the live run. A
 run ended by failure, expiry or abort leaves general activation closed and requires a new
