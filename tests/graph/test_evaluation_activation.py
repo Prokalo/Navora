@@ -9,6 +9,7 @@ import time
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import anthropic_fake
@@ -50,6 +51,7 @@ from navora.evals.phase_two import (
     RESEARCHER_PROMPTS,
     checked_inputs,
     digest,
+    inputs_present,
     manifest_source,
     run_cases,
 )
@@ -345,6 +347,8 @@ def relay_operations(monkeypatch):
                     os.fdopen(relay_out, "wb") as writer,
                 ):
                     line = reader.readline()
+                    if not line:  # the child was stopped before it sent a request
+                        return
                     operations.append((op, json.loads(line)))
                     reply = provider_egress.answer(
                         line,
@@ -1592,16 +1596,15 @@ def test_the_researcher_replay_does_not_need_the_backstop_field(scoped):
 def test_verify_only_reads_a_named_copy_and_names_what_is_missing(tmp_path):
     copy = tmp_path / "copy"
     copy.mkdir()
-    (copy / "manifest.json").write_text("{}")
-    with pytest.raises(SystemExit, match="preflight.txt in"):
+    with pytest.raises(SystemExit) as caught:
         manifest_source(copy, tmp_path)
-    (copy / "preflight.txt").write_text("evidence")
+    assert "Missing manifest.json" in str(caught.value)
+    assert "--verify-only --inputs DIR" in str(caught.value)
+    (copy / "manifest.json").write_text("{}")
     assert manifest_source(copy, tmp_path) == copy
     assert manifest_source(None, copy) == copy
-    with pytest.raises(SystemExit) as caught:
-        manifest_source(None, tmp_path / "absent")
-    assert "manifest.json and preflight.txt" in str(caught.value)
-    assert "--verify-only --inputs DIR" in str(caught.value)
+    with pytest.raises(SystemExit, match="Missing preflight.txt"):
+        inputs_present(copy, "preflight.txt")
 
 
 def test_a_live_run_refuses_a_copied_manifest_directory(tmp_path, monkeypatch):
@@ -1615,4 +1618,25 @@ def test_a_live_run_refuses_a_copied_manifest_directory(tmp_path, monkeypatch):
     ]
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(SystemExit, match="only with --verify-only"):
+        phase_two.main()
+
+
+def test_verify_only_names_a_missing_preflight_instead_of_a_traceback(
+    tmp_path, monkeypatch
+):
+    top = str(Path(__file__).resolve().parents[2])
+    commit = "f" * 40
+    (tmp_path / "manifest.json").write_text(json.dumps({"commit": commit}))
+    answers = {
+        ("git", "rev-parse", "--show-toplevel"): top + "\n",
+        ("git", "rev-parse", "HEAD"): commit + "\n",
+        ("git", "status", "--porcelain"): "",
+    }
+    monkeypatch.setattr(
+        phase_two.subprocess, "check_output", lambda argv, **_: answers[tuple(argv)]
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["phase_two", "--verify-only", "--inputs", str(tmp_path)]
+    )
+    with pytest.raises(SystemExit, match="Missing preflight.txt"):
         phase_two.main()

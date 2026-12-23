@@ -98,7 +98,7 @@ class EvaluationAdapter(IsolatedModelAdapter):
         try:
             return self._dispatch(op, request, cancel, seconds, relay_fds=relay_fds)
         except Exception as error:  # recorded, then re-raised unchanged
-            error.operation = {"count": "count", "complete": "completion"}.get(op, op)  # type: ignore  # evidence rides on the typed exception
+            error.evidence_operation = {"count": "count", "complete": "completion"}.get(op, op)  # type: ignore  # evidence rides on the typed exception
             raise
 
     def _dispatch(

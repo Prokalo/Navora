@@ -197,19 +197,19 @@ def checked_inputs(
     return policy, intake, approval
 
 
-def manifest_source(inputs: Path | None, directory: Path) -> Path:
-    """Where manifest.json and preflight.txt are read: the reviewed directory, or the copy that --verify-only names."""
-    source = directory if inputs is None else inputs
-    missing = [
-        name
-        for name in ("manifest.json", "preflight.txt")
-        if not (source / name).is_file()
-    ]
+def inputs_present(source: Path, name: str) -> None:
+    """A missing input is refused by name, with the option that can supply a reviewed copy."""
     require(
-        not missing,
-        f"Missing {' and '.join(missing)} in {source}. These files are git-ignored, so a "
-        "clean checkout can verify a reviewed copy with --verify-only --inputs DIR.",
+        (source / name).is_file(),
+        f"Missing {name} in {source}. These files are git-ignored, so a clean checkout "
+        "can verify a reviewed copy with --verify-only --inputs DIR.",
     )
+
+
+def manifest_source(inputs: Path | None, directory: Path) -> Path:
+    """The directory that holds manifest.json: the reviewed directory, or the copy that --verify-only names."""
+    source = directory if inputs is None else inputs
+    inputs_present(source, "manifest.json")
     return source
 
 
@@ -217,7 +217,7 @@ def failure_evidence(error: Exception) -> dict:
     """A failed case: the operation the adapter was running, the class name and the closed diagnostic, never text."""
     diagnostic = getattr(error, "diagnostic", None)
     return {
-        "operation": getattr(error, "operation", None),
+        "operation": getattr(error, "evidence_operation", None),
         "class": type(error).__name__,
         "diagnostic": diagnostic.model_dump(mode="json") if diagnostic else None,
     }
@@ -412,6 +412,7 @@ def main() -> int:
         and not subprocess.check_output(["git", "status", "--porcelain"]),
         "The checkout differs from the frozen manifest commit.",
     )
+    inputs_present(path.parent, "preflight.txt")
     preflight = path.with_name("preflight.txt").read_bytes()
     policy, intake, approval = checked_inputs(
         doc,
