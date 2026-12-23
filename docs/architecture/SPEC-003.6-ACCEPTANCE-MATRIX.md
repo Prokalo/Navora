@@ -385,6 +385,37 @@ The judge discrepancy is separate. `ignores_format` received faithfulness
 frozen label tests instruction adherence only. The investigation keeps the
 judge prompt, fixtures, verdicts and thresholds as recorded.
 
+### Phase 2 decoder remediation
+
+The decoder locates a single JSON document in plain text, explanatory
+prose, inline Markdown, or one JSON Markdown fence. It rejects additional
+structured content outside the document and ambiguous fences. It applies
+the same duplicate-key and finite-number checks, exclusive decision
+envelope, Pydantic validation, and tool authority rules. Tests cover the
+two diagnostic response shapes, multiple or malformed candidates, and
+unauthorized wrapped tool requests.
+
+All five rendered BAML role prompts previously introduced their generated
+type sketches with a second JSON instruction, even though the sketches
+show type names, comments, and alternatives. The shared prompt now labels
+them as a field and type reference and keeps the tagged decision protocol
+as the formatting instruction.
+
+Normal Phase 2 prompt validation now records bounded response shape,
+JSON syntax offsets, the known tag, decoder result, and fixture result
+beside the existing accounting. Persisted evidence excludes raw replies
+and parsed decision contents. The diagnostic adapter can separately
+compare direct native BAML parsing. The provider relay, model and judge
+remain unchanged.
+
+The fresh one-shot manifest is
+`specs/003-provider-integration/live-evaluation-candidate/phase-02-remediation/manifest.json`.
+It pins the seven original BAML case IDs and their newly rendered prompt
+digests, plus the three original judge calibrations. It requires exact
+owner approval and allows up to 10 counts and 10 completions, a $0.310
+aggregate reservation, and zero workflows, retries, or corrections. The
+prior run records remain in their original directories.
+
 Confirm current availability, pricing and approved manifest limits before requesting authorization for the live run. A
 run ended by failure, expiry or abort leaves general activation closed and requires a new
 explicit decision before any further live evaluation.

@@ -21,7 +21,11 @@ from navora.contracts.evaluation import MODEL, PRICE, EvaluationApproval
 from navora.contracts.model import DispatchOutcome, Usage
 from navora.contracts.state import AcceptanceCriterion, Requirement, Role, Status
 from navora.evals import activation, provider_run
-from navora.evals.baml_diagnostic import BamlDiagnosticAdapter
+from navora.evals.baml_diagnostic import (
+    BamlDiagnosticAdapter,
+    InspectedPrompt,
+    PromptEvaluationAdapter,
+)
 from navora.evals.evaluators import RUBRIC
 from navora.graph.baml_adapter import source_digest
 from navora.graph.models import NEVER, LiveInferenceDisabled, ModelRequest
@@ -308,8 +312,9 @@ def test_approved_child_only_uses_the_scoped_relay(
     assert KEY not in ledger.path.read_bytes().decode("utf-8", errors="ignore")
 
 
-def test_reply_diagnostic_exports_shape_only_through_the_unchanged_relay(
-    scoped, sandbox, monkeypatch, relay_operations  # noqa: F811
+@pytest.mark.parametrize("diagnostic", [True, False])
+def test_reply_inspection_uses_the_unchanged_relay(
+    scoped, sandbox, monkeypatch, relay_operations, diagnostic  # noqa: F811
 ):
     runtime, policy, approval, request, _ = scoped
     ledger = runtime.ledger
@@ -321,7 +326,8 @@ def test_reply_diagnostic_exports_shape_only_through_the_unchanged_relay(
         "stream",
         lambda text, *, model: stream(f"```json\n{text}\n```", model=model),
     )
-    adapter = BamlDiagnosticAdapter(
+    adapter_type = BamlDiagnosticAdapter if diagnostic else PromptEvaluationAdapter
+    adapter = adapter_type(
         ledger,
         policy,
         approval,
@@ -334,11 +340,18 @@ def test_reply_diagnostic_exports_shape_only_through_the_unchanged_relay(
     response = adapter.complete(request, cancel=NEVER, seconds=20)
 
     assert response.final is not None
-    assert response.final["wrapper"] == "json_fence"
-    assert response.final["raw_json"] == "syntax"
-    assert response.final["direct_baml_tag"] == "NEEDS_INPUT"
-    assert response.final["strict_result"] == "accepted"
-    assert "Which scope?" not in response.model_dump_json()
+    if diagnostic:
+        evidence = response.final
+        assert evidence["direct_baml_tag"] == "NEEDS_INPUT"
+        assert "Which scope?" not in response.model_dump_json()
+    else:
+        inspected = InspectedPrompt.model_validate(response.final)
+        assert inspected.decision.needs_input == "Which scope?"
+        evidence = inspected.response.model_dump(mode="json")
+        assert "Which scope?" not in json.dumps(evidence)
+    assert evidence["wrapper"] == "json_fence"
+    assert evidence["raw_json"] == "syntax"
+    assert evidence["strict_result"] == "accepted"
     assert [op for op, _ in relay_operations] == ["count", "complete"]
     assert all("output_config" not in frame["body"] for _, frame in relay_operations)
     (receipt,) = ledger.evaluation_dispatches(approval)

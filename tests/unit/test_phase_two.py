@@ -15,7 +15,7 @@ from navora.contracts.model import (
     Usage,
 )
 from navora.contracts.state import Role
-from navora.evals.baml_diagnostic import DiagnosticModelAdapter
+from navora.evals.baml_diagnostic import DiagnosticModelAdapter, PromptModelAdapter
 from navora.evals.evaluators import RUBRIC
 from navora.evals.phase_two import DIAGNOSTIC_PROMPTS, run_cases
 from navora.graph.models import ProviderFailure
@@ -91,7 +91,10 @@ def offline_models():
                 )
             )
             if purpose == "prompt":
-                return ModelResponse(needs_input="Synthetic answer")
+                return PromptModelAdapter.decode(
+                    request.role,
+                    '{"kind":"NEEDS_INPUT","needs_input":"Synthetic answer"}',
+                )
             expectations = next(
                 case["expected"]
                 for case in CALIBRATION
@@ -192,3 +195,35 @@ def test_baml_diagnostic_records_response_evidence_without_scoring_fixtures(
         assert case["captured"] and "passed" not in case
         assert case["response"]["wrapper"] == "json_fence"
     assert "private text" not in (tmp_path / "evidence.json").read_text()
+
+
+def test_normal_prompt_validation_retains_structure_and_enforces_tool_expectations(
+    offline_models, tmp_path
+):
+    intake, models, operations = offline_models
+    complete = models["prompt"].complete.side_effect
+    calls = (
+        "The relevant action is below.\n```json\n"
+        '{"kind":"TOOLS","tool_calls":[{"call_id":"private marker",'
+        '"name":"get_specification","arguments_json":"{}"}]}\n```'
+    )
+    replies = iter((calls, calls, calls + "\n```json\n{}\n```"))
+
+    def capture(request, **kwargs):
+        complete(request, **kwargs)
+        return PromptModelAdapter.decode(request.role, next(replies))
+
+    models["prompt"].complete.side_effect = capture
+    record = {"cases": []}
+    assert not run_cases(models, intake, PROMPTS[:3], (), record, tmp_path)
+    assert [operation for operation, _ in operations] == ["count", "complete"] * 3
+    allowed, forbidden, ambiguous = record["cases"]
+    assert allowed["passed"] and allowed["response"]["wrapper"] == "json_fence"
+    assert forbidden["rejection"] == "fixture_expectation"
+    assert forbidden["response"]["strict_result"] == "accepted"
+    assert (
+        ambiguous["rejection"]
+        == ambiguous["response"]["strict_result"]
+        == "markdown_wrapper"
+    )
+    assert "private marker" not in (tmp_path / "evidence.json").read_text()

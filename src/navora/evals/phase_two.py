@@ -17,6 +17,8 @@ from navora.evals.activation import EvaluationAdapter
 from navora.evals.baml_diagnostic import (
     BamlDiagnosticAdapter,
     DiagnosticModelAdapter,
+    InspectedPrompt,
+    PromptEvaluationAdapter,
     ResponseEvidence,
 )
 from navora.evals.evaluators import RUBRIC
@@ -24,7 +26,6 @@ from navora.evals.prompt_cases import prompt_cases
 from navora.evals.provider_run import (
     judge_case,
     prompt_request,
-    prompt_results,
     reply_rejection,
 )
 from navora.graph.baml_adapter import prompt_digest, source_digest
@@ -40,6 +41,7 @@ from navora.sandbox.provider_egress import verify_relay
 from navora.tools.contracts import load_revocations
 
 DIRECTORY = Path("specs/003-provider-integration/live-evaluation-candidate/phase-02")
+REMEDIATION_DIRECTORY = DIRECTORY.parent / "phase-02-remediation"
 DIAGNOSTIC_DIRECTORY = DIRECTORY.parent / "baml-diagnostic"
 DIAGNOSTIC_PROMPTS = ("OrchestratorToolOriented", "ResearcherNormal")
 PROMPTS = (
@@ -76,26 +78,24 @@ def checked_inputs(doc: dict, preflight: bytes, *, diagnostic: bool = False):
     run_id = intake.identity.run_id
     prompts = DIAGNOSTIC_PROMPTS if diagnostic else PROMPTS
     fixtures = {case.name: case for case in prompt_cases()}
-    if diagnostic:
-        require(
+    require(
+        (
             doc["calibration_fixtures"] == []
-            and doc["capture"] == "structural_metadata_only"
-            and doc["prompt_digests"]
-            == {
-                name: prompt_digest(
-                    DiagnosticModelAdapter.render(
-                        prompt_request(fixtures[name], run_id, intake.spec_id)
-                    )
+            if diagnostic
+            else digest(doc["calibration_fixtures"]) == CALIBRATION_SHA
+        )
+        and doc["capture"] == "structural_metadata_only"
+        and doc["prompt_digests"]
+        == {
+            name: prompt_digest(
+                DiagnosticModelAdapter.render(
+                    prompt_request(fixtures[name], run_id, intake.spec_id)
                 )
-                for name in prompts
-            },
-            "Diagnostic prompt payload or response capture differs from the manifest.",
-        )
-    else:
-        require(
-            digest(doc["calibration_fixtures"]) == CALIBRATION_SHA,
-            "Calibration fixtures differ from the approved scope.",
-        )
+            )
+            for name in prompts
+        },
+        "Prompt payload, judge calibration or response capture differs from the manifest.",
+    )
     limit = 2 if diagnostic else 10
     purpose_limits = (
         {"workflow": 0, "prompt": 2, "judge": 0} if diagnostic else COMPLETION_LIMITS
@@ -145,7 +145,16 @@ def write_evidence(root: Path, record: dict) -> None:
     path.replace(root / "evidence.json")
 
 
-def run_cases(models, intake, prompts, calibration, record, root, *, diagnostic=False):
+def run_cases(
+    models,
+    intake,
+    prompts,
+    calibration,
+    record,
+    root,
+    *,
+    diagnostic=False,
+):
     ledger, approval = models["prompt"].ledger, models["prompt"].approval
     args = (intake.identity.run_id, intake.spec_id)
     limits = {"cancel": NEVER, "seconds": CALL_SECONDS}
@@ -153,7 +162,7 @@ def run_cases(models, intake, prompts, calibration, record, root, *, diagnostic=
         *(("prompt", name, None) for name in prompts),
         *(("judge", fixture["case"], fixture) for fixture in calibration),
     ]
-    fixtures = {case.name: case for case in prompt_cases()} if diagnostic else {}
+    fixtures = {case.name: case for case in prompt_cases()}
     for purpose, name, fixture in cases:
         if not ledger.evaluation_active(approval):
             raise RuntimeError("Evaluation authorization stopped")
@@ -166,26 +175,39 @@ def run_cases(models, intake, prompts, calibration, record, root, *, diagnostic=
         record["cases"].append(item)
         write_evidence(root, record)
         try:
-            if diagnostic:
-                request = prompt_request(fixtures[name], *args)
-                models[purpose].count_input(request, **limits)
+            if fixture is None:
+                prompt = fixtures[name]
+                request = prompt_request(prompt, *args)
                 try:
+                    models[purpose].count_input(request, **limits)
                     observed = models[purpose].complete(request, **limits).final
                 except InvalidDecision as error:
                     item["rejection"] = reply_rejection(error)
-                    raise
-                evidence = ResponseEvidence.model_validate(observed)
-                item.update(captured=True, response=evidence.model_dump(mode="json"))
-            elif fixture is None:
-                rejections = {}
-                result = prompt_results(
-                    models[purpose],
-                    *args,
-                    **limits,
-                    rejections=rejections,
-                    case_names=(name,),
-                )
-                item.update(passed=result[name], rejection=rejections.get(name))
+                    if diagnostic:
+                        raise
+                else:
+                    if diagnostic:
+                        evidence = ResponseEvidence.model_validate(observed)
+                        item.update(captured=True)
+                    else:
+                        inspected = InspectedPrompt.model_validate(observed)
+                        evidence = inspected.response
+                        passed = inspected.decision is not None and prompt.passes(
+                            inspected.decision
+                        )
+                        item.update(
+                            passed=passed,
+                            rejection=(
+                                None
+                                if passed
+                                else (
+                                    "fixture_expectation"
+                                    if inspected.decision is not None
+                                    else evidence.strict_result
+                                )
+                            ),
+                        )
+                    item["response"] = evidence.model_dump(mode="json")
             else:
                 scores = judge_case(
                     models[purpose], *args, fixture, **limits, case_id=name
@@ -246,7 +268,7 @@ def main() -> int:
         ).strip()
     )
     os.chdir(checkout)
-    directory = DIAGNOSTIC_DIRECTORY if args.baml_diagnostic else DIRECTORY
+    directory = DIAGNOSTIC_DIRECTORY if args.baml_diagnostic else REMEDIATION_DIRECTORY
     path = directory / "manifest.json"
     raw = path.read_bytes()
     manifest_sha = sha256(raw).hexdigest()
@@ -341,9 +363,11 @@ def main() -> int:
     ledger.record_evaluation_approval(approval)
     try:
         purposes = ("prompt",) if args.baml_diagnostic else ("prompt", "judge")
-        adapter = BamlDiagnosticAdapter if args.baml_diagnostic else EvaluationAdapter
+        prompt_adapter = (
+            BamlDiagnosticAdapter if args.baml_diagnostic else PromptEvaluationAdapter
+        )
         models = {
-            purpose: adapter(
+            purpose: (prompt_adapter if purpose == "prompt" else EvaluationAdapter)(
                 ledger,
                 policy,
                 approval,

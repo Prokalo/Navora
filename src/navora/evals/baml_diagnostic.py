@@ -26,7 +26,9 @@ type DecisionTag = Literal["TOOLS", "FINAL", "NEEDS_INPUT"]
 
 class ResponseEvidence(Record):
     characters: Count
-    wrapper: Literal["plain", "json_fence", "unsupported_markdown"]
+    wrapper: Literal[
+        "plain", "prose", "inline_markdown", "json_fence", "unsupported_markdown"
+    ]
     raw_json: Literal["object", "non_object", "syntax", "integrity"]
     raw_syntax_offset: Count | None
     body_syntax_offset: Count | None
@@ -44,51 +46,97 @@ class ResponseEvidence(Record):
     ]
 
 
-class DiagnosticModelAdapter(AnthropicModelAdapter):
-    @staticmethod
-    def decode(role: Role, raw: str) -> ModelResponse:
-        wrapper, body = decision_body(raw)
-        syntax_offset = body_offset = None
-        kind = None
-        try:
-            envelope = _parse_json(raw)
-            raw_json = "object" if isinstance(envelope, dict) else "non_object"
-        except json.JSONDecodeError as error:
-            raw_json, syntax_offset = "syntax", error.pos
-        except ValueError, RecursionError:
-            raw_json = "integrity"
-        try:
-            envelope = _parse_json(body)
-            tag = envelope.get("kind") if isinstance(envelope, dict) else None
-            if isinstance(tag, str) and tag in DECISION_PAYLOADS:
-                kind = tag
-        except json.JSONDecodeError as error:
-            body_offset = error.pos
-        except ValueError, RecursionError:
-            pass
+def inspect_response(
+    role: Role, raw: str, *, compare_native: bool = False
+) -> tuple[ResponseEvidence, ModelResponse | None]:
+    wrapper, body = decision_body(raw)
+    syntax_offset = body_offset = None
+    kind = None
+    try:
+        envelope = _parse_json(raw)
+        raw_json = "object" if isinstance(envelope, dict) else "non_object"
+    except json.JSONDecodeError as error:
+        raw_json, syntax_offset = "syntax", error.pos
+    except ValueError, RecursionError:
+        raw_json = "integrity"
+    try:
+        envelope = _parse_json(body)
+        tag = envelope.get("kind") if isinstance(envelope, dict) else None
+        if isinstance(tag, str) and tag in DECISION_PAYLOADS:
+            kind = tag
+    except json.JSONDecodeError as error:
+        body_offset = error.pos
+    except ValueError, RecursionError:
+        pass
+    baml_kind = None
+    if compare_native:
         try:
             baml_kind = getattr(b.parse, FUNCTIONS[role])(raw).kind
         except BamlError, ValidationError:
-            baml_kind = None
-        try:
-            decode(role, raw)
-            result = "accepted"
-        except InvalidDecision as error:
-            result = reply_rejection(error)
+            pass
+    answer = None
+    try:
+        answer = decode(role, raw)
+        result = "accepted"
+    except InvalidDecision as error:
+        result = reply_rejection(error)
+    return (
+        ResponseEvidence.model_validate(
+            {
+                "characters": len(raw),
+                "wrapper": wrapper,
+                "raw_json": raw_json,
+                "raw_syntax_offset": syntax_offset,
+                "body_syntax_offset": body_offset,
+                "known_tag": kind,
+                "direct_baml_tag": baml_kind,
+                "strict_result": result,
+            }
+        ),
+        answer,
+    )
+
+
+class DiagnosticModelAdapter(AnthropicModelAdapter):
+    @staticmethod
+    def decode(role: Role, raw: str) -> ModelResponse:
+        evidence, _ = inspect_response(role, raw, compare_native=True)
+        return ModelResponse(final=evidence.model_dump(mode="json"))
+
+
+class InspectedPrompt(Record):
+    response: ResponseEvidence
+    decision: ModelResponse | None
+
+
+class PromptModelAdapter(AnthropicModelAdapter):
+    @staticmethod
+    def decode(role: Role, raw: str) -> ModelResponse:
+        evidence, answer = inspect_response(role, raw)
         return ModelResponse(
-            final=ResponseEvidence.model_validate(
-                {
-                    "characters": len(raw),
-                    "wrapper": wrapper,
-                    "raw_json": raw_json,
-                    "raw_syntax_offset": syntax_offset,
-                    "body_syntax_offset": body_offset,
-                    "known_tag": kind,
-                    "direct_baml_tag": baml_kind,
-                    "strict_result": result,
-                }
-            ).model_dump(mode="json")
+            final=InspectedPrompt(response=evidence, decision=answer).model_dump(
+                mode="json"
+            )
         )
+
+
+def relay_prompt(
+    *,
+    capacity: int,
+    output_reserve: int,
+    relay_fds: tuple[int, int],
+    judge: bool = False,
+) -> PromptModelAdapter:
+    if judge:
+        raise LiveInferenceDisabled
+    return PromptModelAdapter(
+        MODEL,
+        api_key="isolated-relay",
+        capacity=capacity,
+        output_reserve=output_reserve,
+        activated=True,
+        http_transport=RelayTransport(relay_fds),
+    )
 
 
 def relay_diagnostic(
@@ -112,3 +160,7 @@ def relay_diagnostic(
 
 class BamlDiagnosticAdapter(EvaluationAdapter):
     source = "navora.evals.baml_diagnostic:relay_diagnostic"
+
+
+class PromptEvaluationAdapter(EvaluationAdapter):
+    source = "navora.evals.baml_diagnostic:relay_prompt"
