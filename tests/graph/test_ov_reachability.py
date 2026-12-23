@@ -43,6 +43,8 @@ MODEL_TOOLS = {
 ENTRY_MODULES = {
     "demo.py",
     "evals/export.py",
+    # Operator-only diagnostic command checks the frozen owner-approved manifest.
+    "evals/phase_two.py",
     "graph/demo.py",
     "graph/diagram.py",
     # Child entry points: they run only inside an admitted sandbox, started by sandbox/process.py.
