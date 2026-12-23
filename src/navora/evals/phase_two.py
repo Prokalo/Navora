@@ -46,6 +46,7 @@ from navora.human import MockTelegram
 from navora.ledger.store import canonical, plain
 from navora.policy import Policy
 from navora.providers.anthropic_messages import (
+    READ_BACKSTOP,
     SDK_VERSION,
     output_format,
     unsafe_environment,
@@ -162,7 +163,12 @@ def checked_inputs(
         )
         and (
             not structured
-            or (doc["sdk"] == SDK_VERSION and doc["api_version"] == API_VERSION)
+            or (
+                doc["sdk"] == SDK_VERSION
+                and doc["api_version"] == API_VERSION
+                # The SDK read timeout is not applied on the relay; this field only records the backstop.
+                and doc.get("sdk_read_backstop_seconds") == READ_BACKSTOP
+            )
         ),
         "Phase 2 case allowlist, retry limits or deadlines differ from the approved scope.",
     )
@@ -189,6 +195,32 @@ def checked_inputs(
         "Phase 2 authorization does not match the frozen fixtures, policy or limits.",
     )
     return policy, intake, approval
+
+
+def manifest_source(inputs: Path | None, directory: Path) -> Path:
+    """Where manifest.json and preflight.txt are read: the reviewed directory, or the copy that --verify-only names."""
+    source = directory if inputs is None else inputs
+    missing = [
+        name
+        for name in ("manifest.json", "preflight.txt")
+        if not (source / name).is_file()
+    ]
+    require(
+        not missing,
+        f"Missing {' and '.join(missing)} in {source}. These files are git-ignored, so a "
+        "clean checkout can verify a reviewed copy with --verify-only --inputs DIR.",
+    )
+    return source
+
+
+def failure_evidence(error: Exception) -> dict:
+    """A failed case: the operation the adapter was running, the class name and the closed diagnostic, never text."""
+    diagnostic = getattr(error, "diagnostic", None)
+    return {
+        "operation": getattr(error, "operation", None),
+        "class": type(error).__name__,
+        "diagnostic": diagnostic.model_dump(mode="json") if diagnostic else None,
+    }
 
 
 def write_evidence(root: Path, record: dict) -> None:
@@ -292,6 +324,9 @@ def run_cases(
                         for key, label in fixture["expected"].items()
                     ),
                 )
+        except Exception as error:  # recorded as bounded fields, then the run stops
+            item["failure"] = failure_evidence(error)
+            raise
         finally:
             counts, completions = ledger.evaluation_request_totals(approval)
             dispatches = ledger.evaluation_dispatches(approval)[before_completions:]
@@ -331,7 +366,18 @@ def main() -> int:
     parser.add_argument("--approve-sanitized-replay", action="store_true")
     parser.add_argument("--keychain-service")
     parser.add_argument("--keychain-account")
+    parser.add_argument(
+        "--inputs",
+        metavar="DIR",
+        help="verify-only: read manifest.json and preflight.txt from DIR",
+    )
     args = parser.parse_args()
+    # Resolved against the caller's directory, before the chdir below.
+    inputs = Path(args.inputs).resolve() if args.inputs else None
+    require(
+        inputs is None or args.verify_only,
+        "--inputs is accepted only with --verify-only: a live run reads its reviewed manifest directory.",
+    )
     checkout = Path(
         subprocess.check_output(
             ["git", "rev-parse", "--show-toplevel"], text=True
@@ -348,7 +394,7 @@ def main() -> int:
         directory = STRUCTURED_DIRECTORY
     elif diagnostic:
         directory = DIAGNOSTIC_DIRECTORY
-    path = directory / "manifest.json"
+    path = manifest_source(inputs, directory) / "manifest.json"
     raw = path.read_bytes()
     manifest_sha = sha256(raw).hexdigest()
     require(

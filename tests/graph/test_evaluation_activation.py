@@ -32,7 +32,7 @@ from navora.contracts.model import (
     Usage,
 )
 from navora.contracts.state import AcceptanceCriterion, Requirement, Role, Status
-from navora.evals import activation, provider_run
+from navora.evals import activation, phase_two, provider_run
 from navora.evals.baml_diagnostic import (
     REPLAY_CAPTURE,
     REPLAY_SCOPE,
@@ -50,6 +50,7 @@ from navora.evals.phase_two import (
     RESEARCHER_PROMPTS,
     checked_inputs,
     digest,
+    manifest_source,
     run_cases,
 )
 from navora.evals.prompt_cases import prompt_cases
@@ -66,7 +67,11 @@ from navora.graph.models import (
 from navora.ledger.store import IntegrityFailure, Ledger, canonical, plain
 from navora.policy import Policy
 from navora.providers import anthropic_messages
-from navora.providers.anthropic_messages import SDK_VERSION, output_format
+from navora.providers.anthropic_messages import (
+    READ_BACKSTOP,
+    SDK_VERSION,
+    output_format,
+)
 from navora.providers.structured import decision_schema
 from navora.sandbox import provider_egress
 from navora.sandbox.model import _diagnostic as activation_diagnostic
@@ -1236,6 +1241,7 @@ def phase_doc(scoped, *, researcher, pins):
         "model_corrections": 0,
         "activation_expires_after_minutes": GRANT_MINUTES,
         "per_operation_deadline_seconds": CALL_SECONDS,
+        "sdk_read_backstop_seconds": READ_BACKSTOP,
         "provider": "anthropic",
         "provider_hosted_tools": False,
         "stage_order": ["prompts"],
@@ -1264,6 +1270,10 @@ MUTATIONS = {
     "sdk": lambda doc: doc.update(sdk="anthropic 0.0.0"),
     "api_version": lambda doc: doc.update(api_version="2020-01-01"),
     "capture": lambda doc: doc.update(capture=REPLAY_SCOPE),
+    "read_backstop_missing": lambda doc: doc.pop("sdk_read_backstop_seconds"),
+    "read_backstop_as_deadline": lambda doc: doc.update(
+        sdk_read_backstop_seconds=CALL_SECONDS
+    ),
 }
 
 
@@ -1324,8 +1334,13 @@ def replies(*, count=None, complete=None):
 
 
 def smoke_adapter(
-    scoped, sandbox, monkeypatch, respond, *, format_sha=None
-):  # noqa: F811
+    scoped,
+    sandbox,  # noqa: F811
+    monkeypatch,
+    respond,
+    *,
+    format_sha=None,
+):
     """A structured researcher grant with its adapter, the provider answering `respond`."""
     runtime, policy, approval, request, intake = scoped
     approval = structured_grant(
@@ -1350,8 +1365,14 @@ def smoke_adapter(
 
 
 def failed_case(
-    scoped, sandbox, monkeypatch, tmp_path, respond, *, format_sha=None
-):  # noqa: F811
+    scoped,
+    sandbox,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+    respond,
+    *,
+    format_sha=None,
+):
     """One researcher case through run_cases: its evidence record, the failure it raised and the request totals."""
     adapter, _, ledger, approval, intake = smoke_adapter(
         scoped, sandbox, monkeypatch, respond, format_sha=format_sha
@@ -1400,7 +1421,13 @@ def test_a_provider_rejection_at_count_is_diagnosed_and_charges_nothing(
     (case,) = record["cases"]
     assert case["count_claims"] == 1 and case["completion_claims"] == 0
     assert case["dispatches"] == []
-    sealed(tmp_path, error)
+    expected = {
+        "operation": "count",
+        "class": "ProviderFailure",
+        "diagnostic": diagnostic.model_dump(mode="json"),
+    }
+    assert case["failure"] == expected
+    assert sealed(tmp_path, error)["cases"][0]["failure"] == expected
 
 
 def test_a_schema_rejection_at_completion_consumes_the_grant_and_its_reservation(
@@ -1415,10 +1442,12 @@ def test_a_schema_rejection_at_completion_consumes_the_grant_and_its_reservation
     assert [op for op, _ in relay_operations] == ["count", "complete"]
     (case,) = record["cases"]
     assert case["count_claims"] == case["completion_claims"] == 1
+    assert case["failure"]["operation"] == "completion"
+    assert case["failure"]["class"] == "ProviderFailure"
     (charge,) = case["dispatches"]
     assert charge["settlement"]["basis"] == "reserved"
     assert charge["settlement"]["usage"]["cost_usd"] == pytest.approx(0.031)
-    sealed(tmp_path, error)
+    assert sealed(tmp_path, error)["cases"][0]["failure"]["operation"] == "completion"
 
 
 def test_a_read_timeout_on_the_relay_is_its_own_kind(
@@ -1447,7 +1476,7 @@ def test_a_stopped_connection_is_a_transport_failure(
 def test_a_pin_the_relay_refuses_is_a_relay_rejection_at_count(
     scoped, sandbox, monkeypatch, relay_operations, tmp_path  # noqa: F811
 ):
-    _record, error, totals = failed_case(
+    record, error, totals = failed_case(
         scoped, sandbox, monkeypatch, tmp_path, replies(), format_sha="1" * 64
     )
     assert type(error) is ModelTransientFailure
@@ -1455,6 +1484,26 @@ def test_a_pin_the_relay_refuses_is_a_relay_rejection_at_count(
     assert error.diagnostic == ProviderDiagnostic(kind="relay_rejected")
     assert error.unbilled is False and totals == (1, 0)
     assert [op for op, _ in relay_operations] == ["count"]
+    assert record["cases"][0]["failure"]["diagnostic"] == {
+        "kind": "relay_rejected",
+        "http_status": None,
+        "error_type": None,
+    }
+
+
+def test_a_failure_without_a_diagnostic_still_names_its_operation(
+    scoped, sandbox, monkeypatch, relay_operations, tmp_path  # noqa: F811
+):
+    respond = replies(count=anthropic_fake.counted(tokens=20_000))
+    record, error, totals = failed_case(scoped, sandbox, monkeypatch, tmp_path, respond)
+    assert type(error) is ProviderFailure and error.diagnostic is None
+    assert "approved envelope" in str(error)
+    assert totals == (1, 0)
+    assert record["cases"][0]["failure"] == {
+        "operation": "count",
+        "class": "ProviderFailure",
+        "diagnostic": None,
+    }
 
 
 def test_an_unknown_provider_error_type_is_unrecognized_and_never_kept(
@@ -1532,3 +1581,38 @@ def test_a_child_diagnostic_is_revalidated_and_free_text_is_dropped():
     ) == ProviderDiagnostic(
         kind="http_status", http_status=400, error_type="invalid_request_error"
     )
+
+
+def test_the_researcher_replay_does_not_need_the_backstop_field(scoped):
+    doc = phase_doc(scoped, researcher=True, pins={})
+    doc.pop("sdk_read_backstop_seconds")
+    checked_inputs(doc, PREFLIGHT, researcher=True)
+
+
+def test_verify_only_reads_a_named_copy_and_names_what_is_missing(tmp_path):
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    (copy / "manifest.json").write_text("{}")
+    with pytest.raises(SystemExit, match="preflight.txt in"):
+        manifest_source(copy, tmp_path)
+    (copy / "preflight.txt").write_text("evidence")
+    assert manifest_source(copy, tmp_path) == copy
+    assert manifest_source(None, copy) == copy
+    with pytest.raises(SystemExit) as caught:
+        manifest_source(None, tmp_path / "absent")
+    assert "manifest.json and preflight.txt" in str(caught.value)
+    assert "--verify-only --inputs DIR" in str(caught.value)
+
+
+def test_a_live_run_refuses_a_copied_manifest_directory(tmp_path, monkeypatch):
+    argv = [
+        "phase_two",
+        "--owner-approved-manifest",
+        "0" * 64,
+        "--structured-smoke",
+        "--inputs",
+        str(tmp_path),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match="only with --verify-only"):
+        phase_two.main()
