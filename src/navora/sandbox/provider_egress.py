@@ -7,9 +7,11 @@ API operation and verifies TLS for the fixed API hostname itself.
 
 import base64
 import functools
+import hashlib
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -28,6 +30,14 @@ HOST = "api.anthropic.com"
 ENDPOINTS = {"count": "/v1/messages/count_tokens", "complete": "/v1/messages"}
 MAX_BODY = 1 << 20
 MAX_FRAME = 2 * MAX_BODY
+API_VERSION = "2023-06-01"
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def format_digest(value: object) -> str:
+    # Key order is part of the pin: the wire must carry the order the SDK emitted.
+    return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+
 
 _PROBE = """
 import errno, json, os, socket, sys
@@ -125,12 +135,20 @@ def verify_relay(sandbox: Sandbox) -> None:
 
 
 def _exchange(
-    message, op: str, model: str, output: int, seconds: float, key: str
+    message,
+    op: str,
+    model: str,
+    output: int,
+    seconds: float,
+    key: str,
+    format_sha: str | None = None,
 ) -> dict:
     body = message["body"]
     fields = {"model", "messages", "system"}
     if op == "complete":
         fields.update(("max_tokens", "stream"))
+    if format_sha is not None:
+        fields.add("output_config")
     if (
         not isinstance(key, str)
         or not key
@@ -155,6 +173,14 @@ def _exchange(
                 or body["stream"] is not True
             )
         )
+        or (
+            format_sha is not None
+            and (
+                not isinstance(body["output_config"], dict)
+                or set(body["output_config"]) != {"format"}
+                or format_digest(body["output_config"]["format"]) != format_sha
+            )
+        )
     ):
         raise ValueError("Provider relay request does not match the approved operation")
     connection = http.client.HTTPSConnection(
@@ -166,7 +192,7 @@ def _exchange(
             ENDPOINTS[op],
             body=json.dumps(body).encode(),
             headers={
-                "anthropic-version": "2023-06-01",
+                "anthropic-version": API_VERSION,
                 "content-type": "application/json",
                 "x-api-key": key,
             },
@@ -195,9 +221,18 @@ def _exchange(
 
 @contextmanager
 def relay_pipes(
-    op: str, model: str, output: int, seconds: float, *, key: str
+    op: str,
+    model: str,
+    output: int,
+    seconds: float,
+    *,
+    key: str,
+    format_sha: str | None = None,
 ) -> Generator[tuple[int, int]]:
     """Keep the relay in a process that can be killed when the child stops."""
+    # An empty argv value means "no format"; a malformed digest must not become that.
+    if format_sha is not None and not _DIGEST.fullmatch(format_sha):
+        raise ValueError("Provider relay format digest is malformed")
     with ExitStack() as stack:
         try:
             child_in, relay_out = os.pipe()
@@ -217,6 +252,7 @@ def relay_pipes(
                     model,
                     str(output),
                     str(time.monotonic() + seconds),
+                    format_sha or "",
                 ],
                 stdin=input_pipe,
                 stdout=output_pipe,
@@ -238,7 +274,7 @@ def relay_pipes(
 
 
 def main() -> None:
-    op, model, output, deadline = sys.argv[1:]
+    op, model, output, deadline, format_sha = sys.argv[1:]
     try:
         frame = sys.stdin.buffer.readline(MAX_FRAME + 1)
         if len(frame) > MAX_FRAME or not frame.endswith(b"\n"):
@@ -253,6 +289,7 @@ def main() -> None:
             int(output),
             seconds,
             os.environ["NAVORA_RELAY_ANTHROPIC_KEY"],
+            format_sha or None,
         )
     except KeyError, ValueError, TypeError, OSError, http.client.HTTPException:
         reply = {"error": True}

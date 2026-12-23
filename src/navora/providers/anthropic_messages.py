@@ -18,12 +18,13 @@ from typing import cast
 try:
     import anthropic
     import httpx2
-    from anthropic.types import MessageParam
+    from anthropic.types import JSONOutputFormatParam, MessageParam, OutputConfigParam
 except ImportError as error:
     raise ImportError("The Anthropic adapter needs the 'anthropic' extra") from error
 
 from navora.backoff import parse_retry_after
 from navora.clock import utc_now
+from navora.contracts.agent import ROLE_SCHEMAS
 from navora.contracts.evaluation import MODEL as EVALUATION_MODEL
 from navora.contracts.model import ProviderRecord, Usage
 from navora.contracts.state import Role
@@ -44,6 +45,7 @@ from navora.graph.models import (
     ModelTransientFailure,
     ProviderFailure,
 )
+from navora.providers import structured
 from navora.sandbox.provider_egress import ENDPOINTS, MAX_FRAME
 
 PROVIDER = "anthropic"
@@ -61,6 +63,12 @@ FINISHED = {"end_turn", "stop_sequence"}
 type Call[T] = Callable[[anthropic.Anthropic], T]
 # One absolute deadline per `complete`, started before the prompt is rendered (PC08); `send` runs in the same context.
 DEADLINE: ContextVar[Deadline | None] = ContextVar("anthropic_deadline", default=None)
+# The request's `output_config`, carried to `send` the same way; omitted unless a structured adapter sets it.
+OUTPUT_CONFIG: ContextVar[OutputConfigParam | anthropic.Omit] = ContextVar(
+    "anthropic_output_config", default=anthropic.omit
+)
+# Anthropic's documented structured-output limits for this model.
+MAX_OPTIONAL, MAX_UNIONS = 24, 16
 
 
 class RelayTransport(httpx2.BaseTransport):
@@ -103,8 +111,13 @@ def relay_adapter(
     output_reserve: int,
     relay_fds: tuple[int, int],
     judge: bool = False,
+    structured: bool = False,
 ) -> AnthropicModelAdapter:
+    if judge and structured:
+        raise LiveInferenceDisabled
     adapter = AnthropicJudgeAdapter if judge else AnthropicModelAdapter
+    if structured:
+        adapter = StructuredModelAdapter
     return adapter(
         EVALUATION_MODEL,
         api_key="isolated-relay",
@@ -126,6 +139,79 @@ def split(messages: list[dict[str, str]]) -> tuple[str, list[MessageParam]]:
     system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
     turns = cast(list[MessageParam], [m for m in messages if m["role"] != "system"])
     return system, turns or [NO_DATA_TURN]
+
+
+def _nodes(node: object):
+    """Every schema object under `node`, depth first."""
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from _nodes(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _nodes(value)
+
+
+def _required_first(node: object) -> None:
+    """Haiku 4.5 writes properties in schema order and cannot go back, so required ones come first."""
+    for schema in _nodes(node):
+        if isinstance(schema.get("properties"), dict):
+            required = set(schema.get("required", ()))
+            schema["properties"] = dict(
+                sorted(
+                    schema["properties"].items(),
+                    key=lambda item: item[0] not in required,
+                )
+            )
+
+
+def _facts(node: object) -> list[str]:
+    """What a projection must keep: object fields and required sets, const and enum values, unions, $defs."""
+    facts = []
+    for schema in _nodes(node):
+        if "properties" in schema:
+            facts.append(
+                [
+                    "object",
+                    sorted(schema["properties"]),
+                    sorted(schema.get("required", [])),
+                ]
+            )
+        if "const" in schema:
+            facts.append(["const", schema["const"]])
+        if "enum" in schema:
+            facts.append(["enum", schema["enum"]])
+        if "anyOf" in schema:
+            facts.append(["anyOf", len(schema["anyOf"])])
+        if "$defs" in schema:
+            facts.append(["defs", sorted(schema["$defs"])])
+    return sorted(json.dumps(fact, sort_keys=True) for fact in facts)
+
+
+def output_format(role: Role, model: str = EVALUATION_MODEL) -> JSONOutputFormatParam:
+    """The `output_config.format` object sent on the wire, or a refusal this model cannot enforce."""
+    if model != EVALUATION_MODEL or role not in ROLE_SCHEMAS:
+        raise ProviderFailure(
+            "Structured output is not approved for this model or role", unbilled=True
+        )
+    source = structured.decision_schema(role)
+    schema = anthropic.transform_schema(source)
+    _required_first(schema)
+    objects = [node for node in _nodes(schema) if "properties" in node]
+    optional = sum(
+        len(node["properties"]) - len(node.get("required", [])) for node in objects
+    )
+    unions = sum("anyOf" in node for node in _nodes(schema))
+    if (
+        _facts(source) != _facts(schema)
+        or any(node.get("additionalProperties") is not False for node in objects)
+        or optional > MAX_OPTIONAL
+        or unions > MAX_UNIONS
+    ):
+        raise ProviderFailure(
+            "The structured output schema cannot be enforced", unbilled=True
+        )
+    return {"type": "json_schema", "schema": schema}
 
 
 def retry_after(response: httpx2.Response) -> float | None:
@@ -234,6 +320,12 @@ class AnthropicModelAdapter(BamlModelAdapter):
                 "The request pins another provider or model", unbilled=True
             )
 
+    def output_config(
+        self, request: ModelRequest
+    ) -> OutputConfigParam | anthropic.Omit:
+        """The Messages `output_config` for this request: none, unless a structured adapter asks for a format."""
+        return anthropic.omit
+
     def guard[T](
         self,
         call: Call[T],
@@ -283,6 +375,8 @@ class AnthropicModelAdapter(BamlModelAdapter):
         deadline, record = DEADLINE.get() or Deadline(seconds), self.provenance(
             messages
         )
+        # Read before guard starts its thread, which does not inherit the context.
+        config = OUTPUT_CONFIG.get()
         system, turns = split(messages)
         timeout = min(deadline.remaining(), READ_BACKSTOP)
 
@@ -292,6 +386,7 @@ class AnthropicModelAdapter(BamlModelAdapter):
                 max_tokens=self.output_reserve,
                 system=system,
                 messages=turns,
+                output_config=config,
                 timeout=timeout,
             ) as stream:
                 return stream.get_final_message(), stream.response.headers.get(
@@ -345,9 +440,14 @@ class AnthropicModelAdapter(BamlModelAdapter):
         messages = self.render(request)
         system, turns = split(messages)
         timeout = min(deadline.remaining(), READ_BACKSTOP)
+        config = self.output_config(request)
         counted = self.guard(
             lambda client: client.messages.count_tokens(
-                model=self.model, system=system, messages=turns, timeout=timeout
+                model=self.model,
+                system=system,
+                messages=turns,
+                output_config=config,
+                timeout=timeout,
             ),
             cancel,
             deadline,
@@ -364,10 +464,28 @@ class AnthropicModelAdapter(BamlModelAdapter):
     ) -> ModelResponse:
         self.admit(request)
         token = DEADLINE.set(Deadline(seconds))
+        config = OUTPUT_CONFIG.set(self.output_config(request))
         try:
             return super().complete(request, cancel=cancel, seconds=seconds)
         finally:
+            OUTPUT_CONFIG.reset(config)
             DEADLINE.reset(token)
+
+
+class StructuredModelAdapter(AnthropicModelAdapter):
+    """Asks for the canonical decision JSON with `output_config.format` and decodes only that whole document."""
+
+    decode = staticmethod(structured.decode)
+
+    def admit(self, request: ModelRequest) -> None:
+        super().admit(request)
+        # Refuses an unsupported model or role before anything is sent.
+        self.output_config(request)
+
+    def output_config(
+        self, request: ModelRequest
+    ) -> OutputConfigParam | anthropic.Omit:
+        return {"format": output_format(request.role, self.model)}
 
 
 class AnthropicJudgeAdapter(AnthropicModelAdapter):

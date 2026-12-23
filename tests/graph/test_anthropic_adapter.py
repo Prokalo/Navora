@@ -14,6 +14,7 @@ from test_mr_dispatch import PRICE, live, reservations, settlements
 
 from navora.config import AgentConfig
 from navora.context.builder import ContextItem, Kind
+from navora.contracts.evaluation import MODEL as EVALUATION_MODEL
 from navora.contracts.model import ChargeBasis, DispatchOutcome, Usage
 from navora.contracts.state import Role, Status
 from navora.control import CancelToken
@@ -32,6 +33,8 @@ from navora.policy import Policy
 from navora.providers.anthropic_messages import (
     AnthropicJudgeAdapter,
     AnthropicModelAdapter,
+    StructuredModelAdapter,
+    output_format,
     split,
 )
 from navora.tools.contracts import ToolCall
@@ -742,3 +745,69 @@ def test_p13_a_variable_set_after_start_is_refused_before_any_request(
     with pytest.raises(ProviderFailure) as caught:
         getattr(adapter, operation)(request(note()))
     assert caught.value.unbilled and transport.requests == []
+
+
+def make_structured(*script):
+    transport = Transport(*script)
+    adapter = StructuredModelAdapter(
+        EVALUATION_MODEL,
+        api_key=KEY,
+        capacity=100_000,
+        output_reserve=1_000,
+        activated=True,
+        http_transport=transport,
+    )
+    return adapter, transport
+
+
+# SPEC-003.6: a structured decision rides on output_config.format, identically on count and completion.
+def test_structured_count_and_completion_send_the_same_format():
+    adapter, transport = make_structured(counted(77), answer())
+    assert adapter.count_input(request(note())) == 77
+    assert adapter.complete(request(note())).final["self_check_passed"] is True
+    count, completion = (json.loads(http.content) for http in transport.requests)
+    expected = {"format": output_format(Role.BUILDER)}
+    assert count["output_config"] == completion["output_config"] == expected
+
+
+def test_the_plain_adapter_sends_no_output_config_on_either_operation():
+    adapter, transport = make(counted(77), answer())
+    adapter.count_input(request(note()))
+    adapter.complete(request(note()))
+    assert all(
+        "output_config" not in json.loads(http.content) for http in transport.requests
+    )
+
+
+def test_a_structured_request_for_another_model_is_refused_before_anything_is_sent():
+    adapter, transport = make(answer(), adapter_type=StructuredModelAdapter)
+    with pytest.raises(ProviderFailure) as caught:
+        adapter.complete(request(note()))
+    assert caught.value.unbilled
+    with pytest.raises(ProviderFailure):
+        adapter.count_input(request(note()))
+    assert not transport.requests
+
+
+@pytest.mark.parametrize("stop", ["max_tokens", "refusal"])
+def test_a_structured_reply_that_did_not_finish_keeps_its_exact_usage(stop):
+    adapter, transport = make_structured(
+        lambda http: stream(reply("FINAL", final=FINAL), stop=stop)
+    )
+    with pytest.raises(InvalidDecision) as caught:
+        adapter.complete(request(note()))
+    assert stop in str(caught.value)
+    assert (caught.value.usage.input_tokens, caught.value.usage.output_tokens) == (
+        120,
+        30,
+    )
+    assert len(transport.requests) == 1
+
+
+def test_a_structured_reply_wrapped_in_a_fence_is_an_invalid_decision_with_usage():
+    adapter, _ = make_structured(
+        lambda http: stream("```json\n" + reply("FINAL", final=FINAL) + "\n```")
+    )
+    with pytest.raises(InvalidDecision) as caught:
+        adapter.complete(request(note()))
+    assert caught.value.usage.output_tokens == 30

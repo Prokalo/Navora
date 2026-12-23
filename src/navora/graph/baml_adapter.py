@@ -223,17 +223,18 @@ def decision_body(raw: str) -> tuple[str, str]:
     return wrapper, text[start.start() : end]
 
 
-def decode(role: Role, raw: str) -> ModelResponse:
-    """Validate a tagged BAML reply before producing the existing graph response."""
-    wrapper, body = decision_body(raw)
-    if wrapper == "unsupported_markdown":
-        raise InvalidDecision(MARKDOWN_WRAPPER)
+def strict_json(text: str):
+    """The one JSON document in `text`; malformed or integrity-breaking JSON is refused."""
     try:
-        envelope = _parse_json(body)
+        return _parse_json(text)
     except json.JSONDecodeError:
         raise InvalidDecision(JSON_SYNTAX) from None
     except ValueError, RecursionError:
         raise InvalidDecision(JSON_INTEGRITY) from None
+
+
+def canonical(role: Role, envelope) -> ModelResponse:
+    """Check a parsed decision envelope against the role's canonical contract."""
     kind = envelope.get("kind") if isinstance(envelope, dict) else None
     field = DECISION_PAYLOADS.get(kind) if isinstance(kind, str) else None
     if field is None or set(envelope) != {"kind", field}:
@@ -249,7 +250,9 @@ def decode(role: Role, raw: str) -> ModelResponse:
         if not isinstance(payload, dict):
             raise InvalidDecision(DECISION_SHAPE)
         try:
-            ROLE_SCHEMAS[role][1].model_validate_json(json.dumps(payload), strict=True)
+            validated = ROLE_SCHEMAS[role][1].model_validate_json(
+                json.dumps(payload), strict=True
+            )
         except RecursionError:
             raise InvalidDecision(JSON_INTEGRITY) from None
         except ValidationError as error:
@@ -259,16 +262,7 @@ def decode(role: Role, raw: str) -> ModelResponse:
                 else problems(error)
             )
             raise InvalidDecision(f"Output failed validation: {feedback}") from None
-        # The native parser fills the BAML transport defaults for the graph.
-        try:
-            decision = getattr(b.parse, FUNCTIONS[role])(body)
-            if decision.kind != "FINAL":
-                raise InvalidDecision(BAML_PARSE)
-        except BamlError, ValidationError:
-            raise InvalidDecision(BAML_PARSE) from None
-        return ModelResponse(
-            final=decision.final.model_dump(mode="json", exclude_none=True)
-        )
+        return ModelResponse(final=validated.model_dump(mode="json", exclude_none=True))
 
     if not isinstance(payload, list) or not payload:
         raise InvalidDecision(DECISION_SHAPE)
@@ -297,6 +291,26 @@ def decode(role: Role, raw: str) -> ModelResponse:
         except ValidationError:
             raise InvalidDecision("Tool arguments are not JSON") from None
     return ModelResponse(tool_calls=tuple(calls))
+
+
+def decode(role: Role, raw: str) -> ModelResponse:
+    """Validate a tagged BAML reply before producing the existing graph response."""
+    wrapper, body = decision_body(raw)
+    if wrapper == "unsupported_markdown":
+        raise InvalidDecision(MARKDOWN_WRAPPER)
+    response = canonical(role, strict_json(body))
+    if response.final is None:
+        return response
+    # The native parser fills the BAML transport defaults for the graph.
+    try:
+        decision = getattr(b.parse, FUNCTIONS[role])(body)
+        if decision.kind != "FINAL":
+            raise InvalidDecision(BAML_PARSE)
+    except BamlError, ValidationError:
+        raise InvalidDecision(BAML_PARSE) from None
+    return ModelResponse(
+        final=decision.final.model_dump(mode="json", exclude_none=True)
+    )
 
 
 class BamlModelAdapter:
