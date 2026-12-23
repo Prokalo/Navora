@@ -540,7 +540,7 @@ Offline evidence (`tests/graph/test_structured_acceptance.py`, 46 tests):
 Provider failure diagnostics (`4ecdf81`, `dbaad82`):
 
 - A failed call carries a frozen `ProviderDiagnostic`. Its `kind` is `http_status`, `read_timeout`, `operation_deadline`, `transport` or `relay_rejected`. `http_status` is the HTTP status, and an error event inside an HTTP 200 stream is recorded as 200. `error_type` is one of Anthropic's documented types, or `unrecognized`. No body, message, header, key or unknown provider string is kept.
-- The relay answers a code, never text. `rejected` means the request was refused before any connection began (a bad frame, an altered or unpinned format, or an expired deadline). `timeout` and `transport` mean the connection had started. An unknown code is a transport failure. Ledger records and `ProviderRecord` are unchanged, so existing ledgers replay as before.
+- The relay answers a code, never text. `rejected` means the request was refused before any connection began (a bad frame, an altered or unpinned format, or an expired deadline). `timeout` and `transport` mean the connection had started. An unknown code is a transport failure. Ledger records and `ProviderRecord` are unchanged; existing ledger manifests and rows are unchanged.
 - `evidence.json` records a failed case as `failure: {operation, class, diagnostic}`, where `operation` is `count` or `completion` as the parent was running it. The parent re-validates the child's diagnostic and drops an invalid one. Example for a 400 at completion: `{"operation": "completion", "class": "ProviderFailure", "diagnostic": {"kind": "http_status", "http_status": 400, "error_type": "invalid_request_error"}}`.
 - Accounting is unchanged. A failure at count claims one count, no completion, and no settlement. A failure at completion consumes the one-shot grant, sends no second request, and settles at its reservation ($0.031) unless the provider reported usage. A relay rejection still holds the reservation; the diagnostic only labels it.
 
@@ -563,7 +563,7 @@ Pricing check (2026-12-23, against https://platform.claude.com/docs/en/about-cla
 
 Status of the gates:
 
-- Live compatibility is unverified. The provider refused the format on the count request, so grammar acceptance, cold-compilation delay, schema-instruction token overhead, enum capitalization and task behavior remain untested.
+- Live compatibility is unverified. The provider refused the count request, so grammar acceptance, cold-compilation delay, schema-instruction token overhead, enum capitalization and task behavior remain untested.
 - The one-case smoke (`ResearcherToolOriented` on `claude-haiku-4-5-20251001`, one count and one completion, 16,000 reserved input tokens, 3,000 maximum output tokens, $0.031 aggregate admission) ran once, as recorded in the live result below. It stopped at its count, so no completion, `FINAL`, `NEEDS_INPUT` or `TOOLS` reply was produced. Live `TOOLS` behavior stays unverified.
 - Fault checks: at `5efb33a`, 14 distinct mutations each removing one fix (diagnostic on connection failures, relay timeout code, error type allowlist, relay rejection type, operation-deadline kind, child diagnostic validation, backstop field requirement, verify-only copy, live refusal, failure record, operation stamp, relay rejection code, preflight presence) each fail their targeted test. The tree was restored after each.
 - Credential: on 2026-12-23 one matching macOS Keychain entry was confirmed locally as present, readable and in the expected Anthropic key format. Its value was not displayed and no provider call was made. Its workspace and whether it is still active cannot be verified locally and need owner confirmation. Not done: provider billing reconciliation (AC10) is pending.
@@ -575,7 +575,7 @@ Status of the gates:
 - Outcome: one count claimed, zero completions, zero dispatches, no settlement and no reservation. The failure is `ProviderFailure` at operation `count` with HTTP status 400 and error type `invalid_request_error`. `local_checks_passed` is false and `provider_reconciliation` is pending. The run was not retried.
 - Comparison: the same prompt without `output_config` (digest `78b83981408b8d97f5bdad9d12a2a5c69356d53174555962728dcaa4b54bf05e`) was counted at 757 tokens and completed at 18:39 UTC the same day in the researcher tool diagnostic run.
 - Wire check: the researcher format was checked against the published structured-output rules. No clear breach was found. It has five optional fields (limit 24), one root `anyOf` with three branches (union limit 16), `$defs` and `$ref` only, `minItems` 1 (allowed), no numeric constraints, and `additionalProperties` false on every object. The published page also documents an internal compilation limit that returns HTTP 400 `Schema is too complex for compilation.` with no stated threshold, so this format could reach it without breaking an explicit limit.
-- Cause: unproven. The output format is the main suspect. The docs also return HTTP 400 `invalid_request_error` when usage reaches an organization or workspace spend limit, so that cause is not excluded. Neither cause is established. Provider billing reconciliation (AC10) is pending. A count-only format diagnostic would separate the two; it is not built or approved yet.
+- Cause: unproven. Neither the output format nor a spend limit is established. The docs document HTTP 400 `invalid_request_error` for a spend limit the customer sets, and HTTP 429 with `enforced_spend_limit_reached` for the tier cap. The recorded diagnostic holds only the status and error type, so this run does not separate the causes. Provider billing reconciliation (AC10) is pending. The count-only format diagnostic described below is built and tested offline; it is not approved or run.
 - AC08 through AC12 keep their statuses. G5 stays FAILED.
 
 #### Count-only format probe (offline; no manifest yet)
@@ -591,13 +591,13 @@ The mode sends only `count_tokens` requests for the frozen ResearcherToolOriente
 | `exact` | None: digest `233d38fd…` | Reproduces the refused count. |
 | `explicit_type` | `type: string` beside each `enum` and `const` | The published enum examples name the type; the researcher format does not. |
 | `inline_refs` | `$ref` and `$defs` inlined | Tests the reference form of the SDK-transformed schema. |
-| `single_branch` | Root is the FINAL branch alone, with the same definitions | Removes the root `anyOf`, the only union, to separate union or compile cost from the branch shapes. |
+| `single_branch` | Root is the FINAL branch alone, with only the definitions it reaches | Removes the root `anyOf`, the only union, to separate union or compile cost from the branch shapes. |
 
 An object root over the root `anyOf` was not chosen: the published rules return 400 for `anyOf` beside `type`, so its result is predictable. `minItems` 0 or 1 and `title`/`description` annotations are documented as supported, so they were not chosen either.
 
-Grant: six counts and no completion allowance (`completion_limits` zero for every purpose). `max_completions` is 1 and the admission is $0.001, the smallest positive values the contract accepts. The ledger refuses every completion, the adapter refuses `complete`, and no completion is sent. Each variant's format digest is pinned in the grant and enforced by the relay before egress. Other modes are unchanged, and grants without the field keep their stored manifest.
+Grant: six counts and no completion allowance (`completion_limits` zero for every purpose). `max_completions` is 1, and the spend and admission are $0.001. The completion limits are zero; they are what stop completions. The ledger refuses every completion, the adapter refuses `complete`, and no completion is sent. Each variant's format digest is pinned in the grant and enforced by the relay before egress. For grants without the field, ledger manifests and rows are unchanged.
 
-Stop rules: a 400 or other 4xx answer is recorded and the probe continues, except for the control, where it stops. 401, 402, 403, 408, 409, 429, any 5xx, a timeout, a transport failure, a relay rejection or an unrecognized failure stops it at once. Each variant runs once. Evidence keeps the variant name, the digest, the outcome (accepted with its token count, or the diagnostic) and an optional closed reason: `spend_limit` for the documented spend-cap code, `schema_too_complex` for the documented compilation message, or `unrecognized`. No message, body, header or key is kept.
+Stop rules: a 400 or other 4xx answer is recorded and the probe continues, except for the control, where it stops. 401, 402, 403, 408, 409, 429, any 5xx, a timeout, a transport failure, a relay rejection, an unrecognized failure, or a `spend_limit` reason on any status stops it at once. Each variant runs once. Evidence keeps the variant name, the digest, the outcome (accepted with its token count, or the diagnostic) and an optional closed reason: `spend_limit` for the documented spend-cap code, `schema_too_complex` for the documented compilation message, or `unrecognized`. No message, body, header or key is kept.
 
 Reading the pattern (one count per variant, no spend):
 
@@ -607,7 +607,7 @@ Reading the pattern (one count per variant, no spend):
 - Exact refused, explicit type or inline refs accepted: the literal typing or the reference form drives it.
 - Only exact refused: the exact shape drives it, but no single variant isolates the rule.
 - Every variant accepted: the refused count was not reproduced. Check billing and transient causes before attributing the earlier 400.
-- A `spend_limit` reason on any variant: a spend cap, not the format.
+- A `spend_limit` reason stops the probe at that variant: a spend cap, not the format, and the pattern is incomplete.
 - A `schema_too_complex` reason: the internal compilation limit, not a shape rule.
 
 No pattern changes the production format or the decoder. Any result needs a separate owner review, and any later live run needs a new manifest and approval.
