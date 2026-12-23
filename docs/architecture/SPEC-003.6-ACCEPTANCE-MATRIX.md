@@ -507,3 +507,35 @@ diagnostic evidence for the new sample. The historical reply is unavailable.
 Confirm current availability, pricing and approved manifest limits before requesting authorization for the live run. A
 run ended by failure, expiry or abort leaves general activation closed and requires a new
 explicit decision before any further live evaluation.
+
+### Structured output candidate
+
+Status: implemented offline at the owner's direction on 2026-12-23. The scope is the boundary amendment and offline implementation only. No manifest, live call, activation or merge exists for this candidate. Implementation commits: `dc1653c` (relay and provider), `02283ab` (grant binding) and `eb0830c` (projection loss check).
+
+Boundary amendment:
+
+- The count and completion requests may carry `output_config.format` only under a structured grant. The format is the canonical decision schema projected for Anthropic. The relay forwards only the exact digest pinned for that role, which includes property order.
+- The fixed TLS relay refuses a missing, altered or unapproved format before egress. Unsupported models and roles also refuse before egress.
+- The destination, TLS identity, sandbox, relay-only key and deadlines are unchanged. Hosted provider tools stay disallowed. The canonical contracts, BAML prompts, the `TOOLS`, `FINAL` and `NEEDS_INPUT` protocol, fixtures, judge floors and ToolEngine authority are unchanged.
+
+Design notes:
+
+- Required properties come first in each object. Haiku 4.5 writes properties in schema order and can skip an optional one listed before a required one without being able to return to it, which would silently lose `TaskStep.dependency_ids` and `PlannerOutput.dependencies`.
+- Haiku 4.5 does not guarantee enum capitalization, for example `BLOCKER`. A wrong case fails closed in strict canonical Pydantic validation and is recorded as a billed rejected reply. The decoder does not repair it.
+- The decoder accepts one complete JSON decision document. Refusals, truncation and schema errors take the existing charge-aware failure path.
+
+Offline evidence (`tests/graph/test_structured_acceptance.py`, 46 tests):
+
+- All 20 frozen BAML cases run through the fake relay under a grant that pins all five roles. Each count and completion frame carries its role's exact pinned format. Each decision passes canonical validation and its fixture expectation, and every role covers `TOOLS`, `FINAL` and `NEEDS_INPUT`.
+- A schema-valid but unauthorized `TOOLS` call, decoded by `structured.decode`, is denied on first dispatch, on retry, on resume after a crash, and on a cached-result replay once authority is revoked or the actor changes. The handler never runs.
+- The acceptance grant gives the planner a token ceiling through the live policy. The adapter refuses a pinned role without one (AC01).
+- Focused run: `uv run --locked pytest tests/graph/test_structured_acceptance.py -q`, 46 passed.
+- `make all`: passed on macOS with 3,976 tests and 95% combined coverage. Both credential-free demos passed.
+
+Verification: `python -m navora.evals.phase_two --structured-smoke --verify-only` checks the checkout, manifest, frozen prompt, limits and relay without credentials. It currently stops with `FileNotFoundError` because the structured-output smoke manifest does not exist. It read no credential and made no provider call.
+
+Status of the gates:
+
+- No manifest exists and no live call was made. Live compatibility is unverified: provider grammar acceptance, cold-compilation delay, schema-instruction token overhead, and whether valid JSON carries correct task behavior.
+- The one-case smoke (`ResearcherToolOriented` on `claude-haiku-4-5-20251001`, one count and one completion, 16,000 reserved input tokens, 3,000 maximum output tokens, $0.031 aggregate admission) needs a fresh manifest and separate owner approval. A valid `FINAL` or `NEEDS_INPUT` would pass only the smoke. Live `TOOLS` behavior stays unverified.
+- G5 remains FAILED. AC08 through AC12 keep their statuses. Independent provider billing reconciliation (AC10) is still pending.
