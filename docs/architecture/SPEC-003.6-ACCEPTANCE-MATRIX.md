@@ -510,11 +510,11 @@ explicit decision before any further live evaluation.
 
 ### Structured output candidate
 
-Status: implemented offline at the owner's direction on 2026-12-23. The scope is the boundary amendment, the offline implementation and the offline remediation below. No live call, activation or merge exists for this candidate, and G5 remains FAILED.
+Status: implemented offline at the owner's direction on 2026-12-23. The owner approved manifest `c80b8bd2ce1d703479c95dbba633fad51d9e845b094495e64df43765b906afe7` at commit `4258ebb`. It ran once, from 21:31:36 to 21:31:38 UTC on 2026-12-23, and its count request was refused with HTTP 400 `invalid_request_error`. No completion, dispatch, settlement or reservation was recorded. The grant is consumed and was not retried. No activation or merge exists for this candidate, and G5 remains FAILED. The scope is the boundary amendment, the offline implementation and the offline remediation below.
 
 Implementation commits: `dc1653c` (relay and provider), `02283ab` (grant binding), `eb0830c` (projection loss check), `77628b0` (acceptance tests), `4ecdf81` (closed failure diagnostics), `dbaad82` (failed-case evidence, `--inputs`, backstop field) and `5efb33a` (approval order and attribute naming, from `make all`).
 
-A first draft smoke manifest was prepared at `77628b0` in `specs/003-provider-integration/live-evaluation-candidate/structured-output-smoke/`. It was never approved or run, and it is superseded. Its commit no longer matches HEAD, so `--verify-only` refuses it. A fresh manifest pinned to the final commit needs separate owner approval of its exact SHA-256 before any live run.
+A first draft smoke manifest was prepared at `77628b0` in `specs/003-provider-integration/live-evaluation-candidate/structured-output-smoke/` and was superseded. The file in that directory is the manifest the owner approved (SHA-256 above, matching the file on disk). Any further live run needs a new manifest pinned to its commit and a separate owner approval of its exact SHA-256.
 
 Boundary amendment:
 
@@ -563,8 +563,17 @@ Pricing check (2026-12-23, against https://platform.claude.com/docs/en/about-cla
 
 Status of the gates:
 
-- No live call was made. Live compatibility is unverified: provider grammar acceptance, cold-compilation delay, schema-instruction token overhead, enum capitalization and whether valid JSON carries correct task behavior.
-- The one-case smoke (`ResearcherToolOriented` on `claude-haiku-4-5-20251001`, one count and one completion, 16,000 reserved input tokens, 3,000 maximum output tokens, $0.031 aggregate admission) needs a fresh manifest pinned to the final commit and separate owner approval of its SHA-256. A valid `FINAL` or `NEEDS_INPUT` would pass only the smoke. Live `TOOLS` behavior stays unverified.
+- Live compatibility is unverified. The provider refused the format on the count request, so grammar acceptance, cold-compilation delay, schema-instruction token overhead, enum capitalization and task behavior remain untested.
+- The one-case smoke (`ResearcherToolOriented` on `claude-haiku-4-5-20251001`, one count and one completion, 16,000 reserved input tokens, 3,000 maximum output tokens, $0.031 aggregate admission) ran once, as recorded in the live result below. It stopped at its count, so no completion, `FINAL`, `NEEDS_INPUT` or `TOOLS` reply was produced. Live `TOOLS` behavior stays unverified.
 - Fault checks: at `5efb33a`, 14 distinct mutations each removing one fix (diagnostic on connection failures, relay timeout code, error type allowlist, relay rejection type, operation-deadline kind, child diagnostic validation, backstop field requirement, verify-only copy, live refusal, failure record, operation stamp, relay rejection code, preflight presence) each fail their targeted test. The tree was restored after each.
 - Credential: on 2026-12-23 one matching macOS Keychain entry was confirmed locally as present, readable and in the expected Anthropic key format. Its value was not displayed and no provider call was made. Its workspace and whether it is still active cannot be verified locally and need owner confirmation. Not done: provider billing reconciliation (AC10) is pending.
 - G5 remains FAILED. AC08 through AC12 keep their statuses.
+
+#### Live count result (2026-12-23)
+
+- Evidence: `specs/003-provider-integration/live-evaluation-candidate/structured-output-smoke/run-d4211834-805c-4f22-9233-09f378a4883a/evidence.json`. Grant `d4211834-805c-4f22-9233-09f378a4883a` under manifest `c80b8bd2ce1d703479c95dbba633fad51d9e845b094495e64df43765b906afe7` is consumed.
+- Outcome: one count claimed, zero completions, zero dispatches, no settlement and no reservation. The failure is `ProviderFailure` at operation `count` with HTTP status 400 and error type `invalid_request_error`. `local_checks_passed` is false and `provider_reconciliation` is pending. The run was not retried.
+- Comparison: the same prompt without `output_config` (digest `78b83981408b8d97f5bdad9d12a2a5c69356d53174555962728dcaa4b54bf05e`) was counted at 757 tokens and completed at 18:39 UTC the same day in the researcher tool diagnostic run.
+- Wire check: the researcher format was checked against the published structured-output rules. No clear breach was found. It has five optional fields (limit 24), one root `anyOf` with three branches (union limit 16), `$defs` and `$ref` only, `minItems` 1 (allowed), no numeric constraints, and `additionalProperties` false on every object. The published page also documents an internal compilation limit that returns HTTP 400 `Schema is too complex for compilation.` with no stated threshold, so this format could reach it without breaking an explicit limit.
+- Cause: unproven. The output format is the main suspect. The docs also return HTTP 400 `invalid_request_error` when usage reaches an organization or workspace spend limit, so that cause is not excluded. Neither cause is established. Provider billing reconciliation (AC10) is pending. A count-only format diagnostic would separate the two; it is not built or approved yet.
+- AC08 through AC12 keep their statuses. G5 stays FAILED.
