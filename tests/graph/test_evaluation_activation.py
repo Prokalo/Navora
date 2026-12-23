@@ -13,6 +13,7 @@ from uuid import uuid4
 import anthropic_fake
 import pytest
 from factory import Factory
+from pydantic import ValidationError
 from test_mr_dispatch import live
 from test_sb_supervision import sandbox  # noqa: F401
 
@@ -23,7 +24,7 @@ from navora.evals import activation, provider_run
 from navora.evals.evaluators import RUBRIC
 from navora.graph.baml_adapter import source_digest
 from navora.graph.models import NEVER, LiveInferenceDisabled, ModelRequest
-from navora.ledger.store import Ledger, canonical, plain
+from navora.ledger.store import IntegrityFailure, Ledger, canonical, plain
 from navora.policy import Policy
 
 KEY = "canary-only-for-the-relay"
@@ -149,6 +150,63 @@ def test_aggregate_admission_and_unresolved_dispatch_persist_on_reopen(scoped):
         reopened.claim_evaluation(approval, request.run_id, "complete", digest) is None
     )
     assert len(reopened.evaluation_dispatches(approval)) == 1
+
+
+def test_phase_two_admits_exact_reservation_and_denies_workflow_requests(scoped):
+    runtime, _, approval, request, _ = scoped
+    fields = approval.model_dump() | {
+        "admission_usd": 0.31,
+        "spend_usd": 0.31,
+        "max_input_tokens": 16_000,
+        "max_output_tokens": 3_000,
+        "max_counts": 10,
+        "max_completions": 10,
+        "completion_limits": {"workflow": 0, "prompt": 7, "judge": 3},
+    }
+    with pytest.raises(ValidationError, match="compatible finite limits"):
+        EvaluationApproval.model_validate(fields | {"admission_usd": 0.32})
+    approval = EvaluationApproval.model_validate(fields)
+    ledger = runtime.ledger
+    with pytest.raises(IntegrityFailure, match="persisted grant"):
+        ledger.evaluation_request_totals(approval)
+    ledger.record_evaluation_approval(approval)
+    for op in ("count", "complete"):
+        assert ledger.claim_evaluation(approval, request.run_id, op, "workflow") is None
+
+    for ordinal in range(1, 11):
+        purpose = "prompt" if ordinal <= 7 else "judge"
+        digest = f"{ordinal:064x}"
+        assert (
+            ledger.claim_evaluation(approval, request.run_id, "count", digest, purpose)
+            == ordinal
+        )
+        assert ledger.record_evaluation_count(approval, digest, ordinal, 100)
+        assert (
+            ledger.claim_evaluation(
+                approval, request.run_id, "complete", digest, purpose
+            )
+            == ordinal
+        )
+        ledger.settle_evaluation(
+            approval,
+            ordinal,
+            DispatchOutcome.RESPONDED,
+            reported=Usage(input_tokens=100),
+        )
+
+    assert (
+        ledger.claim_evaluation(approval, request.run_id, "count", "extra", "judge")
+        is None
+    )
+    receipts = ledger.evaluation_dispatches(approval)
+    assert [receipt.purpose for receipt in receipts] == ["prompt"] * 7 + ["judge"] * 3
+    assert sum(receipt.reservation.cost_usd for receipt in receipts) == pytest.approx(
+        0.31
+    )
+    with pytest.raises(IntegrityFailure, match="persisted grant"):
+        ledger.evaluation_request_totals(approval.model_copy(update={"max_counts": 11}))
+    ledger.end_evaluation(approval)
+    assert Ledger(ledger.path).evaluation_request_totals(approval) == (10, 10)
 
 
 @pytest.fixture

@@ -60,7 +60,7 @@ class EvaluationApproval(Record):
             or self.workflow_hashes.keys() != self.run_ids
             or self.completion_limits.keys() != {"workflow", "prompt", "judge"}
             or self.price != PRICE
-            or self.admission_usd >= self.spend_usd
+            or self.admission_usd > self.spend_usd
             or self.max_input_tokens + self.max_output_tokens > 200_000
         ):
             raise ValueError(

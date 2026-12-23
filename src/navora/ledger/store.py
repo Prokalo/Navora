@@ -402,6 +402,18 @@ class Ledger:
             and self.clock() < approval.expires_at
         )
 
+    def evaluation_request_totals(
+        self, approval: EvaluationApproval
+    ) -> tuple[int, int]:
+        """Return persisted count and completion claims, including after grant closure."""
+        with self._connect() as db:
+            row = self._evaluation_row(db, approval)
+        if row is None or row[0] != self._evaluation_manifest(approval):
+            raise IntegrityFailure(
+                "Evaluation approval does not match the persisted grant"
+            )
+        return row[2], row[3]
+
     def evaluation_scopes(self, run_id: UUID) -> bool:
         """Remember that a dispatch can belong to a live evaluation across adapter restarts."""
         with self._connect() as db:
@@ -430,6 +442,9 @@ class Ledger:
         purpose: EvaluationPurpose = "workflow",
     ) -> int | None:
         """Atomically consume one request from the approved evaluation allowance."""
+        limit = approval.completion_limits.get(purpose, 0)
+        if not limit:
+            return None
         with self._connect(write=True) as db:
             row = self._evaluation_row(db, approval)
             if (
@@ -489,7 +504,7 @@ class Ledger:
                     "SELECT request_digest FROM evaluation_dispatches WHERE approval_id=? AND purpose=?",
                     (str(approval.approval_id), purpose),
                 ).fetchall()
-                if len(prior) >= approval.completion_limits[purpose] or (
+                if len(prior) >= limit or (
                     purpose != "workflow" and (request_digest,) in prior
                 ):
                     return None
