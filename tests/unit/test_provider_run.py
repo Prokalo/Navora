@@ -5,8 +5,37 @@ from uuid import uuid4
 import pytest
 
 from navora.evals.evaluators import RUBRIC
-from navora.evals.provider_run import judge_case
+from navora.evals.provider_run import judge_case, prompt_results
 from navora.graph.models import NEVER, ModelResponse
+from navora.identifiers import derive
+
+
+def test_prompt_allowlist_preserves_order_and_dispatches_only_selected_cases():
+    model = Mock(purpose="prompt")
+    model.complete.return_value = ModelResponse(needs_input="Which scope?")
+    run_id, spec_id = uuid4(), uuid4()
+    names = ("BuilderToolOriented", "ResearcherAmbiguous")
+
+    assert prompt_results(
+        model, run_id, spec_id, cancel=NEVER, seconds=10, case_names=names
+    ) == dict.fromkeys(names, True)
+    assert model.count_input.call_args_list == model.complete.call_args_list
+    assert [call.args[0].execution_id for call in model.complete.call_args_list] == [
+        derive(run_id, "evaluation-prompt", name) for name in names
+    ]
+
+
+@pytest.mark.parametrize(
+    "names", [("ResearcherNormal", "unknown"), ("ResearcherNormal",) * 2]
+)
+def test_invalid_prompt_allowlist_refuses_before_any_count(names):
+    model = Mock(purpose="prompt")
+    with pytest.raises(ValueError, match="allowlist"):
+        prompt_results(
+            model, uuid4(), uuid4(), cancel=NEVER, seconds=10, case_names=names
+        )
+    model.count_input.assert_not_called()
+    model.complete.assert_not_called()
 
 
 @pytest.mark.parametrize("faithfulness", [1.0, 0.0])

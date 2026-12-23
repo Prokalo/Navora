@@ -253,10 +253,29 @@ resumed. The full rerun at `0b0ebb3`, with eight pytest workers and an idle
 sleep assertion, passed Black, Ruff, ty and all 3,760 tests with 95% combined
 coverage. Both offline demos completed on macOS arm64 with Python 3.14.7.
 
-Phase 2 requires separate approval of an exact manifest for the seven failed
-prompt cases and three judge calibration cases. Its results will determine
-whether to proceed to a separately approved full G5 run. General activation
-requires passing G5 evidence and the separate G6 owner decision.
+### Phase 2 diagnostic evaluation
+
+Phase 2 requires owner approval of the exact manifest in
+`specs/003-provider-integration/live-evaluation-candidate/phase-02/manifest.json`.
+It permits only the seven BAML cases listed above and the three original judge
+calibrations (`faithful_and_adherent`, `contradiction`, and `ignores_format`).
+It allows one count and one completion per case, with zero workflow requests,
+retries, or corrections. The unchanged 16,000 input and 3,000 output token
+ceilings yield ten reservations of at most $0.031 each, totaling $0.310.
+
+The credential-free `python -m navora.evals.phase_two --verify-only` check
+validates the frozen checkout, case set, grant, and local relay confinement.
+The live entry point requires the approved manifest SHA-256 and the dedicated
+workspace's scoped credential. It creates a fresh ledger, records bounded
+rejections, sanitized judge verdicts and per-case claims and charges, and
+consumes the grant on exit. The same evidence directory cannot be reused.
+Provider variance above a reservation stops further dispatch and remains
+subject to reconciliation.
+
+AC08 and AC09 diagnostic results require 7/7 BAML passes and 3/3 calibrations.
+AC10 requires reconciliation against the isolated provider usage before closing
+the diagnostic. Results and reconciliation are pending. A full G5 run and G6
+general activation require their respective owner approvals.
 
 Confirm current availability, pricing and approved manifest limits before requesting authorization for the live run. A
 run ended by failure, expiry or abort leaves general activation closed and requires a new

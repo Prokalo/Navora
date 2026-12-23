@@ -57,12 +57,18 @@ def prompt_results(
     cancel: Cancellation,
     seconds: float,
     rejections: dict[str, str] | None = None,
+    case_names: tuple[str, ...] | None = None,
 ) -> dict[str, bool]:
     """Run role fixtures without executing tools and optionally record bounded failure categories."""
     if model.purpose != "prompt":
         raise ValueError("Prompt fixtures require the role adapter")
+    cases = {fixture.name: fixture for fixture in prompt_cases()}
+    names = tuple(cases) if case_names is None else case_names
+    if len(set(names)) != len(names) or not set(names) <= cases.keys():
+        raise ValueError("Prompt case allowlist contains an unknown or duplicate case")
     results = {}
-    for fixture in prompt_cases():
+    for name in names:
+        fixture = cases[name]
         request = ModelRequest(
             run_id=run_id,
             spec_id=spec_id,
