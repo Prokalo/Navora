@@ -13,7 +13,7 @@ import os
 import threading
 from collections.abc import Callable
 from contextvars import ContextVar
-from typing import cast
+from typing import cast, get_args
 
 try:
     import anthropic
@@ -26,7 +26,12 @@ from navora.backoff import parse_retry_after
 from navora.clock import utc_now
 from navora.contracts.agent import ROLE_SCHEMAS
 from navora.contracts.evaluation import MODEL as EVALUATION_MODEL
-from navora.contracts.model import ProviderRecord, Usage
+from navora.contracts.model import (
+    ProviderDiagnostic,
+    ProviderErrorType,
+    ProviderRecord,
+    Usage,
+)
 from navora.contracts.state import Role
 from navora.graph.baml_adapter import (
     BamlModelAdapter,
@@ -60,6 +65,7 @@ SDK_VERSION = f"anthropic {anthropic.__version__}"
 # The SDK reads these itself: a header would reach the provider unseen, and debug logging prints the prompt.
 UNSAFE_ENVIRONMENT = ("ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_LOG")
 FINISHED = {"end_turn", "stop_sequence"}
+ERROR_TYPES = get_args(ProviderErrorType)
 type Call[T] = Callable[[anthropic.Anthropic], T]
 # One absolute deadline per `complete`, started before the prompt is rendered (PC08); `send` runs in the same context.
 DEADLINE: ContextVar[Deadline | None] = ContextVar("anthropic_deadline", default=None)
@@ -83,6 +89,22 @@ SHAPE = {
 }
 
 
+class RelayRefused(httpx2.ConnectError):
+    """The child refused a request that is not an approved endpoint: nothing was sent, so it is unbilled."""
+
+
+class RelayRejected(httpx2.ReadError):
+    """The relay refused a request before any connection: held as an ambiguous read, as before."""
+
+
+# The relay's codes (provider_egress.answer); a code this child does not know is a transport failure.
+RELAY_FAILURES: dict[str, type[httpx2.TransportError]] = {
+    "rejected": RelayRejected,
+    "timeout": httpx2.ReadTimeout,
+    "transport": httpx2.ReadError,
+}
+
+
 class RelayTransport(httpx2.BaseTransport):
     """Send one SDK request over the inherited relay pipes instead of opening a network connection."""
 
@@ -93,7 +115,7 @@ class RelayTransport(httpx2.BaseTransport):
         if request.method != "POST" or str(request.url) not in {
             BASE_URL + path for path in ENDPOINTS.values()
         }:
-            raise httpx2.ConnectError("Provider endpoint refused", request=request)
+            raise RelayRefused("Provider endpoint refused", request=request)
         try:
             with (
                 os.fdopen(self.fds[0], "rb") as reader,
@@ -107,6 +129,9 @@ class RelayTransport(httpx2.BaseTransport):
                 writer.write(frame)
                 writer.flush()
                 reply = json.loads(reader.readline(MAX_FRAME + 1))
+                if "error" in reply:
+                    failure = RELAY_FAILURES.get(reply["error"], httpx2.ReadError)
+                    raise failure("Provider relay failed", request=request)
                 return httpx2.Response(
                     reply["status"],
                     headers=reply["headers"],
@@ -229,6 +254,24 @@ def retry_after(response: httpx2.Response) -> float | None:
         return parse_retry_after(response.headers.get("retry-after"), now=utc_now())
 
 
+def provider_error_type(body: object) -> ProviderErrorType | None:
+    """The documented error type of a provider error body; any other value is "unrecognized" and never kept."""
+    inner = body.get("error") if isinstance(body, dict) else None
+    value = inner.get("type") if isinstance(inner, dict) else None
+    if not isinstance(value, str):
+        return None
+    return cast(ProviderErrorType, value) if value in ERROR_TYPES else "unrecognized"
+
+
+def connection_diagnostic(cause: BaseException | None) -> ProviderDiagnostic:
+    """A failed connection as a closed kind: the relay's refusal, a read timeout, or another transport failure."""
+    if isinstance(cause, RelayRefused | RelayRejected):
+        return ProviderDiagnostic(kind="relay_rejected")
+    if isinstance(cause, httpx2.ReadTimeout):
+        return ProviderDiagnostic(kind="read_timeout")
+    return ProviderDiagnostic(kind="transport")
+
+
 def classify(error: Exception, record: ProviderRecord) -> Exception:
     """The 003.2 failure for an SDK error. Only a connection that failed before any byte was sent is unbilled."""
     if isinstance(error, anthropic.APIResponseValidationError):
@@ -236,25 +279,44 @@ def classify(error: Exception, record: ProviderRecord) -> Exception:
     if isinstance(error, anthropic.APIStatusError):
         status = error.status_code
         record = record.model_copy(update={"request_id": error.request_id or None})
+        # An error event inside an HTTP 200 stream also arrives here, with its status.
+        diagnostic = ProviderDiagnostic(
+            kind="http_status",
+            http_status=status,
+            error_type=provider_error_type(error.body),
+        )
         if status in (408, 409, 429) or status >= 500 or status < 400:
             return ModelTransientFailure(
                 f"The provider answered HTTP {status}",
                 retry_after=retry_after(error.response),
                 provider=record,
+                diagnostic=diagnostic,
             )
-        return ProviderFailure(f"The provider answered HTTP {status}", provider=record)
+        return ProviderFailure(
+            f"The provider answered HTTP {status}",
+            provider=record,
+            diagnostic=diagnostic,
+        )
     if isinstance(error, anthropic.APIConnectionError):
+        cause = error.__cause__
         refused = isinstance(
-            error.__cause__,
+            cause,
             httpx2.ConnectError | httpx2.ConnectTimeout | httpx2.PoolTimeout,
         )
         return ModelTransientFailure(
-            "The connection failed", unbilled=refused, provider=record
+            "The connection failed",
+            unbilled=refused,
+            provider=record,
+            diagnostic=connection_diagnostic(cause),
         )
     if isinstance(
         error, anthropic.APIError | httpx2.HTTPError
     ):  # a cut or failed stream
-        return ModelTransientFailure("The reply stream failed", provider=record)
+        return ModelTransientFailure(
+            "The reply stream failed",
+            provider=record,
+            diagnostic=connection_diagnostic(error),
+        )
     return error  # unclassified: the caller fails closed and charges the reservation
 
 

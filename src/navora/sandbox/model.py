@@ -22,7 +22,7 @@ import sys
 
 from pydantic import PrivateAttr
 
-from navora.contracts.model import ProviderRecord, Usage
+from navora.contracts.model import ProviderDiagnostic, ProviderRecord, Usage
 from navora.graph.models import (
     Cancellation,
     DeadlineExceeded,
@@ -45,6 +45,16 @@ from navora.sandbox.process import (
     scrub,
 )
 from navora.tools.contracts import TransientFailure
+
+
+def _diagnostic(value: object) -> ProviderDiagnostic | None:
+    """The child's diagnostic, held to the closed contract: an invalid one is dropped, never echoed."""
+    if value is None:
+        return None
+    try:
+        return ProviderDiagnostic.model_validate(value)
+    except ValueError:
+        return None
 
 
 class IsolatedResponse(ModelResponse):
@@ -253,6 +263,7 @@ class IsolatedModelAdapter:
             if error["provider"]
             else None
         )
+        diagnostic = _diagnostic(error["diagnostic"])
         match error["type"]:
             case "InvalidDecision":
                 return InvalidDecision(message, usage, provider)
@@ -267,6 +278,7 @@ class IsolatedModelAdapter:
                     usage=usage,
                     unbilled=error["unbilled"],
                     provider=provider,
+                    diagnostic=diagnostic,
                 )
             case "ProviderFailure" | "ProviderCancelled" | "DeadlineExceeded" as name:
                 cls = {
@@ -275,6 +287,10 @@ class IsolatedModelAdapter:
                     "DeadlineExceeded": DeadlineExceeded,
                 }[name]
                 return cls(
-                    message, usage=usage, unbilled=error["unbilled"], provider=provider
+                    message,
+                    usage=usage,
+                    unbilled=error["unbilled"],
+                    provider=provider,
+                    diagnostic=diagnostic,
                 )
         raise ValueError("unknown failure type")

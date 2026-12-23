@@ -215,6 +215,10 @@ def _exchange(
             },
             "body": base64.b64encode(data).decode("ascii"),
         }
+    except TimeoutError:  # the socket budget is the operation's remaining time
+        return {"error": "timeout"}
+    except OSError, http.client.HTTPException:  # after the connection started
+        return {"error": "transport"}
     finally:
         connection.close()
 
@@ -273,16 +277,17 @@ def relay_pipes(
             process.wait()
 
 
-def main() -> None:
-    op, model, output, deadline, format_sha = sys.argv[1:]
+def answer(
+    frame: bytes, op: str, model: str, output: str, deadline: str, format_sha: str
+) -> dict:
+    """The one reply to one request frame. A failure is a code with no text; "rejected" means no connection began."""
     try:
-        frame = sys.stdin.buffer.readline(MAX_FRAME + 1)
         if len(frame) > MAX_FRAME or not frame.endswith(b"\n"):
             raise ValueError("Invalid relay frame")
         seconds = float(deadline) - time.monotonic()
         if seconds <= 0:
             raise ValueError("Provider relay expired before forwarding")
-        reply = _exchange(
+        return _exchange(
             json.loads(frame),
             op,
             model,
@@ -292,7 +297,19 @@ def main() -> None:
             format_sha or None,
         )
     except KeyError, ValueError, TypeError, OSError, http.client.HTTPException:
-        reply = {"error": True}
+        return {"error": "rejected"}
+
+
+def main() -> None:
+    op, model, output, deadline, format_sha = sys.argv[1:]
+    reply = answer(
+        sys.stdin.buffer.readline(MAX_FRAME + 1),
+        op,
+        model,
+        output,
+        deadline,
+        format_sha,
+    )
     try:
         sys.stdout.buffer.write(json.dumps(reply).encode() + b"\n")
         sys.stdout.buffer.flush()

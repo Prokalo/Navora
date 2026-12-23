@@ -4,6 +4,7 @@ import base64
 import copy
 import io
 import json
+import os
 import shutil
 import socket
 import ssl
@@ -13,9 +14,16 @@ import threading
 import time
 from unittest.mock import Mock
 
+import httpx2
 import pytest
 
+from navora.providers.anthropic_messages import (
+    BASE_URL,
+    RelayRejected,
+    RelayTransport,
+)
 from navora.sandbox import provider_egress as relay
+from navora.sandbox.provider_egress import ENDPOINTS
 
 
 def message():
@@ -141,10 +149,10 @@ def test_relay_rejects_a_trusted_certificate_for_another_host(tmp_path, monkeypa
         worker = threading.Thread(target=receive)
         worker.start()
         try:
-            with pytest.raises(ssl.SSLCertVerificationError):
-                relay._exchange(
-                    message(), "complete", "approved", 60, 5, "offline-sentinel"
-                )
+            # The TLS failure comes after the connection began, so it is a transport code, not a refusal.
+            assert relay._exchange(
+                message(), "complete", "approved", 60, 5, "offline-sentinel"
+            ) == {"error": "transport"}
         finally:
             worker.join(5)
         assert not seen and not worker.is_alive()
@@ -306,7 +314,7 @@ def test_the_child_takes_its_pin_from_argv_and_never_from_the_frame(monkeypatch)
 
     connection = Mock(side_effect=AssertionError("connection opened"))
     monkeypatch.setattr(relay.http.client, "HTTPSConnection", connection)
-    assert run("") == {"error": True}
+    assert run("") == {"error": "rejected"}
     connection.assert_not_called()
 
     _, client = answering(monkeypatch)
@@ -314,3 +322,64 @@ def test_the_child_takes_its_pin_from_argv_and_never_from_the_frame(monkeypatch)
     assert json.loads(client.request.call_args.kwargs["body"])["output_config"] == {
         "format": FORMAT
     }
+
+
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        (TimeoutError("read timed out"), "timeout"),
+        (ConnectionResetError("reset by peer"), "transport"),
+        (ssl.SSLError("handshake failed"), "transport"),
+    ],
+)
+def test_the_relay_answers_a_code_without_any_failure_text(monkeypatch, failure, code):
+    monkeypatch.setenv("NAVORA_RELAY_ANTHROPIC_KEY", "offline-sentinel")
+    client = Mock()
+    client.request.side_effect = failure
+    monkeypatch.setattr(relay.http.client, "HTTPSConnection", Mock(return_value=client))
+    frame = json.dumps(message()).encode() + b"\n"
+    reply = relay.answer(
+        frame, "complete", "approved", "60", str(time.monotonic() + 30), ""
+    )
+    assert reply == {"error": code}
+    assert "reset" not in json.dumps(reply) and "handshake" not in json.dumps(reply)
+
+
+def test_the_relay_refuses_before_any_connection_with_the_rejected_code(monkeypatch):
+    monkeypatch.setenv("NAVORA_RELAY_ANTHROPIC_KEY", "offline-sentinel")
+    connection = Mock(side_effect=AssertionError("connection opened"))
+    monkeypatch.setattr(relay.http.client, "HTTPSConnection", connection)
+    frame = json.dumps(message()).encode() + b"\n"
+    deadline = str(time.monotonic() + 30)
+    assert relay.answer(frame[:-1], "complete", "approved", "60", deadline, "") == {
+        "error": "rejected"
+    }
+    assert relay.answer(
+        frame, "complete", "approved", "60", str(time.monotonic() - 1), ""
+    ) == {"error": "rejected"}
+    connection.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("code", "failure"),
+    [
+        ("rejected", RelayRejected),
+        ("timeout", httpx2.ReadTimeout),
+        ("transport", httpx2.ReadError),
+        ("unknown-code", httpx2.ReadError),
+    ],
+)
+def test_each_relay_code_becomes_its_typed_transport_error(code, failure):
+    reply_read, reply_write = os.pipe()
+    request_read, request_write = os.pipe()
+    os.write(reply_write, json.dumps({"error": code}).encode() + b"\n")
+    request = httpx2.Request(
+        "POST",
+        BASE_URL + ENDPOINTS["complete"],
+        content=json.dumps({"model": "approved"}).encode(),
+    )
+    with pytest.raises(failure) as caught:
+        RelayTransport((reply_read, request_write)).handle_request(request)
+    assert "Provider relay failed" in str(caught.value)
+    for fd in (reply_write, request_read):
+        os.close(fd)

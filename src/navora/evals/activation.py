@@ -95,6 +95,21 @@ class EvaluationAdapter(IsolatedModelAdapter):
         *,
         relay_fds: tuple[int, int] | None = None,
     ):
+        try:
+            return self._dispatch(op, request, cancel, seconds, relay_fds=relay_fds)
+        except Exception as error:  # recorded, then re-raised unchanged
+            error.operation = {"count": "count", "complete": "completion"}.get(op, op)  # type: ignore  # evidence rides on the typed exception
+            raise
+
+    def _dispatch(
+        self,
+        op: str,
+        request: ModelRequest,
+        cancel: Cancellation,
+        seconds: float,
+        *,
+        relay_fds: tuple[int, int] | None = None,
+    ):
         remaining = (self.approval.expires_at - self.ledger.clock()).total_seconds()
         format_sha = None
         if self.structured:

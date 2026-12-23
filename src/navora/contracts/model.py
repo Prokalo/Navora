@@ -7,7 +7,7 @@ conservative-charge rule in `charge` is the single place that decides what a dis
 import math
 from decimal import ROUND_CEILING, Decimal
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import Field, JsonValue, model_validator
 
@@ -34,6 +34,37 @@ class ProviderRecord(Record):
     sdk: NonEmptyString | None = None  # e.g. "anthropic 2.22.0"
     prompt_digest: Digest | None = None  # sha256 of the rendered request
     request_id: NonEmptyString | None = None  # the provider's own ID for the request
+
+
+# Anthropic's documented error types; any other provider value is "unrecognized" and never kept.
+ProviderErrorType = Literal[
+    "invalid_request_error",
+    "authentication_error",
+    "billing_error",
+    "permission_error",
+    "not_found_error",
+    "conflict_error",
+    "request_too_large",
+    "rate_limit_error",
+    "api_error",
+    "timeout_error",
+    "overloaded_error",
+    "unrecognized",
+]
+
+
+class ProviderDiagnostic(Record):
+    """Why a provider call failed, without any provider text: a closed kind, an HTTP status and an allowlisted type."""
+
+    kind: Literal[
+        "http_status",
+        "read_timeout",
+        "operation_deadline",
+        "transport",
+        "relay_rejected",
+    ]
+    http_status: int | None = None
+    error_type: ProviderErrorType | None = None
 
 
 class ModelResponse(Record):

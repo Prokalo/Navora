@@ -1,17 +1,18 @@
 """The approved provider route uses a real isolated child and a fake relay peer."""
 
-import base64
 import json
 import os
 import sqlite3
 import sys
 import threading
+import time
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
 
 import anthropic_fake
+import httpx2
 import pytest
 from factory import Factory
 from pydantic import ValidationError
@@ -24,7 +25,12 @@ from navora.contracts.evaluation import (
     EvaluationApproval,
     StructuredOutput,
 )
-from navora.contracts.model import ChargeBasis, DispatchOutcome, Usage
+from navora.contracts.model import (
+    ChargeBasis,
+    DispatchOutcome,
+    ProviderDiagnostic,
+    Usage,
+)
 from navora.contracts.state import AcceptanceCriterion, Requirement, Role, Status
 from navora.evals import activation, provider_run
 from navora.evals.baml_diagnostic import (
@@ -50,6 +56,7 @@ from navora.evals.prompt_cases import prompt_cases
 from navora.graph.baml_adapter import prompt_digest, source_digest
 from navora.graph.models import (
     NEVER,
+    DeadlineExceeded,
     InvalidDecision,
     LiveInferenceDisabled,
     ModelRequest,
@@ -58,9 +65,11 @@ from navora.graph.models import (
 )
 from navora.ledger.store import IntegrityFailure, Ledger, canonical, plain
 from navora.policy import Policy
+from navora.providers import anthropic_messages
 from navora.providers.anthropic_messages import SDK_VERSION, output_format
 from navora.providers.structured import decision_schema
 from navora.sandbox import provider_egress
+from navora.sandbox.model import _diagnostic as activation_diagnostic
 from navora.sandbox.provider_egress import API_VERSION, format_digest
 
 KEY = "canary-only-for-the-relay"
@@ -245,18 +254,6 @@ def test_phase_two_admits_exact_reservation_and_denies_workflow_requests(scoped)
     assert Ledger(ledger.path).evaluation_request_totals(approval) == (10, 10)
 
 
-def pinned(body, format_sha):
-    """The trusted relay's rule: a format pin is exact, and an unpinned request carries no output_config."""
-    if format_sha is None:
-        return "output_config" not in body
-    output = body.get("output_config")
-    return (
-        isinstance(output, dict)
-        and set(output) == {"format"}
-        and format_digest(output["format"]) == format_sha
-    )
-
-
 def structured_grant(
     approval, role=Role.BUILDER, *, schema_sha=None, format_sha=None, **changes
 ):
@@ -276,53 +273,86 @@ def request_digest(request, purpose, format_sha=None):
     ).hexdigest()
 
 
+def provider_reply(path, body):
+    """The provider behind the relay: a count, or a completion that answers the approved prompt."""
+    if path.endswith("count_tokens"):
+        return anthropic_fake.counted()
+    text = (
+        json.dumps({key: {"score": 0.9, "reason": "fixture"} for key in RUBRIC})
+        if body["system"].startswith("Score the supplied")
+        else '{"kind":"NEEDS_INPUT","needs_input":"Which scope?"}'
+    )
+    return anthropic_fake.stream(text, model=body["model"])
+
+
+class Reply:
+    """The part of an HTTPS response that the relay reads."""
+
+    def __init__(self, reply):
+        self.status, self.reply = reply.status_code, reply
+
+    def read(self, _limit):
+        return self.reply.read()
+
+    def getheader(self, name):
+        return self.reply.headers.get(name)
+
+
+def upstream(respond):
+    """Stands for the relay's HTTPS connection: `respond(path, body)` gives the provider's reply, or raises."""
+
+    class Connection:
+        def __init__(self, *_args, **_kwargs):
+            self.reply = None
+
+        def request(self, _method, path, body=None, headers=None):
+            self.reply = respond(path, json.loads(body))
+
+        def getresponse(self):
+            return Reply(self.reply)
+
+        def close(self):
+            pass
+
+    return Connection
+
+
 @pytest.fixture
 def relay_operations(monkeypatch):
     if sys.platform != "darwin":
         pytest.skip("the live relay requires verified macOS isolation")
     operations = []
+    monkeypatch.setattr(
+        provider_egress.http.client, "HTTPSConnection", upstream(provider_reply)
+    )
 
     @contextmanager
     def fake_relay(op, model, output, seconds, *, key, format_sha=None):
         assert key == KEY
+        monkeypatch.setenv("NAVORA_RELAY_ANTHROPIC_KEY", key)
         child_in, relay_out = os.pipe()
         relay_in, child_out = os.pipe()
 
         def receive():
-            with (
-                os.fdopen(relay_in, "rb") as reader,
-                os.fdopen(relay_out, "wb") as writer,
-            ):
-                frame = json.loads(reader.readline())
-                operations.append((op, frame))
-                if not pinned(frame["body"], format_sha):
-                    writer.write(b'{"error": true}\n')  # the relay refuses
-                    writer.flush()
-                    return
-                reply = (
-                    anthropic_fake.counted()
-                    if op == "count"
-                    else anthropic_fake.stream(
-                        (
-                            json.dumps(
-                                {
-                                    key: {"score": 0.9, "reason": "fixture"}
-                                    for key in RUBRIC
-                                }
-                            )
-                            if frame["body"]["system"].startswith("Score the supplied")
-                            else '{"kind":"NEEDS_INPUT","needs_input":"Which scope?"}'
-                        ),
-                        model=model,
+            try:
+                with (
+                    os.fdopen(relay_in, "rb") as reader,
+                    os.fdopen(relay_out, "wb") as writer,
+                ):
+                    line = reader.readline()
+                    operations.append((op, json.loads(line)))
+                    reply = provider_egress.answer(
+                        line,
+                        op,
+                        model,
+                        str(output),
+                        str(time.monotonic() + seconds),
+                        format_sha or "",
                     )
-                )
-                record = {
-                    "status": reply.status_code,
-                    "headers": dict(reply.headers),
-                    "body": base64.b64encode(reply.read()).decode(),
-                }
-                writer.write(json.dumps(record).encode() + b"\n")
-                writer.flush()
+                    writer.write(json.dumps(reply).encode() + b"\n")
+                    writer.flush()
+            except OSError:  # the child was stopped at its deadline first
+                pass
 
         worker = threading.Thread(target=receive, daemon=True)
         try:
@@ -1255,3 +1285,250 @@ def test_the_researcher_replay_rejects_a_structured_grant(scoped):
             PREFLIGHT,
             researcher=True,
         )
+
+
+# Diagnostics (SPEC-003.6): a failure is classified from the SDK error, and no provider text is kept.
+CANARY = KEY  # the relay key: it must reach neither the evidence nor any exception or diagnostic
+
+
+def provider_error(status, error_type, message=CANARY):
+    return httpx2.Response(
+        status,
+        headers={"request-id": "req_failed", "x-debug": CANARY},
+        json={"type": "error", "error": {"type": error_type, "message": message}},
+    )
+
+
+def sse_error(error_type):
+    """An error event inside an HTTP 200 stream, which the SDK reports with its status."""
+    event = {"type": "error", "error": {"type": error_type, "message": CANARY}}
+    return httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream", "request-id": "req_stream"},
+        content=f"event: error\ndata: {json.dumps(event)}\n\n".encode(),
+    )
+
+
+def replies(*, count=None, complete=None):
+    """The provider's answer for each operation: the approved reply by default, else a response or an error to raise."""
+
+    def respond(path, body):
+        chosen = count if path.endswith("count_tokens") else complete
+        if chosen is None:
+            return provider_reply(path, body)
+        if isinstance(chosen, BaseException):
+            raise chosen
+        return chosen
+
+    return respond
+
+
+def smoke_adapter(
+    scoped, sandbox, monkeypatch, respond, *, format_sha=None
+):  # noqa: F811
+    """A structured researcher grant with its adapter, the provider answering `respond`."""
+    runtime, policy, approval, request, intake = scoped
+    approval = structured_grant(
+        researcher_smoke(approval), role=Role.RESEARCHER, format_sha=format_sha
+    )
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    monkeypatch.setattr(
+        provider_egress.http.client, "HTTPSConnection", upstream(respond)
+    )
+    adapter = PromptEvaluationAdapter(
+        ledger,
+        policy,
+        approval,
+        api_key=KEY,
+        preflight_evidence=PREFLIGHT,
+        purpose="prompt",
+    )
+    request = request.model_copy(update={"role": Role.RESEARCHER})
+    return adapter, request, ledger, approval, intake
+
+
+def failed_case(
+    scoped, sandbox, monkeypatch, tmp_path, respond, *, format_sha=None
+):  # noqa: F811
+    """One researcher case through run_cases: its evidence record, the failure it raised and the request totals."""
+    adapter, _, ledger, approval, intake = smoke_adapter(
+        scoped, sandbox, monkeypatch, respond, format_sha=format_sha
+    )
+    record = {"cases": []}
+    with pytest.raises(Exception) as caught:
+        run_cases({"prompt": adapter}, intake, RESEARCHER_PROMPTS, (), record, tmp_path)
+    return record, caught.value, ledger.evaluation_request_totals(approval)
+
+
+def sealed(tmp_path, error):
+    """The evidence file, as JSON, with the canary absent from it, from the exception text and from the diagnostic."""
+    evidence = (tmp_path / "evidence.json").read_text()
+    diagnostic = getattr(error, "diagnostic", None)
+    for text in (
+        evidence,
+        str(error),
+        diagnostic.model_dump_json() if diagnostic else "",
+    ):
+        assert CANARY not in text
+    return json.loads(evidence)
+
+
+@pytest.mark.parametrize(
+    ("status", "error_type"),
+    [(400, "invalid_request_error"), (401, "authentication_error")],
+)
+def test_a_provider_rejection_at_count_is_diagnosed_and_charges_nothing(
+    scoped,
+    sandbox,  # noqa: F811
+    monkeypatch,
+    relay_operations,
+    tmp_path,
+    status,
+    error_type,
+):
+    respond = replies(count=provider_error(status, error_type))
+    record, error, totals = failed_case(scoped, sandbox, monkeypatch, tmp_path, respond)
+    diagnostic = ProviderDiagnostic(
+        kind="http_status", http_status=status, error_type=error_type
+    )
+    assert type(error) is ProviderFailure and error.diagnostic == diagnostic
+    assert str(error) == f"The provider answered HTTP {status}"
+    assert totals == (1, 0)
+    assert [op for op, _ in relay_operations] == ["count"]
+    (case,) = record["cases"]
+    assert case["count_claims"] == 1 and case["completion_claims"] == 0
+    assert case["dispatches"] == []
+    sealed(tmp_path, error)
+
+
+def test_a_schema_rejection_at_completion_consumes_the_grant_and_its_reservation(
+    scoped, sandbox, monkeypatch, relay_operations, tmp_path  # noqa: F811
+):
+    respond = replies(complete=provider_error(400, "invalid_request_error"))
+    record, error, totals = failed_case(scoped, sandbox, monkeypatch, tmp_path, respond)
+    assert error.diagnostic == ProviderDiagnostic(
+        kind="http_status", http_status=400, error_type="invalid_request_error"
+    )
+    assert totals == (1, 1)
+    assert [op for op, _ in relay_operations] == ["count", "complete"]
+    (case,) = record["cases"]
+    assert case["count_claims"] == case["completion_claims"] == 1
+    (charge,) = case["dispatches"]
+    assert charge["settlement"]["basis"] == "reserved"
+    assert charge["settlement"]["usage"]["cost_usd"] == pytest.approx(0.031)
+    sealed(tmp_path, error)
+
+
+def test_a_read_timeout_on_the_relay_is_its_own_kind(
+    scoped, sandbox, monkeypatch, relay_operations, tmp_path  # noqa: F811
+):
+    respond = replies(complete=TimeoutError("read timed out"))
+    record, error, totals = failed_case(scoped, sandbox, monkeypatch, tmp_path, respond)
+    assert type(error) is ModelTransientFailure
+    assert error.diagnostic == ProviderDiagnostic(kind="read_timeout")
+    assert error.unbilled is False and totals == (1, 1)
+    (charge,) = record["cases"][0]["dispatches"]
+    assert charge["settlement"]["outcome"] == "transient"
+    assert charge["settlement"]["basis"] == "reserved"
+
+
+def test_a_stopped_connection_is_a_transport_failure(
+    scoped, sandbox, monkeypatch, relay_operations, tmp_path  # noqa: F811
+):
+    respond = replies(complete=ConnectionResetError("reset by peer"))
+    _, error, _ = failed_case(scoped, sandbox, monkeypatch, tmp_path, respond)
+    assert type(error) is ModelTransientFailure
+    assert error.diagnostic == ProviderDiagnostic(kind="transport")
+    assert error.unbilled is False
+
+
+def test_a_pin_the_relay_refuses_is_a_relay_rejection_at_count(
+    scoped, sandbox, monkeypatch, relay_operations, tmp_path  # noqa: F811
+):
+    _record, error, totals = failed_case(
+        scoped, sandbox, monkeypatch, tmp_path, replies(), format_sha="1" * 64
+    )
+    assert type(error) is ModelTransientFailure
+    assert str(error) == "The connection failed"
+    assert error.diagnostic == ProviderDiagnostic(kind="relay_rejected")
+    assert error.unbilled is False and totals == (1, 0)
+    assert [op for op, _ in relay_operations] == ["count"]
+
+
+def test_an_unknown_provider_error_type_is_unrecognized_and_never_kept(
+    scoped, sandbox, monkeypatch, relay_operations, tmp_path  # noqa: F811
+):
+    respond = replies(count=provider_error(400, "brand_new_error"))
+    _, error, _ = failed_case(scoped, sandbox, monkeypatch, tmp_path, respond)
+    assert error.diagnostic.error_type == "unrecognized"
+    assert "brand_new_error" not in (tmp_path / "evidence.json").read_text()
+
+
+def test_an_error_event_on_an_http_200_stream_keeps_its_status_and_type(
+    scoped, sandbox, monkeypatch, relay_operations, tmp_path  # noqa: F811
+):
+    respond = replies(complete=sse_error("overloaded_error"))
+    _, error, _ = failed_case(scoped, sandbox, monkeypatch, tmp_path, respond)
+    assert type(error) is ModelTransientFailure
+    assert error.diagnostic == ProviderDiagnostic(
+        kind="http_status", http_status=200, error_type="overloaded_error"
+    )
+    sealed(tmp_path, error)
+
+
+def test_the_operation_deadline_is_distinct_from_a_read_timeout(
+    scoped, sandbox, monkeypatch, relay_operations  # noqa: F811
+):
+    def slow(path, body):
+        if path.endswith("count_tokens"):
+            return anthropic_fake.counted()
+        time.sleep(3)  # the relay's reply comes after the operation's deadline
+        return provider_reply(path, body)
+
+    adapter, request, ledger, approval, _ = smoke_adapter(
+        scoped, sandbox, monkeypatch, slow
+    )
+    assert adapter.count_input(request, cancel=NEVER, seconds=20) == 77
+    with pytest.raises(DeadlineExceeded) as caught:
+        adapter.complete(request, cancel=NEVER, seconds=1)
+    assert caught.value.diagnostic == ProviderDiagnostic(kind="operation_deadline")
+    (receipt,) = ledger.evaluation_dispatches(approval)
+    assert receipt.settlement.outcome == DispatchOutcome.TIMED_OUT
+
+
+def test_the_read_backstop_does_not_end_a_slow_relay_reply(
+    scoped, sandbox, monkeypatch, relay_operations  # noqa: F811
+):
+    # The SDK timeout is never applied on the relay: the operation deadline governs it.
+    monkeypatch.setattr(anthropic_messages, "READ_BACKSTOP", 0.2)
+
+    def slow(path, body):
+        if not path.endswith("count_tokens"):
+            time.sleep(1)  # well past the patched backstop
+        return provider_reply(path, body)
+
+    adapter, request, _, _, _ = smoke_adapter(scoped, sandbox, monkeypatch, slow)
+    assert adapter.count_input(request, cancel=NEVER, seconds=20) == 77
+    assert "response" in adapter.complete(request, cancel=NEVER, seconds=20).final
+
+
+def test_a_child_diagnostic_is_revalidated_and_free_text_is_dropped():
+    assert activation_diagnostic({"kind": "transport", "error_type": "x y"}) is None
+    assert (
+        activation_diagnostic(
+            {"kind": "transport", "http_status": None, "error_type": None, "extra": 1}
+        )
+        is None
+    )
+    assert activation_diagnostic(None) is None
+    assert activation_diagnostic(
+        {
+            "kind": "http_status",
+            "http_status": 400,
+            "error_type": "invalid_request_error",
+        }
+    ) == ProviderDiagnostic(
+        kind="http_status", http_status=400, error_type="invalid_request_error"
+    )
