@@ -53,7 +53,7 @@ hashes and a 30-minute expiration for the owner's separate run approval.
 |---|---|---|---|---|
 | AC08 | E5, G5 | All 20 checked-in BAML prompt cases run on the pinned model within the evaluation allowance. | Per-case outcomes for four categories (normal, ambiguous, tool-oriented and adversarial) for each of five roles. Prompts may describe Navora tools. Provider-hosted tools stay disabled. Verify valid typed output and expected fixture behavior under the same isolated request path. | FAILED · 13 of 20 prompts passed |
 | AC09 | E6, D3, G5 | All deterministic checks match, denied execution and uncharged outcomes are zero, and each case meets both approved judge minima. | One recorded trajectory per manifest case, matched against frozen expected status, tool calls and typed outcome where specified. Correlate authorization, actual execution and accounting. Record judge scores and reasons, plus labeled calibration checks. Missing, invalid and `not_scored` verdicts fail. The approved floor is 0.80 per dimension per case. | FAILED · both workflows and judge calibration |
-| AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | OPEN · staged-05 reconciliation and one unsettled dispatch |
+| AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | OPEN · staged-05 provider totals reconciled · budget review pending |
 | AC11 | E7, G5 | Context alerts deduplicate and rearm at the agreed boundary. | Record utilization from the approved run. Verify one alert per crossing independently at 35% warning and 40% quality, rearming strictly below each threshold, including resume. For G5, calibrate from recorded live utilization and use replay with explicit boundary fixtures to prove transitions absent from that sample. Label measured and synthetic evidence. | OPEN · live peaks measured below both thresholds |
 | AC12 | G5, G6 | General activation requires passing run evidence and explicit owner approval. | Owner reviews AC08–AC11 and approves named provider, model and spend separately. Verify failed or absent evidence and consumed evaluation authorization cannot activate general use. | BLOCKED · G5 and G6 pending |
 
@@ -195,8 +195,15 @@ both alert thresholds.
 The ledger recorded 40 token counts and 40 completion claims. Thirty-nine
 settled using 32,111 reported input tokens and 24,454 reported output
 tokens, totaling $0.154381. The interrupted Reviewer dispatch retains its
-$0.031 reservation. Provider reconciliation is pending. G5 failed and
-general activation remains closed.
+$0.031 reservation in the original ledger.
+
+The owner confirmed Anthropic billed dispatch 40 and reported cumulative
+workspace totals of 73,463 input tokens, 57,429 output tokens, and $0.360608.
+The five grants had 71,867 input tokens, 54,771 output tokens, and $0.345722
+settled locally. The difference attributes 1,596 input tokens, 2,658 output
+tokens, and $0.014886 to dispatch 40. Its input matches the recorded token
+count. Staged-05 reconciles to 33,707 input tokens, 27,112 output tokens,
+and $0.169267. G5 failed and general activation remains closed.
 
 ### Phase 1 offline remediation
 
@@ -233,9 +240,9 @@ general activation remains closed.
 - **AC10.** An offline slow-response simulation exercises relay buffering
   and the gap between receiving provider bytes and writing a settlement.
   The staged-05 supervisor could reach its settlement-based idle stop during
-  that gap. The historical records cannot establish whether dispatch 40 was
-  streaming or billed. Its reservation, reconciliation requirement and
-  historical grant status still apply.
+  that gap. The owner confirmed dispatch 40 was billed. The historical
+  records do not establish whether it was streaming at the stop. Its
+  reservation and grant status remain recorded in the original ledger.
 
 Offline regressions include `test_prompt_examples_decode_for_each_role`,
 `test_judge_compares_before_scoring_without_seeing_calibration_label`, and
