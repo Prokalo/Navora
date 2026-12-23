@@ -127,6 +127,16 @@ def checked_inputs(
     else:
         pins = {}
     fixtures = {case.name: case for case in prompt_cases()}
+    budgets = policy.factory.budgets
+    require(
+        budgets.max_spec_cost_usd is not None
+        and budgets.max_run_cost_usd is not None
+        and all(
+            policy.role_budgets(fixtures[name].role).max_total_tokens is not None
+            for name in prompts
+        ),
+        "Phase 2 policy lacks the spend or token budgets that live calls need.",
+    )
     require(
         (
             doc["calibration_fixtures"] == []

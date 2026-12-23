@@ -406,6 +406,34 @@ def count_doc(source, **changes):
     return doc | changes
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("factory", "budgets", "max_spec_cost_usd"),
+        ("factory", "budgets", "max_run_cost_usd"),
+        ("agents", "researcher", "budgets", "max_total_tokens"),
+    ],
+    ids=["spec_cost", "run_cost", "role_tokens"],
+)
+def test_a_null_budget_is_refused_before_any_credential_is_read(
+    scoped, path  # noqa: F811
+):
+    doc = count_doc(scoped)
+    node = doc["policy"]
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = None
+    with pytest.raises(SystemExit, match="budgets"):
+        checked_inputs(doc, PREFLIGHT, count_probe=True)
+
+
+def test_a_plain_manifest_without_a_spec_budget_is_refused(scoped):  # noqa: F811
+    doc = phase_doc(scoped, researcher=False, pins={})
+    doc["policy"]["factory"]["budgets"]["max_spec_cost_usd"] = None
+    with pytest.raises(SystemExit, match="budgets"):
+        checked_inputs(doc, PREFLIGHT)
+
+
 def test_a_count_probe_manifest_passes_its_exact_grant(scoped):  # noqa: F811
     _, _, approval = checked_inputs(count_doc(scoped), PREFLIGHT, count_probe=True)
     assert approval.count_probe == variant_digests()
