@@ -10,6 +10,7 @@ import sys
 import tomllib
 from importlib.metadata import version
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -19,6 +20,8 @@ from langsmith.utils import tracing_is_enabled
 from navora.context.builder import ContextItem, Kind
 from navora.contracts.state import Role
 from navora.evals.prompt_cases import prompt_cases
+from navora.evals.provider_run import reply_rejection
+from navora.graph import baml_adapter
 from navora.graph.baml_adapter import (
     BAML_SOURCE,
     FUNCTIONS,
@@ -325,6 +328,57 @@ def test_ac14_unexpected_final_fields_do_not_enter_correction_feedback():
         decode(
             Role.BUILDER, reply(FINALS[Role.BUILDER] | {"provider marker": "hidden"})
         )
+
+
+@pytest.mark.parametrize("tag", ["json", "JSON", ""])
+def test_a_single_markdown_fence_preserves_the_tagged_decision(tag):
+    plain = reply(FINALS[Role.BUILDER])
+    wrapped = f"  ```{tag}\r\n{plain}\r\n```\n"
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(wrapped)
+    assert baml_adapter.b.parse.BuilderStep(wrapped).kind == "FINAL"
+    assert decode(Role.BUILDER, wrapped) == decode(Role.BUILDER, plain)
+
+
+@pytest.mark.parametrize(
+    ("raw", "category"),
+    [
+        ('{"kind":"NEEDS_INPUT", "needs_input":"Which branch?",}', "json_syntax"),
+        ('{"kind":"FINAL","final":', "json_syntax"),
+        ('{"kind":"NEEDS_INPUT","kind":"FINAL","needs_input":"?"}', "json_integrity"),
+        ('{"kind":"FINAL","final":{"number":1e999}}', "json_integrity"),
+        ("Here is my answer:\n```json\n{}\n```", "markdown_wrapper"),
+        ("```json\n{}\n```\n```json\n{}\n```", "markdown_wrapper"),
+        ('```json\n{"kind":"FINAL",}\n```', "json_syntax"),
+        (
+            '```json\n{"kind":"NEEDS_INPUT","needs_input":"?","final":null}\n```',
+            "decision_shape",
+        ),
+        (
+            reply(FINALS[Role.BUILDER] | {"self_check_passed": "true"}),
+            "output_validation",
+        ),
+    ],
+)
+def test_decoding_reports_the_rejecting_layer(raw, category):
+    with pytest.raises(InvalidDecision) as failure:
+        decode(Role.BUILDER, raw)
+    assert reply_rejection(failure.value) == category
+
+
+def test_baml_error_after_strict_validation_has_its_own_diagnostic(monkeypatch):
+    from baml_py.errors import BamlError
+
+    def rejected(raw):
+        raise BamlError("private response details")
+
+    monkeypatch.setattr(
+        baml_adapter, "b", SimpleNamespace(parse=SimpleNamespace(BuilderStep=rejected))
+    )
+    with pytest.raises(InvalidDecision) as failure:
+        decode(Role.BUILDER, reply(FINALS[Role.BUILDER]))
+    assert reply_rejection(failure.value) == "baml_parse"
+    assert "private" not in str(failure.value)
 
 
 def test_identity_is_stable_and_names_function_digest_and_runtime():

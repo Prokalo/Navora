@@ -8,6 +8,7 @@ against the role's real output contract. Nothing here sends a request.
 import hashlib
 import json
 import math
+import re
 from base64 import urlsafe_b64encode
 from collections.abc import Callable
 from importlib.metadata import files as distribution_files
@@ -53,6 +54,16 @@ DECISION_PAYLOADS = {
     "NEEDS_INPUT": "needs_input",
 }
 DECISION_SHAPE = "A decision is exactly one of tools, final or a question"
+JSON_SYNTAX = "Decision is not valid JSON"
+JSON_INTEGRITY = (
+    "Decision JSON contains duplicate keys, non-finite numbers or excessive nesting"
+)
+MARKDOWN_WRAPPER = "Decision has an unsupported Markdown wrapper"
+BAML_PARSE = "BAML could not parse the validated decision"
+_FENCE_LINE = re.compile(r"^[ \t]*(?:```|~~~)", re.MULTILINE)
+_JSON_FENCE = re.compile(
+    r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", re.IGNORECASE | re.DOTALL
+)
 
 
 class TransportReply(Record):
@@ -160,12 +171,29 @@ def _parse_json(raw: str):
     )
 
 
+def decision_body(raw: str) -> tuple[str, str]:
+    """Allow one whole-reply JSON fence and classify other Markdown without extracting objects."""
+    text = raw.strip()
+    fences = _FENCE_LINE.findall(text)
+    if not fences:
+        return "plain", text
+    fenced = _JSON_FENCE.fullmatch(text)
+    if len(fences) == 2 and fenced:
+        return "json_fence", fenced[1]
+    return "unsupported_markdown", text
+
+
 def decode(role: Role, raw: str) -> ModelResponse:
     """Validate a tagged BAML reply before producing the existing graph response."""
+    wrapper, body = decision_body(raw)
+    if wrapper == "unsupported_markdown":
+        raise InvalidDecision(MARKDOWN_WRAPPER)
     try:
-        envelope = _parse_json(raw)
+        envelope = _parse_json(body)
+    except json.JSONDecodeError:
+        raise InvalidDecision(JSON_SYNTAX) from None
     except ValueError, RecursionError:
-        raise InvalidDecision("Model reply did not parse") from None
+        raise InvalidDecision(JSON_INTEGRITY) from None
     kind = envelope.get("kind") if isinstance(envelope, dict) else None
     field = DECISION_PAYLOADS.get(kind) if isinstance(kind, str) else None
     if field is None or set(envelope) != {"kind", field}:
@@ -183,7 +211,7 @@ def decode(role: Role, raw: str) -> ModelResponse:
         try:
             ROLE_SCHEMAS[role][1].model_validate_json(json.dumps(payload), strict=True)
         except RecursionError:
-            raise InvalidDecision("Model reply did not parse") from None
+            raise InvalidDecision(JSON_INTEGRITY) from None
         except ValidationError as error:
             feedback = (
                 "unexpected field"
@@ -193,9 +221,11 @@ def decode(role: Role, raw: str) -> ModelResponse:
             raise InvalidDecision(f"Output failed validation: {feedback}") from None
         # The native parser fills the BAML transport defaults for the graph.
         try:
-            decision = getattr(b.parse, FUNCTIONS[role])(raw)
+            decision = getattr(b.parse, FUNCTIONS[role])(body)
+            if decision.kind != "FINAL":
+                raise InvalidDecision(BAML_PARSE)
         except BamlError, ValidationError:
-            raise InvalidDecision("Model reply did not parse") from None
+            raise InvalidDecision(BAML_PARSE) from None
         return ModelResponse(
             final=decision.final.model_dump(mode="json", exclude_none=True)
         )

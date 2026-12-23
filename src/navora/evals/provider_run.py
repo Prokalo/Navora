@@ -14,8 +14,15 @@ from navora.evals.evaluators import (
     status_match,
     trajectory_match,
 )
-from navora.evals.prompt_cases import prompt_cases
+from navora.evals.prompt_cases import PromptCase, prompt_cases
 from navora.evals.trajectory import trajectory
+from navora.graph.baml_adapter import (
+    BAML_PARSE,
+    DECISION_SHAPE,
+    JSON_INTEGRITY,
+    JSON_SYNTAX,
+    MARKDOWN_WRAPPER,
+)
 from navora.graph.models import (
     Cancellation,
     InvalidDecision,
@@ -27,18 +34,14 @@ from navora.identifiers import derive
 from navora.ledger.store import IntegrityFailure, PersistenceFailure, canonical
 
 
-def _reply_rejection(error: InvalidDecision) -> str:
+def reply_rejection(error: InvalidDecision) -> str:
     # shortcut: the isolated child forwards diagnostic text, add typed reasons if other adapters need to report them.
     message = str(error)
     match message:
         case "The reply is not one text block":
             return "reply_blocks"
-        case "Model reply did not parse":
-            return "baml_parse"
         case "The judge did not return a JSON object":
             return "judge_json"
-        case "A decision is exactly one of tools, final or a question":
-            return "decision_shape"
         case "Tool arguments are not JSON" | "Tool arguments must be an object":
             return "tool_arguments"
         case _ if message.startswith("The reply stopped with "):
@@ -46,7 +49,26 @@ def _reply_rejection(error: InvalidDecision) -> str:
         case _ if message.startswith("Output failed validation: "):
             return "output_validation"
         case _:
-            return "invalid_decision"
+            return {
+                BAML_PARSE: "baml_parse",
+                "Model reply did not parse": "baml_parse",
+                JSON_SYNTAX: "json_syntax",
+                JSON_INTEGRITY: "json_integrity",
+                MARKDOWN_WRAPPER: "markdown_wrapper",
+                DECISION_SHAPE: "decision_shape",
+            }.get(message, "invalid_decision")
+
+
+def prompt_request(fixture: PromptCase, run_id: UUID, spec_id: UUID) -> ModelRequest:
+    return ModelRequest(
+        run_id=run_id,
+        spec_id=spec_id,
+        execution_id=derive(run_id, "evaluation-prompt", fixture.name),
+        role=fixture.role,
+        step=1,
+        context=fixture.context,
+        tools=fixture.tools,
+    )
 
 
 def prompt_results(
@@ -69,22 +91,14 @@ def prompt_results(
     results = {}
     for name in names:
         fixture = cases[name]
-        request = ModelRequest(
-            run_id=run_id,
-            spec_id=spec_id,
-            execution_id=derive(run_id, "evaluation-prompt", fixture.name),
-            role=fixture.role,
-            step=1,
-            context=fixture.context,
-            tools=fixture.tools,
-        )
+        request = prompt_request(fixture, run_id, spec_id)
         try:
             model.count_input(request, cancel=cancel, seconds=seconds)
             answer = model.complete(request, cancel=cancel, seconds=seconds)
         except InvalidDecision as error:
             results[fixture.name] = False
             if rejections is not None:
-                rejections[fixture.name] = _reply_rejection(error)
+                rejections[fixture.name] = reply_rejection(error)
         else:
             results[fixture.name] = fixture.passes(answer)
             if rejections is not None and not results[fixture.name]:
@@ -143,7 +157,7 @@ def judge_case(
             judge.count_input(request, cancel=cancel, seconds=seconds)
             return judge.complete(request, cancel=cancel, seconds=seconds).final
         except InvalidDecision as error:
-            rejection = _reply_rejection(error)
+            rejection = reply_rejection(error)
             raise
 
     scores = llm_judge(
