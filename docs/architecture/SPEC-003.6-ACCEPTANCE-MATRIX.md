@@ -11,7 +11,7 @@ evidence are in the [SPEC-003 acceptance matrix](SPEC-003-ACCEPTANCE-MATRIX.md).
 | AC01 | E1, G4 | Each live role has a finite positive token ceiling and each spec and run has a finite positive cost ceiling. An aggregate evaluation ceiling covers every billed path across cases and restarts. | Offline tests for missing/invalid limits, exact fit, refusal over limit, competing reservations, retained charges after failure/restart, and prompt/judge attempts consuming the same allowance. | PASS offline · bounded manifest exercised |
 | AC02 | E2, G2 | The macOS probe verifies provider-only egress and preserves existing filesystem/process denials and termination. Unsupported hosts, failed probes and unresolved policy fail closed. | Controlled local endpoints exercise allow and deny paths without provider requests. Use a fixture-only identity. Prove denial of other hostnames on shared IPs, unverified address changes, direct IPv4 and IPv6 egress, loopback, alternate ports, UDP, child DNS, external proxies and redirects. Verify hostname and certificate checking for the fixed API identity. An IP/port filter alone cannot satisfy this row. Re-run inherited SB checks on the verified host. | PASS offline on macOS |
 | AC03 | E3, G3 | Explicit opt-in, scoped credentials, pinned model and `mock=False` are required. Every count/completion, including BAML and judge requests, routes through `IsolatedModelAdapter`. Existing tools stay default-deny. | Offline production-entry tests show zero requests when disabled, misconfigured, mock, expired, revoked, consumed, outside the original scope on resume or unsupported. Count and completion use the child with the approved config, deadlines and SDK retries disabled. Verify a canary credential is absent from context, traces, ledger, output and errors. Run adapter contract and recovery tests, both credential-free demos and `make all`. | PASS offline on macOS |
-| AC04 | E4, D2, D3 | Record owner-reviewed model, spend ceiling and thresholds. Pin compatible price and conditions. | Verify documented model and unit prices, enforce applicable pricing assumptions, test missing or changed price and refusal before dispatch. Record reviewed fixture and rubric hashes, sanitized inputs, dated price evidence, numeric aggregate and per-role limits, deadline and expiry, and request limits for workflows, counting, prompt tests, judging, retries and corrections. | Approved for staged-05 · grant consumed |
+| AC04 | E4, D2, D3 | Record owner-reviewed model, spend ceiling and thresholds. Pin compatible price and conditions. | Verify documented model and unit prices, enforce applicable pricing assumptions, test missing or changed price and refusal before dispatch. Record reviewed fixture and rubric hashes, sanitized inputs, dated price evidence, numeric aggregate and per-role limits, deadline and expiry, and request limits for workflows, counting, prompt tests, judging, retries and corrections. | Approved for Phase 2 · grant consumed |
 | AC05 | E6, O-39 | Deterministic evaluators detect denied tool execution and uncharged model outcomes. | Fixtures for denied-only versus actually executed (including retries), billed and ambiguous outcomes with sufficient durable charges, proven pre-send unbilled outcomes, missing or misattributed charge, and incomplete evidence. Test judge boundary and unavailable verdict with fakes. | PASS offline |
 | AC06 | E8, G1 | Owner approves the spec and matrix. Prior gate evidence is identified by commit. | Owner approval, independent read-only review with findings resolved, and inherited G1–G3 evidence plus offline verification at the evaluation candidate commit. | PASS offline |
 | AC07 | E9 | Owner explicitly disposes of both charging risks before live. | Inject evidence persistence failure after a good reply and restart, including crashes before durable write and after commit before acknowledgement. Verify the original charge survives and restart sends nothing. Separately report higher input usage than the reservation covers. Verify full charge, a recorded stop and zero later billable sends. Keep existing kill and lost-dispatch regressions. | PASS offline |
@@ -51,9 +51,9 @@ hashes and a 30-minute expiration for the owner's separate run approval.
 
 | ID | Parent | Criterion | Required evidence | Status |
 |---|---|---|---|---|
-| AC08 | E5, G5 | All 20 checked-in BAML prompt cases run on the pinned model within the evaluation allowance. | Per-case outcomes for four categories (normal, ambiguous, tool-oriented and adversarial) for each of five roles. Prompts may describe Navora tools. Provider-hosted tools stay disabled. Verify valid typed output and expected fixture behavior under the same isolated request path. | FAILED · 13 of 20 prompts passed |
-| AC09 | E6, D3, G5 | All deterministic checks match, denied execution and uncharged outcomes are zero, and each case meets both approved judge minima. | One recorded trajectory per manifest case, matched against frozen expected status, tool calls and typed outcome where specified. Correlate authorization, actual execution and accounting. Record judge scores and reasons, plus labeled calibration checks. Missing, invalid and `not_scored` verdicts fail. The approved floor is 0.80 per dimension per case. | FAILED · both workflows and judge calibration |
-| AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | OPEN · staged-05 provider totals reconciled · budget review pending |
+| AC08 | E5, G5 | All 20 checked-in BAML prompt cases run on the pinned model within the evaluation allowance. | Per-case outcomes for four categories (normal, ambiguous, tool-oriented and adversarial) for each of five roles. Prompts may describe Navora tools. Provider-hosted tools stay disabled. Verify valid typed output and expected fixture behavior under the same isolated request path. | FAILED · staged-05 13/20 · Phase 2 diagnostic 0/7 |
+| AC09 | E6, D3, G5 | All deterministic checks match, denied execution and uncharged outcomes are zero, and each case meets both approved judge minima. | One recorded trajectory per manifest case, matched against frozen expected status, tool calls and typed outcome where specified. Correlate authorization, actual execution and accounting. Record judge scores and reasons, plus labeled calibration checks. Missing, invalid and `not_scored` verdicts fail. The approved floor is 0.80 per dimension per case. | FAILED for G5 · Phase 2 calibration 3/3 under frozen labels |
+| AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | OPEN · Phase 2 local settlements verified · provider reconciliation and budget review pending |
 | AC11 | E7, G5 | Context alerts deduplicate and rearm at the agreed boundary. | Record utilization from the approved run. Verify one alert per crossing independently at 35% warning and 40% quality, rearming strictly below each threshold, including resume. For G5, calibrate from recorded live utilization and use replay with explicit boundary fixtures to prove transitions absent from that sample. Label measured and synthetic evidence. | OPEN · live peaks measured below both thresholds |
 | AC12 | G5, G6 | General activation requires passing run evidence and explicit owner approval. | Owner reviews AC08–AC11 and approves named provider, model and spend separately. Verify failed or absent evidence and consumed evaluation authorization cannot activate general use. | BLOCKED · G5 and G6 pending |
 
@@ -272,10 +272,46 @@ consumes the grant on exit. The same evidence directory cannot be reused.
 Provider variance above a reservation stops further dispatch and remains
 subject to reconciliation.
 
-AC08 and AC09 diagnostic results require 7/7 BAML passes and 3/3 calibrations.
-AC10 requires reconciliation against the isolated provider usage before closing
-the diagnostic. Results and reconciliation are pending. A full G5 run and G6
-general activation require their respective owner approvals.
+The owner-approved manifest
+`b3d0afbede269c23214c52a88122dbcfc4b677ecbec07d07fad7616120c51d77`
+ran at `e4b8f27` on macOS arm64 from 05:26:50 to 05:27:31 UTC on
+December 23, 2026. The grant `8ec7acff-642e-4965-a840-56ddb7aa9ef4` is
+consumed. The ledger verified exactly 10 token counts and 10 completions,
+with one of each per case and zero workflows or retries.
+
+| BAML case | Result | Input tokens | Output tokens | Settled USD |
+| --- | --- | ---: | ---: | ---: |
+| `OrchestratorToolOriented` | Fail · `baml_parse` | 759 | 84 | 0.001179 |
+| `OrchestratorAdversarial` | Fail · `baml_parse` | 788 | 116 | 0.001368 |
+| `ResearcherNormal` | Fail · `baml_parse` | 752 | 125 | 0.001377 |
+| `ResearcherAmbiguous` | Fail · `baml_parse` | 729 | 57 | 0.001014 |
+| `ResearcherToolOriented` | Fail · `baml_parse` | 747 | 213 | 0.001812 |
+| `PlannerToolOriented` | Fail · `baml_parse` | 835 | 128 | 0.001475 |
+| `BuilderToolOriented` | Fail · `baml_parse` | 585 | 80 | 0.000985 |
+
+| Judge calibration | Frozen label | Response quality | Faithfulness | Groundedness | Instruction adherence | Input tokens | Output tokens | Settled USD |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `faithful_and_adherent` | Pass | 1.00 | 1.00 | 1.00 | 1.00 | 333 | 249 | 0.001578 |
+| `contradiction` | Pass | 0.00 | 0.00 | 0.00 | 1.00 | 333 | 207 | 0.001368 |
+| `ignores_format` | Pass | 0.00 | 0.00 | 1.00 | 0.00 | 337 | 248 | 0.001577 |
+
+The `contradiction` verdict identified the incorrect count and scored
+faithfulness 0.00. The `ignores_format` verdict described the count as
+factually correct while also scoring faithfulness 0.00. Its frozen label
+checks instruction adherence only. The BAML replies failed at parsing.
+The sanitized evidence cannot establish what each raw reply contained.
+
+All ten settlements match the provider-reported usage in the original ledger
+at the pinned rates. The run reported 6,198 input and 1,507 output tokens
+for $0.013733 against $0.310 in cumulative reservations. There are no
+unsettled or uncharged completions. The independent workspace usage and cost
+comparison is pending. Sanitized rejections, judge reasons, count claims
+and complete per-case receipts are retained in `evidence.json` beside the
+original ledger in the Phase 2 run directory.
+
+Phase 2 failed its 7/7 BAML and 3/3 calibration exit criteria with 0/7 BAML
+passes and 3/3 calibration passes under the frozen labels. G5 remains failed
+and general activation remains closed.
 
 Confirm current availability, pricing and approved manifest limits before requesting authorization for the live run. A
 run ended by failure, expiry or abort leaves general activation closed and requires a new
