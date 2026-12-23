@@ -123,6 +123,7 @@ def test_each_variant_is_counted_once_in_order_and_nothing_is_completed(
 ):
     outcome, record, calls = run(probe, tmp_path, monkeypatch)
     assert outcome is True
+    assert record["probe_completed"] is True and record["local_checks_passed"] is True
     assert calls == list(VARIANTS)
     assert [op for op, _ in relay_operations] == ["count"] * len(VARIANTS)
     for name, (_, frame) in zip(VARIANTS, relay_operations):
@@ -146,6 +147,7 @@ def test_a_refused_exact_format_is_recorded_and_the_probe_continues(
     answers = {"exact": refusal(400, "invalid_request_error")}
     outcome, record, calls = run(probe, tmp_path, monkeypatch, answers)
     assert outcome is True and calls == list(VARIANTS)
+    assert record["probe_completed"] is True and record["local_checks_passed"] is False
     by_name = {item["variant"]: item for item in record["cases"]}
     assert by_name["exact"]["outcome"] == "rejected"
     assert by_name["exact"]["failure"] == {
@@ -172,6 +174,7 @@ def test_a_refused_control_stops_the_probe_before_any_later_variant(
     )
     assert type(outcome) is ProviderFailure
     assert calls == ["control"] and len(record["cases"]) == 1
+    assert not record.get("probe_completed") and not record.get("local_checks_passed")
     assert record["cases"][0]["outcome"] == "rejected"
     assert probe.ledger.evaluation_request_totals(probe.grant) == (1, 0)
 

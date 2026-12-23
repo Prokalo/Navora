@@ -447,9 +447,14 @@ def run_count_probe(
             raise RuntimeError("Unreconciled count probe")
         if error is not None and (variant == "control" or item["outcome"] == "stopped"):
             raise error  # the control decides whether later answers mean anything
-    return len(record["cases"]) == len(VARIANTS) and (
+    completed = len(record["cases"]) == len(VARIANTS) and (
         ledger.evaluation_request_totals(approval) == (len(VARIANTS), 0)
     )
+    record["probe_completed"] = completed  # the exit code: every variant ran
+    record["local_checks_passed"] = completed and all(
+        item["outcome"] == "accepted" for item in record["cases"]
+    )
+    return completed
 
 
 def main() -> int:
@@ -600,7 +605,7 @@ def main() -> int:
     ledger.record_evaluation_approval(approval)
     try:
         if count_probe:
-            record["local_checks_passed"] = run_count_probe(
+            run_count_probe(
                 ledger, policy, approval, intake, key, preflight, record, root
             )
             del key
@@ -652,7 +657,11 @@ def main() -> int:
             )
         finally:
             write_evidence(root, record)
-    return int(not record["local_checks_passed"])
+    # A refused variant is data: the count probe exits 0 once it has run to the end.
+    done = (
+        record.get("probe_completed") if count_probe else record["local_checks_passed"]
+    )
+    return int(not done)
 
 
 if __name__ == "__main__":
