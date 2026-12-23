@@ -577,3 +577,37 @@ Status of the gates:
 - Wire check: the researcher format was checked against the published structured-output rules. No clear breach was found. It has five optional fields (limit 24), one root `anyOf` with three branches (union limit 16), `$defs` and `$ref` only, `minItems` 1 (allowed), no numeric constraints, and `additionalProperties` false on every object. The published page also documents an internal compilation limit that returns HTTP 400 `Schema is too complex for compilation.` with no stated threshold, so this format could reach it without breaking an explicit limit.
 - Cause: unproven. The output format is the main suspect. The docs also return HTTP 400 `invalid_request_error` when usage reaches an organization or workspace spend limit, so that cause is not excluded. Neither cause is established. Provider billing reconciliation (AC10) is pending. A count-only format diagnostic would separate the two; it is not built or approved yet.
 - AC08 through AC12 keep their statuses. G5 stays FAILED.
+
+#### Count-only format probe (offline; no manifest yet)
+
+`python -m navora.evals.phase_two --structured-count-probe --verify-only` verifies the reviewed manifest in `specs/003-provider-integration/live-evaluation-candidate/structured-count-probe/` with no credential and no provider call. A live run needs a new manifest pinned to its commit, a separate owner approval of its SHA-256, the scoped Keychain entry and a one-shot run directory. Neither the candidate manifest nor its approval exists yet.
+
+The mode sends only `count_tokens` requests for the frozen ResearcherToolOriented prompt, one per variant, in this order:
+
+| Variant | Change from the exact researcher format | Why |
+|---|---|---|
+| `control` | No `output_config` | Key, spend limit and prompt. |
+| `trivial` | One boolean object field | Whether counts accept any format on this model. |
+| `exact` | None: digest `233d38fd…` | Reproduces the refused count. |
+| `explicit_type` | `type: string` beside each `enum` and `const` | The published enum examples name the type; the researcher format does not. |
+| `inline_refs` | `$ref` and `$defs` inlined | Tests the reference form of the SDK-transformed schema. |
+| `single_branch` | Root is the FINAL branch alone, with the same definitions | Removes the root `anyOf`, the only union, to separate union or compile cost from the branch shapes. |
+
+An object root over the root `anyOf` was not chosen: the published rules return 400 for `anyOf` beside `type`, so its result is predictable. `minItems` 0 or 1 and `title`/`description` annotations are documented as supported, so they were not chosen either.
+
+Grant: six counts and no completion allowance (`completion_limits` zero for every purpose). `max_completions` is 1 and the admission is $0.001, the smallest positive values the contract accepts. The ledger refuses every completion, the adapter refuses `complete`, and no completion is sent. Each variant's format digest is pinned in the grant and enforced by the relay before egress. Other modes are unchanged, and grants without the field keep their stored manifest.
+
+Stop rules: a 400 or other 4xx answer is recorded and the probe continues, except for the control, where it stops. 401, 402, 403, 408, 409, 429, any 5xx, a timeout, a transport failure, a relay rejection or an unrecognized failure stops it at once. Each variant runs once. Evidence keeps the variant name, the digest, the outcome (accepted with its token count, or the diagnostic) and an optional closed reason: `spend_limit` for the documented spend-cap code, `schema_too_complex` for the documented compilation message, or `unrecognized`. No message, body, header or key is kept.
+
+Reading the pattern (one count per variant, no spend):
+
+- Control refused: stop. The key, spend cap or prompt is the cause, so the format results mean nothing.
+- Control accepted, trivial refused: the count refuses formats for this key or model. Check the reason.
+- Exact refused, single branch accepted: the root union or its compile cost drives the refusal.
+- Exact refused, explicit type or inline refs accepted: the literal typing or the reference form drives it.
+- Only exact refused: the exact shape drives it, but no single variant isolates the rule.
+- Every variant accepted: the refused count was not reproduced. Check billing and transient causes before attributing the earlier 400.
+- A `spend_limit` reason on any variant: a spend cap, not the format.
+- A `schema_too_complex` reason: the internal compilation limit, not a shape rule.
+
+No pattern changes the production format or the decoder. Any result needs a separate owner review, and any later live run needs a new manifest and approval.
