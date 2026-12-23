@@ -9,9 +9,6 @@ mode never sends one.
 from copy import deepcopy
 from typing import cast, get_args
 
-import anthropic
-from anthropic.types import JSONOutputFormatParam, OutputConfigParam
-
 from navora.contracts.evaluation import MODEL, ProbeVariant
 from navora.contracts.state import Role
 from navora.evals.activation import EvaluationAdapter
@@ -23,6 +20,8 @@ from navora.graph.models import (
 )
 from navora.providers.anthropic_messages import (
     AnthropicModelAdapter,
+    JSONOutputFormatParam,
+    OutputConfigParam,
     RelayTransport,
     output_format,
 )
@@ -117,11 +116,11 @@ class CountProbeModelAdapter(AnthropicModelAdapter):
         super().__init__(*args, **kwargs)
         self.variant = variant
 
-    def output_config(
-        self, request: ModelRequest
-    ) -> OutputConfigParam | anthropic.Omit:
+    def output_config(self, request: ModelRequest):
         format = variant_format(self.variant)
-        return anthropic.omit if format is None else {"format": format}
+        if format is None:  # the control: the base class omits the field
+            return super().output_config(request)
+        return cast(OutputConfigParam, {"format": format})
 
 
 def relay_count_probe(
