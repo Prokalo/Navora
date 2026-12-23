@@ -328,11 +328,6 @@ def test_the_closed_reasons_reach_the_evidence(
             "invalid_request_error",
             message="Schema is too complex for compilation.",
         ),
-        "inline_refs": refusal(
-            400,
-            "invalid_request_error",
-            details={"error_code": "enforced_spend_limit_reached"},
-        ),
     }
     outcome, record, _ = run(probe, tmp_path, monkeypatch, answers)
     assert outcome is True
@@ -341,10 +336,47 @@ def test_the_closed_reasons_reach_the_evidence(
         for item in record["cases"]
         if item["outcome"] == "rejected"
     }
-    assert reasons == {
-        "explicit_type": "schema_too_complex",
-        "inline_refs": "spend_limit",
+    assert reasons == {"explicit_type": "schema_too_complex"}
+
+
+def test_a_spend_limit_stops_the_probe_even_on_a_400(
+    probe, tmp_path, monkeypatch, relay_operations  # noqa: F811
+):
+    answers = {
+        "inline_refs": refusal(
+            400,
+            "invalid_request_error",
+            details={"error_code": "enforced_spend_limit_reached"},
+        )
     }
+    outcome, record, calls = run(probe, tmp_path, monkeypatch, answers)
+    assert type(outcome) is ProviderFailure
+    assert calls == list(VARIANTS[:5])
+    assert record["cases"][-1]["outcome"] == "stopped"
+    assert record["cases"][-1]["failure"]["diagnostic"]["reason"] == "spend_limit"
+    assert probe.ledger.evaluation_request_totals(probe.grant) == (5, 0)
+
+
+@pytest.mark.parametrize("status", [500, 503, 529, 599])
+def test_a_server_error_is_never_a_recorded_rejection(status):
+    error = ProviderFailure(
+        diagnostic=ProviderDiagnostic(
+            kind="http_status", http_status=status, error_type="api_error"
+        )
+    )
+    assert phase_two.recorded_rejection(error) is False
+
+
+def test_a_spend_limit_is_never_a_recorded_rejection():
+    error = ProviderFailure(
+        diagnostic=ProviderDiagnostic(
+            kind="http_status",
+            http_status=400,
+            error_type="invalid_request_error",
+            reason="spend_limit",
+        )
+    )
+    assert phase_two.recorded_rejection(error) is False
 
 
 def test_a_grant_without_a_count_probe_still_refuses_counts_on_a_zero_limit(

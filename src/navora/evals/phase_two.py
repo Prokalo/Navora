@@ -387,6 +387,7 @@ def recorded_rejection(error: Exception) -> bool:
         and diagnostic.kind == "http_status"
         and 400 <= (diagnostic.http_status or 0) < 500
         and diagnostic.http_status not in COUNT_STOPS
+        and diagnostic.reason != "spend_limit"  # a customer spend limit is a 400 too
     )
 
 
