@@ -62,8 +62,13 @@ MARKDOWN_WRAPPER = "Decision has an unsupported Markdown wrapper"
 BAML_PARSE = "BAML could not parse the validated decision"
 _FENCE_LINE = re.compile(r"^[ \t]*(?:```|~~~)", re.MULTILINE)
 _JSON_FENCE = re.compile(
-    r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", re.IGNORECASE | re.DOTALL
+    r"^[ \t]*(?P<fence>`{3,}|~{3,})(?:json)?[ \t]*\r?\n"
+    r"(?P<body>.*?)\r?\n[ \t]*(?P=fence)[ \t]*\r?$",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
 )
+_STRUCTURE = re.compile(r"[{}\[\]]")
+_WRAPPER_SYNTAX = re.compile(r"[{}\[\]`<>]")
+_INLINE_MARKUP = ("``", "`", "**", "__", "*", "_", "~~")
 
 
 class TransportReply(Record):
@@ -172,15 +177,46 @@ def _parse_json(raw: str):
 
 
 def decision_body(raw: str) -> tuple[str, str]:
-    """Allow one whole-reply JSON fence and classify other Markdown without extracting objects."""
+    """Locate one JSON document without skipping malformed or competing candidates."""
     text = raw.strip()
     fences = _FENCE_LINE.findall(text)
-    if not fences:
+    if fences:
+        fenced = _JSON_FENCE.search(text)
+        if (
+            len(fences) == 2
+            and fenced
+            and not _WRAPPER_SYNTAX.search(
+                text[: fenced.start()] + text[fenced.end() :]
+            )
+        ):
+            return "json_fence", fenced["body"]
+        return "unsupported_markdown", text
+
+    start = _STRUCTURE.search(text)
+    if not start:
         return "plain", text
-    fenced = _JSON_FENCE.fullmatch(text)
-    if len(fences) == 2 and fenced:
-        return "json_fence", fenced[1]
-    return "unsupported_markdown", text
+    prefix = text[: start.start()]
+    try:
+        # Find the document end. The strict decoder still checks the entire selected body.
+        _, end = json.JSONDecoder().raw_decode(text, start.start())
+    except ValueError, RecursionError:
+        return ("prose" if prefix else "plain"), text[start.start() :]
+    suffix = text[end:]
+    if not prefix and not suffix:
+        return "plain", text
+    wrapper = "prose"
+    for mark in _INLINE_MARKUP:
+        if prefix.endswith(mark) and suffix.startswith(mark):
+            prefix, suffix = prefix.removesuffix(mark), suffix.removeprefix(mark)
+            wrapper = "inline_markdown"
+            break
+    if any(
+        _WRAPPER_SYNTAX.search(part)
+        or (part.strip() and not any(char.isalpha() for char in part))
+        for part in (prefix, suffix)
+    ):
+        return "unsupported_markdown", text
+    return wrapper, text[start.start() : end]
 
 
 def decode(role: Role, raw: str) -> ModelResponse:

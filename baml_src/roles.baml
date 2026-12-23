@@ -17,7 +17,7 @@ function OrchestratorStep(instructions: string, tools: string, trusted: ContextT
     {% endfor %}
     Authorized tools (JSON schemas):
     {{ tools }}
-    {{ ctx.output_format }}
+    {{ DecisionSchemaReference() }}
     {{ _.role("user") }}
     {{ RenderTurns(data) }}
   "#
@@ -84,7 +84,7 @@ function ResearcherStep(instructions: string, tools: string, trusted: ContextTur
     {% endfor %}
     Authorized tools (JSON schemas):
     {{ tools }}
-    {{ ctx.output_format }}
+    {{ DecisionSchemaReference() }}
     {{ _.role("user") }}
     {{ RenderTurns(data) }}
   "#
@@ -146,7 +146,7 @@ function PlannerStep(instructions: string, tools: string, trusted: ContextTurn[]
     {% endfor %}
     Authorized tools (JSON schemas):
     {{ tools }}
-    {{ ctx.output_format }}
+    {{ DecisionSchemaReference() }}
     {{ _.role("user") }}
     {{ RenderTurns(data) }}
   "#
@@ -208,7 +208,7 @@ function BuilderStep(instructions: string, tools: string, trusted: ContextTurn[]
     {% endfor %}
     Authorized tools (JSON schemas):
     {{ tools }}
-    {{ ctx.output_format }}
+    {{ DecisionSchemaReference() }}
     {{ _.role("user") }}
     {{ RenderTurns(data) }}
   "#
@@ -270,7 +270,7 @@ function ReviewerStep(instructions: string, tools: string, trusted: ContextTurn[
     {% endfor %}
     Authorized tools (JSON schemas):
     {{ tools }}
-    {{ ctx.output_format }}
+    {{ DecisionSchemaReference() }}
     {{ _.role("user") }}
     {{ RenderTurns(data) }}
   "#

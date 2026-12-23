@@ -18,6 +18,10 @@ template_string DecisionProtocol(final_example: string) #"
   Support final claims with evidence. A claim about external state is verified only by a tool result that shows it.
 "#
 
+template_string DecisionSchemaReference() #"
+  {{ ctx.output_format(prefix="Field and type reference only. Follow DecisionProtocol above for the actual JSON syntax.\n") }}
+"#
+
 template_string RenderTurns(turns: ContextTurn[]) #"
   {% for turn in turns %}
   <data source="{{ turn.source }}" kind="{{ turn.kind }}">

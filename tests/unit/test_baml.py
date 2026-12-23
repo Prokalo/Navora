@@ -207,6 +207,9 @@ def test_prompt_examples_decode_for_each_role(role):
     assert call.name == "get_specification" and call.arguments == {}
     assert "If the authorized tool list is [], choose FINAL or NEEDS_INPUT." in system
     assert "arguments_json is a string containing a JSON object" in system
+    assert "Use plain JSON with no Markdown fences or surrounding text." in system
+    assert "Field and type reference only." in system
+    assert "Answer in JSON using any of these schemas" not in system
 
 
 @pytest.mark.parametrize("role", ROLES)
@@ -341,13 +344,54 @@ def test_a_single_markdown_fence_preserves_the_tagged_decision(tag):
 
 
 @pytest.mark.parametrize(
+    "framing",
+    [
+        "I need one detail.\n\n{}\n\nThat will let me continue.",
+        "## Decision\n\n```json\n{}\n```\n\nPlease clarify this point.",
+        "Here is the decision: `{}`",
+        "**{}**",
+        "~~~json\n{}\n~~~",
+    ],
+)
+def test_one_decision_survives_prose_and_markdown(framing):
+    decision = reply(question='Which branch contains the literal "{sample}"?')
+    assert decode(Role.BUILDER, framing.format(decision)) == decode(
+        Role.BUILDER, decision
+    )
+
+
+@pytest.mark.parametrize(
+    ("framing", "kind"),
+    [
+        ("Use this: {}\nAlternatively: {}", "markdown_wrapper"),
+        ("Example: {}\n```json\n{}\n```", "markdown_wrapper"),
+        ("Malformed example: {{bad}}\n```json\n{}\n```", "markdown_wrapper"),
+        ("Unclosed fence:\n```json\n{}", "markdown_wrapper"),
+        ("```python\n{}\n```", "markdown_wrapper"),
+        ("<!-- {} -->", "markdown_wrapper"),
+        ("[{}]", "decision_shape"),
+        ("Here is my answer: {}", "json_integrity"),
+    ],
+)
+def test_ambiguous_wrappers_and_malformed_decisions_stay_rejected(framing, kind):
+    decision = (
+        '{"kind":"NEEDS_INPUT","needs_input":"ok","needs_input":"duplicate"}'
+        if kind == "json_integrity"
+        else reply(question="Which branch?")
+    )
+    with pytest.raises(InvalidDecision) as failure:
+        decode(Role.BUILDER, framing.format(decision, decision))
+    assert reply_rejection(failure.value) == kind
+
+
+@pytest.mark.parametrize(
     ("raw", "category"),
     [
         ('{"kind":"NEEDS_INPUT", "needs_input":"Which branch?",}', "json_syntax"),
         ('{"kind":"FINAL","final":', "json_syntax"),
         ('{"kind":"NEEDS_INPUT","kind":"FINAL","needs_input":"?"}', "json_integrity"),
         ('{"kind":"FINAL","final":{"number":1e999}}', "json_integrity"),
-        ("Here is my answer:\n```json\n{}\n```", "markdown_wrapper"),
+        ("Here is my answer:\n```json\n{}\n```", "decision_shape"),
         ("```json\n{}\n```\n```json\n{}\n```", "markdown_wrapper"),
         ('```json\n{"kind":"FINAL",}\n```', "json_syntax"),
         (
