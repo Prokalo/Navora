@@ -67,7 +67,7 @@ _JSON_FENCE = re.compile(
     re.IGNORECASE | re.DOTALL | re.MULTILINE,
 )
 _STRUCTURE = re.compile(r"[{}\[\]]")
-_WRAPPER_SYNTAX = re.compile(r"[{}\[\]`<>]")
+_WRAPPER_SYNTAX = re.compile(r'[{}\[\]`<>"\\]')
 _INLINE_MARKUP = ("``", "`", "**", "__", "*", "_", "~~")
 
 
@@ -176,6 +176,13 @@ def _parse_json(raw: str):
     )
 
 
+def _ambiguous_prose(prefix: str, suffix: str) -> bool:
+    return suffix.lstrip().startswith((",", ":")) or any(
+        _WRAPPER_SYNTAX.search(part) or part.strip() in {"true", "false", "null"}
+        for part in (prefix, suffix)
+    )
+
+
 def decision_body(raw: str) -> tuple[str, str]:
     """Locate one JSON document without skipping malformed or competing candidates."""
     text = raw.strip()
@@ -185,9 +192,7 @@ def decision_body(raw: str) -> tuple[str, str]:
         if (
             len(fences) == 2
             and fenced
-            and not _WRAPPER_SYNTAX.search(
-                text[: fenced.start()] + text[fenced.end() :]
-            )
+            and not _ambiguous_prose(text[: fenced.start()], text[fenced.end() :])
         ):
             return "json_fence", fenced["body"]
         return "unsupported_markdown", text
@@ -210,9 +215,8 @@ def decision_body(raw: str) -> tuple[str, str]:
             prefix, suffix = prefix.removesuffix(mark), suffix.removeprefix(mark)
             wrapper = "inline_markdown"
             break
-    if any(
-        _WRAPPER_SYNTAX.search(part)
-        or (part.strip() and not any(char.isalpha() for char in part))
+    if _ambiguous_prose(prefix, suffix) or any(
+        part.strip() and not any(char.isalpha() for char in part)
         for part in (prefix, suffix)
     ):
         return "unsupported_markdown", text
