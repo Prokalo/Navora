@@ -313,6 +313,54 @@ Phase 2 failed its 7/7 BAML and 3/3 calibration exit criteria with 0/7 BAML
 passes and 3/3 calibration passes under the frozen labels. G5 remains failed
 and general activation remains closed.
 
+### Phase 2 BAML investigation
+
+Before Phase 1, BAML parsed the raw reply before the decoder checked
+decision exclusivity and validated the role output. An offline replay of
+the pre-Phase-1 checkout confirmed that BAML accepted a JSON fence, prose
+around a fenced reply, and a trailing comma. Commit `7746dc1` moved strict
+JSON parsing ahead of BAML and used the same diagnostic for JSON rejection
+and native BAML parsing failure. A correctly tagged reply in a JSON fence
+therefore reproduced the Phase 2 failure category before BAML was called.
+The Phase 2 records lack raw replies, so the cause of the seven individual
+live failures remains unconfirmed.
+
+The decoder now accepts a single whole-response JSON fence before applying
+strict parsing to the enclosed document. Prose, multiple fences, malformed
+JSON, duplicate keys, non-finite values, competing decision payloads, and
+role-schema violations still fail. Diagnostics distinguish Markdown
+wrappers, JSON syntax and integrity, decision shape, role schema validation,
+and BAML parsing after validation.
+
+Anthropic Haiku 4.5 supports native JSON structured outputs. An offline SDK
+transformation of both diagnostic role schemas preserved three closed
+`anyOf` branches. It removed the Orchestrator score bounds from enforcement,
+so the canonical Pydantic validation remains necessary. Native structured
+output would also require `output_config.format` to pass through the SDK
+and the relay's fixed request allowlist. Keep BAML for prompt rendering and
+the current role-output transport defaults while diagnosing the regression.
+Reassess the extra BAML parse after strict Pydantic validation if repeated
+evidence attributes failures to that second parser. [Anthropic guidance for
+Haiku 4.5-era models](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/earlier-models)
+[Anthropic schema rules](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules)
+
+The unapproved diagnostic manifest is
+`specs/003-provider-integration/live-evaluation-candidate/baml-diagnostic/manifest.json`.
+It repeats the original `OrchestratorToolOriented` and `ResearcherNormal`
+prompts once each on the same model for at most two counts and two
+completions under a $0.062 aggregate reservation. The sandboxed worker
+reports response length, wrapper, JSON syntax offsets, the known decision
+tags and the outcome of each parser. It exports no model text, parsed
+payloads or native exception text. The operator command
+`python -m navora.evals.phase_two --baml-diagnostic --verify-only` verifies
+the pinned prompts, checkout and local relay before approval. This is a
+diagnostic sample and carries no G5 pass.
+
+The judge discrepancy is separate. `ignores_format` received faithfulness
+0.00 even though its reason said the count was factually correct. The
+frozen label tests instruction adherence only. The investigation keeps the
+judge prompt, fixtures, verdicts and thresholds as recorded.
+
 Confirm current availability, pricing and approved manifest limits before requesting authorization for the live run. A
 run ended by failure, expiry or abort leaves general activation closed and requires a new
 explicit decision before any further live evaluation.

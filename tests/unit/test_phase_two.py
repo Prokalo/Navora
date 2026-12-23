@@ -14,8 +14,10 @@ from navora.contracts.model import (
     Settlement,
     Usage,
 )
+from navora.contracts.state import Role
+from navora.evals.baml_diagnostic import DiagnosticModelAdapter
 from navora.evals.evaluators import RUBRIC
-from navora.evals.phase_two import run_cases
+from navora.evals.phase_two import DIAGNOSTIC_PROMPTS, run_cases
 from navora.graph.models import ProviderFailure
 from navora.identifiers import derive
 
@@ -167,3 +169,26 @@ def test_phase_two_keeps_partial_accounting_and_stops_after_failed_count(
     assert second["count_claims"] == 1
     assert second["completion_claims"] == 0
     assert second["dispatches"] == []
+
+
+def test_baml_diagnostic_records_response_evidence_without_scoring_fixtures(
+    offline_models, tmp_path
+):
+    intake, models, operations = offline_models
+    complete = models["prompt"].complete.side_effect
+    sample = '```json\n{"kind":"NEEDS_INPUT","needs_input":"private text"}\n```'
+
+    def capture(request, **kwargs):
+        complete(request, **kwargs)
+        return DiagnosticModelAdapter.decode(Role.BUILDER, sample)
+
+    models["prompt"].complete.side_effect = capture
+    record = {"cases": []}
+    assert run_cases(
+        models, intake, DIAGNOSTIC_PROMPTS, (), record, tmp_path, diagnostic=True
+    )
+    assert [operation for operation, _ in operations] == ["count", "complete"] * 2
+    for case in record["cases"]:
+        assert case["captured"] and "passed" not in case
+        assert case["response"]["wrapper"] == "json_fence"
+    assert "private text" not in (tmp_path / "evidence.json").read_text()

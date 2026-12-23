@@ -21,6 +21,7 @@ from navora.contracts.evaluation import MODEL, PRICE, EvaluationApproval
 from navora.contracts.model import DispatchOutcome, Usage
 from navora.contracts.state import AcceptanceCriterion, Requirement, Role, Status
 from navora.evals import activation, provider_run
+from navora.evals.baml_diagnostic import BamlDiagnosticAdapter
 from navora.evals.evaluators import RUBRIC
 from navora.graph.baml_adapter import source_digest
 from navora.graph.models import NEVER, LiveInferenceDisabled, ModelRequest
@@ -305,6 +306,45 @@ def test_approved_child_only_uses_the_scoped_relay(
     assert [kind for kind, _ in operations] == ["count", "complete"]
     assert all(KEY not in json.dumps(message) for _, message in operations)
     assert KEY not in ledger.path.read_bytes().decode("utf-8", errors="ignore")
+
+
+def test_reply_diagnostic_exports_shape_only_through_the_unchanged_relay(
+    scoped, sandbox, monkeypatch, relay_operations  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(approval)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    stream = anthropic_fake.stream
+    monkeypatch.setattr(
+        anthropic_fake,
+        "stream",
+        lambda text, *, model: stream(f"```json\n{text}\n```", model=model),
+    )
+    adapter = BamlDiagnosticAdapter(
+        ledger,
+        policy,
+        approval,
+        api_key=KEY,
+        preflight_evidence=PREFLIGHT,
+        purpose="prompt",
+    )
+
+    assert adapter.count_input(request, cancel=NEVER, seconds=20) == 77
+    response = adapter.complete(request, cancel=NEVER, seconds=20)
+
+    assert response.final is not None
+    assert response.final["wrapper"] == "json_fence"
+    assert response.final["raw_json"] == "syntax"
+    assert response.final["direct_baml_tag"] == "NEEDS_INPUT"
+    assert response.final["strict_result"] == "accepted"
+    assert "Which scope?" not in response.model_dump_json()
+    assert [op for op, _ in relay_operations] == ["count", "complete"]
+    assert all("output_config" not in frame["body"] for _, frame in relay_operations)
+    (receipt,) = ledger.evaluation_dispatches(approval)
+    assert (
+        receipt.settlement is not None and receipt.settlement.usage.input_tokens == 120
+    )
 
 
 @pytest.mark.parametrize("malformed", [False, True])

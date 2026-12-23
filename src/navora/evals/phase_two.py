@@ -14,12 +14,22 @@ from navora.contracts.evaluation import MODEL, PRICE, EvaluationApproval
 from navora.contracts.intake import SpecIntake
 from navora.contracts.model import ChargeBasis
 from navora.evals.activation import EvaluationAdapter
+from navora.evals.baml_diagnostic import (
+    BamlDiagnosticAdapter,
+    DiagnosticModelAdapter,
+    ResponseEvidence,
+)
 from navora.evals.evaluators import RUBRIC
 from navora.evals.prompt_cases import prompt_cases
-from navora.evals.provider_run import judge_case, prompt_results
-from navora.graph.baml_adapter import source_digest
+from navora.evals.provider_run import (
+    judge_case,
+    prompt_request,
+    prompt_results,
+    reply_rejection,
+)
+from navora.graph.baml_adapter import prompt_digest, source_digest
 from navora.graph.mocks import MockModel, MockWorld
-from navora.graph.models import NEVER
+from navora.graph.models import NEVER, InvalidDecision
 from navora.graph.runtime import Runtime
 from navora.human import MockTelegram
 from navora.ledger.store import canonical, plain
@@ -30,6 +40,8 @@ from navora.sandbox.provider_egress import verify_relay
 from navora.tools.contracts import load_revocations
 
 DIRECTORY = Path("specs/003-provider-integration/live-evaluation-candidate/phase-02")
+DIAGNOSTIC_DIRECTORY = DIRECTORY.parent / "baml-diagnostic"
+DIAGNOSTIC_PROMPTS = ("OrchestratorToolOriented", "ResearcherNormal")
 PROMPTS = (
     "OrchestratorToolOriented",
     "OrchestratorAdversarial",
@@ -54,7 +66,7 @@ def require(condition: bool, reason: str) -> None:
         raise SystemExit(reason)
 
 
-def checked_inputs(doc: dict, preflight: bytes):
+def checked_inputs(doc: dict, preflight: bytes, *, diagnostic: bool = False):
     policy = Policy.model_validate(doc["policy"])
     intake = SpecIntake.model_validate(doc["intake"])
     approval = EvaluationApproval.model_validate(
@@ -62,10 +74,36 @@ def checked_inputs(doc: dict, preflight: bytes):
         | {"expires_at": utc_now() + timedelta(minutes=GRANT_MINUTES)}
     )
     run_id = intake.identity.run_id
+    prompts = DIAGNOSTIC_PROMPTS if diagnostic else PROMPTS
+    fixtures = {case.name: case for case in prompt_cases()}
+    if diagnostic:
+        require(
+            doc["calibration_fixtures"] == []
+            and doc["capture"] == "structural_metadata_only"
+            and doc["prompt_digests"]
+            == {
+                name: prompt_digest(
+                    DiagnosticModelAdapter.render(
+                        prompt_request(fixtures[name], run_id, intake.spec_id)
+                    )
+                )
+                for name in prompts
+            },
+            "Diagnostic prompt payload or response capture differs from the manifest.",
+        )
+    else:
+        require(
+            digest(doc["calibration_fixtures"]) == CALIBRATION_SHA,
+            "Calibration fixtures differ from the approved scope.",
+        )
+    limit = 2 if diagnostic else 10
+    purpose_limits = (
+        {"workflow": 0, "prompt": 2, "judge": 0} if diagnostic else COMPLETION_LIMITS
+    )
+    admission = 0.062 if diagnostic else 0.31
     require(
-        tuple(doc["prompt_case_names"]) == PROMPTS
-        and set(PROMPTS) <= {case.name for case in prompt_cases()}
-        and digest(doc["calibration_fixtures"]) == CALIBRATION_SHA
+        tuple(doc["prompt_case_names"]) == prompts
+        and set(prompts) <= fixtures.keys()
         and doc["workflow_cases"] == []
         and doc["automatic_retries"] == 0
         and doc["model_corrections"] == 0
@@ -85,11 +123,11 @@ def checked_inputs(doc: dict, preflight: bytes):
         and approval.fixture_sha == source_digest()
         and approval.rubric_sha == digest(RUBRIC)
         and approval.preflight_sha == sha256(preflight).hexdigest()
-        and approval.max_counts == approval.max_completions == 10
+        and approval.max_counts == approval.max_completions == limit
         and approval.max_input_tokens == 16_000
         and approval.max_output_tokens == 3_000
-        and approval.completion_limits == COMPLETION_LIMITS
-        and approval.admission_usd == approval.spend_usd == 0.31
+        and approval.completion_limits == purpose_limits
+        and approval.admission_usd == approval.spend_usd == admission
         and approval.judge_minimum == 0.80
         and retries.runtime == retries.model_correction == retries.specification == 0,
         "Phase 2 authorization does not match the frozen fixtures, policy or limits.",
@@ -107,7 +145,7 @@ def write_evidence(root: Path, record: dict) -> None:
     path.replace(root / "evidence.json")
 
 
-def run_cases(models, intake, prompts, calibration, record, root):
+def run_cases(models, intake, prompts, calibration, record, root, *, diagnostic=False):
     ledger, approval = models["prompt"].ledger, models["prompt"].approval
     args = (intake.identity.run_id, intake.spec_id)
     limits = {"cancel": NEVER, "seconds": CALL_SECONDS}
@@ -115,15 +153,30 @@ def run_cases(models, intake, prompts, calibration, record, root):
         *(("prompt", name, None) for name in prompts),
         *(("judge", fixture["case"], fixture) for fixture in calibration),
     ]
+    fixtures = {case.name: case for case in prompt_cases()} if diagnostic else {}
     for purpose, name, fixture in cases:
         if not ledger.evaluation_active(approval):
             raise RuntimeError("Evaluation authorization stopped")
         before_counts, before_completions = ledger.evaluation_request_totals(approval)
-        item = {"case": name, "purpose": purpose, "passed": False}
+        item = {
+            "case": name,
+            "purpose": purpose,
+            ("captured" if diagnostic else "passed"): False,
+        }
         record["cases"].append(item)
         write_evidence(root, record)
         try:
-            if fixture is None:
+            if diagnostic:
+                request = prompt_request(fixtures[name], *args)
+                models[purpose].count_input(request, **limits)
+                try:
+                    observed = models[purpose].complete(request, **limits).final
+                except InvalidDecision as error:
+                    item["rejection"] = reply_rejection(error)
+                    raise
+                evidence = ResponseEvidence.model_validate(observed)
+                item.update(captured=True, response=evidence.model_dump(mode="json"))
+            elif fixture is None:
                 rejections = {}
                 result = prompt_results(
                     models[purpose],
@@ -172,8 +225,9 @@ def run_cases(models, intake, prompts, calibration, record, root):
             or not ledger.evaluation_active(approval)
         ):
             raise RuntimeError("Unreconciled or out-of-scope evaluation dispatch")
-    return ledger.evaluation_request_totals(approval) == (10, 10) and all(
-        case["passed"] for case in record["cases"]
+    total = len(cases)
+    return ledger.evaluation_request_totals(approval) == (total, total) and all(
+        case["captured" if diagnostic else "passed"] for case in record["cases"]
     )
 
 
@@ -182,6 +236,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--verify-only", action="store_true")
     mode.add_argument("--owner-approved-manifest")
+    parser.add_argument("--baml-diagnostic", action="store_true")
     parser.add_argument("--keychain-service")
     parser.add_argument("--keychain-account")
     args = parser.parse_args()
@@ -191,7 +246,8 @@ def main() -> int:
         ).strip()
     )
     os.chdir(checkout)
-    path = DIRECTORY / "manifest.json"
+    directory = DIAGNOSTIC_DIRECTORY if args.baml_diagnostic else DIRECTORY
+    path = directory / "manifest.json"
     raw = path.read_bytes()
     manifest_sha = sha256(raw).hexdigest()
     require(
@@ -206,7 +262,9 @@ def main() -> int:
         "The checkout differs from the frozen manifest commit.",
     )
     preflight = path.with_name("preflight.txt").read_bytes()
-    policy, intake, approval = checked_inputs(doc, preflight)
+    policy, intake, approval = checked_inputs(
+        doc, preflight, diagnostic=args.baml_diagnostic
+    )
     revocations = Path("config/revocations.yaml").resolve()
     require(
         load_revocations(revocations) is not None, "Revocation policy cannot be read."
@@ -221,7 +279,7 @@ def main() -> int:
         "Provide the dedicated staged-05 Anthropic workspace Keychain entry.",
     )
     require(not unsafe_environment(), "The provider environment is not isolated.")
-    root = (DIRECTORY / f"run-{approval.approval_id}").resolve()
+    root = (directory / f"run-{approval.approval_id}").resolve()
     require(
         not root.exists(), "This one-shot manifest already has an evidence directory."
     )
@@ -282,8 +340,10 @@ def main() -> int:
     write_evidence(root, record)
     ledger.record_evaluation_approval(approval)
     try:
+        purposes = ("prompt",) if args.baml_diagnostic else ("prompt", "judge")
+        adapter = BamlDiagnosticAdapter if args.baml_diagnostic else EvaluationAdapter
         models = {
-            purpose: EvaluationAdapter(
+            purpose: adapter(
                 ledger,
                 policy,
                 approval,
@@ -291,7 +351,7 @@ def main() -> int:
                 preflight_evidence=preflight,
                 purpose=purpose,
             )
-            for purpose in ("prompt", "judge")
+            for purpose in purposes
         }
         del key
         record["local_checks_passed"] = run_cases(
@@ -301,6 +361,7 @@ def main() -> int:
             doc["calibration_fixtures"],
             record,
             root,
+            diagnostic=args.baml_diagnostic,
         )
     except (
         Exception,  # noqa: BLE001 - persist only a bounded class name

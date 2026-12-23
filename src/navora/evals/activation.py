@@ -31,6 +31,7 @@ class EvaluationAdapter(IsolatedModelAdapter):
     """All external requests pass through a recorded authorization and the isolated child."""
 
     hold_ambiguous_dispatch = True
+    source = SOURCE
 
     def __init__(
         self,
@@ -59,7 +60,7 @@ class EvaluationAdapter(IsolatedModelAdapter):
         verify_relay(sandbox)
         super().__init__(
             sandbox,
-            SOURCE,
+            self.source,
             capacity=approval.max_input_tokens + approval.max_output_tokens,
             output_reserve=approval.max_output_tokens,
             provider="anthropic",
