@@ -626,9 +626,41 @@ No pattern changes the production format or the decoder. Any result needs a sepa
 - The one-shot guard is only the existence of the git-ignored `run-<approval_id>` directory in a mode's directory (`phase_two.py`). The grant's ledger lives inside it. Deleting that directory, or running from another checkout, lets the same approved manifest run again. For a mode that allows completions, that is a repeat spend path.
 - Documented here and not fixed. It needs an owner decision before any merge. The one-shot check and the order that creates the directory before the record predate this work.
 
+#### Inlined provider format (offline, 2026-12-24)
+
+- Change: `output_format` inlines every `$ref` and drops `$defs` for all five roles, so the provider receives no reference to resolve. The canonical Pydantic schemas, decision models, decoder, prompts and BAML are unchanged. Commit `3590fca`.
+- The researcher format's digest is `170c76d9…`, the same digest as the count probe's `inline_refs` variant. That variant was accepted live (2055 input tokens with the prompt), so the bytes the provider accepted are the bytes this change sends. Completions have not run with them. The probe's `exact` variant keeps the historical un-inlined projection (`233d38fd…`), so the consumed grant's pins are unchanged.
+- Per role: old is the un-inlined projection sent before, new is the inlined format. Bytes are the compact JSON of the format object.
+
+| Role | Old digest | New digest | Old bytes | New bytes | Optional (old/new) | Unions (old/new) | `$defs` left |
+|---|---|---|---|---|---|---|---|
+| ORCHESTRATOR | `6e692910…` | `dac55067…` | 1834 | 1496 | 0/0 | 1/1 | 0 |
+| RESEARCHER | `233d38fd…` | `170c76d9…` | 2599 | 2297 | 5/5 | 1/1 | 0 |
+| PLANNER | `048b4b74…` | `0d18f799…` | 3803 | 3552 | 9/9 | 1/1 | 0 |
+| BUILDER | `e81ec02f…` | `81060113…` | 1608 | 1349 | 0/0 | 1/1 | 0 |
+| REVIEWER | `0b83a4a1…` | `2afce2f7…` | 1975 | 1618 | 2/2 | 2/2 | 0 |
+
+- Limits, counted after inlining: optional parameters (properties not in `required`) at most 24, and parameters with a union (`anyOf` or a type list) at most 16. Every role is within both (at most 9 optional and 2 unions). Inlining adds no property or union, so the counts match the old ones. The published counting rules were applied; a root `anyOf` counts once. The published compile-time limit ("Schema is too complex for compilation", HTTP 400, no stated threshold) cannot be tested offline, and no count here predicts it.
+- Admission: the local estimate (`estimate_tokens`) counts prompt text only and does not include the schema. The provider's `count_tokens` counts the schema, and `record_evaluation_count` refuses any count above the approved `max_input_tokens`. The reservation is that same maximum (16,000). The inlined researcher format counted 2,055 input tokens with the prompt, about 13% of the limit. Each role's format is accepted at the limit and refused one token above (tests).
+- Schema equivalence: per role, the wire schema equals the projection with each reference resolved, by a resolver in the test that shares no code with `inlined`. Serialized bytes equal the projection's order, with required properties first. No `$ref`, `$defs` or `definitions` key is sent.
+- Behavioural equivalence: no JSON Schema library is installed and none was added, so the test file carries a validator for the keywords these schemas use. It refuses any other keyword. Corpus per role: every decision branch and every single edit of it (value replaced by null, 1, "", "BOGUS", [], {} or true; key dropped; extra key added; list emptied or cut): 126, 162, 199, 131 and 134 cases. The old and new verdicts are identical on every case, both verdicts occur, and every decision the decoder accepts is accepted by the schema.
+- Inliner refusals: a `$ref` with sibling keys, an unknown or external reference, recursion, and nested or non-root definitions are each refused. A property or data value named like a keyword (`$ref`, `$defs`, in `enum` or `const`) is left unchanged.
+- Digest enforcement, per role: the relay accepts the new digest for count and completion (the frozen-case tests run all five roles). Before any connection, it refuses a grant pinning the old `$ref` digest, another role's digest, or a tampered format. After refusal the ledger reopens with the same request totals. Earlier relay tests already refuse a missing `output_config`, an empty pin, a reordered key and another format before any connection.
+- Pins: the five wire digests, the five old digests and the six probe digests are pinned in tests.
+- Mutations, one change at a time with the file restored after each, all caught by the targeted tests: sibling keys dropped silently; recursion not refused; required properties not moved first; wire format keeps `$ref`; limits not enforced; inliner not descending into `anyOf`; property names treated as keywords; relay skipping the format comparison; probe `exact` variant inlined; envelope check one token loose.
+- Not verified: live behaviour of any role except the researcher count; any completion; the compile-time limit. The one-shot replay guard remains a merge blocker and is unchanged here.
+
 Local verification at `7ccd291` (code; later commits change only this document), 2026-12-23:
 
 - `make all`: black, ruff and ty clean. pytest 4051 passed, 1 warning. Coverage total 95% (14879 statements, 595 missed; 5196 branches, 387 partial). The run exits 0.
 - Focused suites at this code: count-probe and phase-two 58 passed.
 - Mutation checks, one change at a time with the file restored after each: all 9 caught by the tests. Changes: ledger gate reverted, reasons off, pin dropped, 401 stop removed, control no longer stopping, spend code lost, unset-reason serializer removed, the 4xx bound widened to 5xx, and the spend-limit stop removed.
 - Live: none. No provider, Keychain or `.env` access, and no `phase_two` run without `--verify-only`.
+
+
+Local verification at `3590fca` (code; later commits change only this document), 2026-12-24:
+
+- `make all` exit 0: black, ruff and ty clean. pytest 4113 passed, 1 warning (LangSmith beta notice). Coverage total 95% (14904 statements, 594 missed; 5210 branches, 386 partial). Coverage also printed "module never imported" and "no data collected" warnings from its subprocess run; they did not fail the run.
+- Focused suites (structured output, count probe, structured acceptance, anthropic adapter, evaluation activation, provider egress, provider SDK): 469 passed before the three type fixes; the three changed suites were rerun after them and passed (209).
+- Mutation checks: 10 changes, one at a time, each caught by its targeted tests, with the file restored after each (listed in the inlined-format section).
+- Live: none. No provider, Keychain or `.env` access, and no `phase_two` run.
