@@ -671,3 +671,11 @@ Local verification at `3590fca` (code; later commits change only this document),
 - Focused suites (structured output, count probe, structured acceptance, anthropic adapter, evaluation activation, provider egress, provider SDK): 469 passed before the three type fixes; the three changed suites were rerun after them and passed (209).
 - Mutation checks: 10 changes, one at a time, each caught by its targeted tests, with the file restored after each (listed in the inlined-format section).
 - Live: none. No provider, Keychain or `.env` access, and no `phase_two` run.
+
+
+Local verification at `8858937` (code at `5df520f`; later commits change only this document), 2026-12-24:
+
+- `make all` exit 0: black, ruff and ty clean. pytest 4114 passed, 1 warning (LangSmith beta notice). Coverage total 95% (14914 statements, 594 missed; 5218 branches, 386 partial).
+- The unwalked-keyword refusal was mutation-checked: with its check disabled, the refusal test fails.
+- Replay of the consumed runs and the per-role review are recorded in the review follow-up section above. The replay used copies only; the real run directories were hashed before and after and are unchanged.
+- Live: none. No provider, Keychain or `.env` access, and no `phase_two` run.
