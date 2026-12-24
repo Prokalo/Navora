@@ -21,11 +21,18 @@ from navora.contracts.execution import ToolStatus
 from navora.contracts.state import ErrorCategory, Role
 from navora.evals import activation
 from navora.evals.prompt_cases import prompt_cases
-from navora.graph.models import NEVER
+from navora.graph.models import (
+    NEVER,
+    LiveInferenceDisabled,
+    ModelTransientFailure,
+    ProviderFailure,
+)
+from navora.ledger.store import Ledger
 from navora.policy import Policy
 from navora.providers import structured
-from navora.providers.anthropic_messages import output_format
+from navora.providers.anthropic_messages import output_format, projection
 from navora.providers.structured import decision_schema
+from navora.sandbox import provider_egress
 from navora.sandbox.provider_egress import format_digest
 from navora.tools import contracts
 from navora.tools.contracts import Actor, Revocation, Revocations
@@ -259,3 +266,122 @@ def test_an_authorized_cached_result_is_not_returned_once_authority_is_missing(
     result = engine.execute(rig.context(actor), call, operation_key="k")
     assert result.status != ToolStatus.COMPLETED and result.output is None
     assert len(spy.calls) == 1
+
+
+ROLE_LIST = list(Role)
+
+
+def bad_pin(role, kind):
+    """A format digest a grant might pin for `role` that the relay never approved."""
+    if kind == "old":  # the un-inlined projection that earlier grants pinned
+        return format_digest({"type": "json_schema", "schema": projection(role)})
+    if kind == "other":  # the next role's format
+        return format_digest(
+            output_format(ROLE_LIST[(ROLE_LIST.index(role) + 1) % len(ROLE_LIST)])
+        )
+    return format_digest({**output_format(role), "description": "tampered"})
+
+
+def role_call(request, role):
+    case = next(case for case in CASES if case.role == role)
+    return request.model_copy(
+        update={"role": role, "context": case.context, "tools": case.tools}
+    )
+
+
+@pytest.mark.parametrize("kind", ["old", "other", "tampered"])
+@pytest.mark.parametrize("role", ROLE_LIST)
+def test_the_relay_refuses_a_grant_pinning_another_format_before_any_connection(
+    planner_ceiling,
+    scoped,  # noqa: F811
+    sandbox,  # noqa: F811
+    monkeypatch,
+    relay_operations,  # noqa: F811
+    role,
+    kind,
+):
+    runtime, policy, approval, request, _ = scoped
+    grant = evaluation.structured_grant(approval, role, format_sha=bad_pin(role, kind))
+    ledger = runtime.ledger
+    ledger.record_evaluation_approval(grant)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    reached = []
+
+    def respond(path, body):
+        reached.append(path)
+        return evaluation.provider_reply(path, body)
+
+    monkeypatch.setattr(
+        provider_egress.http.client, "HTTPSConnection", evaluation.upstream(respond)
+    )
+    adapter = activation.EvaluationAdapter(
+        ledger,
+        policy,
+        grant,
+        api_key=KEY,
+        preflight_evidence=PREFLIGHT,
+        purpose="prompt",
+    )
+    call = role_call(request, role)
+    with pytest.raises(ModelTransientFailure, match="connection failed"):
+        adapter.count_input(call, cancel=NEVER, seconds=20)
+    with pytest.raises(LiveInferenceDisabled):
+        adapter.complete(call, cancel=NEVER, seconds=20)
+    assert reached == []
+    assert [op for op, _ in relay_operations] == ["count"]
+    assert ledger.evaluation_request_totals(grant) == (1, 0)
+    assert Ledger(ledger.path).evaluation_request_totals(grant) == (1, 0)
+
+
+@pytest.mark.parametrize("role", ROLE_LIST)
+def test_a_roles_wire_format_is_counted_up_to_its_approved_input_limit(
+    planner_ceiling, scoped, sandbox, monkeypatch, relay_operations, role  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    grant = evaluation.structured_grant(
+        approval, role, format_sha=format_digest(output_format(role))
+    )
+    runtime.ledger.record_evaluation_approval(grant)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    counted = anthropic_fake.counted
+    limit = grant.max_input_tokens
+    monkeypatch.setattr(anthropic_fake, "counted", lambda: counted(tokens=limit))
+    adapter = activation.EvaluationAdapter(
+        runtime.ledger,
+        policy,
+        grant,
+        api_key=KEY,
+        preflight_evidence=PREFLIGHT,
+        purpose="prompt",
+    )
+    assert (
+        adapter.count_input(role_call(request, role), cancel=NEVER, seconds=20) == limit
+    )
+    assert [op for op, _ in relay_operations] == ["count"]
+
+
+@pytest.mark.parametrize("role", ROLE_LIST)
+def test_a_roles_wire_format_over_its_approved_input_limit_is_refused(
+    planner_ceiling, scoped, sandbox, monkeypatch, relay_operations, role  # noqa: F811
+):
+    runtime, policy, approval, request, _ = scoped
+    grant = evaluation.structured_grant(
+        approval, role, format_sha=format_digest(output_format(role))
+    )
+    runtime.ledger.record_evaluation_approval(grant)
+    monkeypatch.setattr(activation.backend, "probe", lambda: sandbox)
+    counted = anthropic_fake.counted
+    limit = grant.max_input_tokens
+    monkeypatch.setattr(anthropic_fake, "counted", lambda: counted(tokens=limit + 1))
+    adapter = activation.EvaluationAdapter(
+        runtime.ledger,
+        policy,
+        grant,
+        api_key=KEY,
+        preflight_evidence=PREFLIGHT,
+        purpose="prompt",
+    )
+    with pytest.raises(ProviderFailure, match="approved envelope"):
+        adapter.count_input(role_call(request, role), cancel=NEVER, seconds=20)
+    with pytest.raises(LiveInferenceDisabled):
+        adapter.complete(role_call(request, role), cancel=NEVER, seconds=20)

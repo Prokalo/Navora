@@ -14,9 +14,12 @@ from navora.providers import anthropic_messages, structured
 from navora.providers.anthropic_messages import (
     MAX_OPTIONAL,
     MAX_UNIONS,
+    inlined,
     output_format,
+    projection,
     relay_adapter,
 )
+from navora.sandbox.provider_egress import format_digest
 
 BRANCHES = {"TOOLS", "FINAL", "NEEDS_INPUT"}
 TOOLS = {
@@ -163,10 +166,13 @@ def test_cross_field_violations_are_refused():
 @pytest.mark.parametrize("role", list(Role))
 def test_the_projection_keeps_every_branch_and_field(role):
     source = structured.decision_schema(role)
-    projected = output_format(role)["schema"]
+    projected = projection(role)
     assert {node["const"] for node in nodes(projected) if "const" in node} == BRANCHES
     assert shape(projected) == shape(source)
     assert sorted(projected["$defs"]) == sorted(source["$defs"])
+    wire = output_format(role)["schema"]
+    assert {node["const"] for node in nodes(wire) if "const" in node} == BRANCHES
+    assert shape(wire) == shape(source)
 
 
 @pytest.mark.parametrize("role", list(Role))
@@ -180,7 +186,7 @@ def test_the_projection_puts_required_first_and_closes_every_object(role):
 
 def test_a_required_field_is_never_listed_after_an_optional_one():
     # Haiku 4.5 writes in schema order, so a required field after an optional one can be lost.
-    planner = output_format(Role.PLANNER)["schema"]["$defs"]
+    planner = projection(Role.PLANNER)["$defs"]
     names = list(planner["TaskStep"]["properties"])
     assert names.index("success_criteria") < names.index("dependency_ids")
     assert list(planner["PlannerOutput"]["properties"])[:2] == [
@@ -269,3 +275,275 @@ def test_a_judge_cannot_also_be_structured():
         relay_adapter(
             capacity=1, output_reserve=1, relay_fds=(0, 1), judge=True, structured=True
         )
+
+
+# The provider's format is the projection with every reference inlined. The checks below
+# compare it with the projection through a resolver and a validator that share no code with it.
+
+ROLE_DIGESTS = {
+    # Wire digests the relay approves: format_digest(output_format(role)).
+    Role.ORCHESTRATOR: "dac55067e3b4f173ef545b8b412237c50a14915664066a53578c88ef6ec4dd71",
+    Role.RESEARCHER: "170c76d91d9786b004b390461fdc5e6d5d97a9c34aa09b72d46d402fb08b6303",
+    Role.PLANNER: "0d18f79965271c89fb0549e5037117adf12a8d913c9aa53a8dbe65e82055b88b",
+    Role.BUILDER: "8106011372f1e8393a3d787b28b0b7551bb20e800210db184ac1dd4a8685eabe",
+    Role.REVIEWER: "2afce2f7a9109db97eb4fab150154863acd06a71e7f93df475fd0216073008f3",
+}
+OLD_DIGESTS = {
+    # The un-inlined projection that was sent before: the digests the earlier grants pinned.
+    Role.ORCHESTRATOR: "6e692910ee715ea122c096165229ee5338c33eb83cdf22568849130d3dd3db38",
+    Role.RESEARCHER: "233d38fd0aa1fd4ca5a4eeb107c4251568cdd156e5e306212c45a527d0c733d3",
+    Role.PLANNER: "048b4b744dc2307c4dbb95b2a24aa2d4f1b8d4a5f5a3f01d99312e65a4f58168",
+    Role.BUILDER: "e81ec02f3aee4db91070f3f6876223edfa5a341152da9c177e4da9caa1ece4b9",
+    Role.REVIEWER: "0b83a4a17056384386aa5d222ced63902313471044abfd306a8d29a2e6eac353",
+}
+
+
+def old_format(role):
+    return {"type": "json_schema", "schema": projection(role)}
+
+
+def resolved(role):
+    """The projection with each reference replaced by its definition, key order kept. No shared code with inlined()."""
+    schema = projection(role)
+    defs = schema["$defs"]
+
+    def walk(node):
+        if isinstance(node, dict):
+            if "$ref" in node:
+                return walk(defs[node["$ref"].rsplit("/", 1)[1]])
+            return {key: walk(value) for key, value in node.items()}
+        if isinstance(node, list):
+            return [walk(value) for value in node]
+        return node
+
+    return walk({key: value for key, value in schema.items() if key != "$defs"})
+
+
+SCHEMA_KEYS = {
+    "$defs",
+    "$ref",
+    "additionalProperties",
+    "anyOf",
+    "const",
+    "description",
+    "enum",
+    "items",
+    "minItems",
+    "properties",
+    "required",
+    "title",
+    "type",
+}  # every keyword the validator below checks; anything else fails loudly
+
+
+def same(left, right):
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def admits(schema, value, root):
+    """A small JSON Schema validator for the keywords the provider's schemas use. It refuses any other keyword."""
+    unknown = set(schema) - SCHEMA_KEYS
+    assert not unknown, f"the validator does not check {sorted(unknown)}"
+    if "$ref" in schema:
+        assert set(schema) <= {"$ref", "description", "title"}
+        return admits(root["$defs"][schema["$ref"].rsplit("/", 1)[1]], value, root)
+    if "anyOf" in schema and not any(admits(b, value, root) for b in schema["anyOf"]):
+        return False
+    if "type" in schema:
+        kinds = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+        if not any(is_kind(kind, value) for kind in kinds):
+            return False
+    if "const" in schema and not same(value, schema["const"]):
+        return False
+    if "enum" in schema and not any(same(value, option) for option in schema["enum"]):
+        return False
+    if isinstance(value, dict) and "properties" in schema:
+        props = schema["properties"]
+        if any(name not in value for name in schema.get("required", [])):
+            return False
+        assert schema.get("additionalProperties", True) is False
+        if set(value) - set(props):
+            return False
+        return all(
+            admits(props[name], item, root)
+            for name, item in value.items()
+            if name in props
+        )
+    if isinstance(value, list):
+        if len(value) < schema.get("minItems", 0):
+            return False
+        return all(admits(schema.get("items", {}), item, root) for item in value)
+    return True
+
+
+def is_kind(kind, value):
+    return {
+        "string": isinstance(value, str),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "number": isinstance(value, int | float) and not isinstance(value, bool),
+        "boolean": isinstance(value, bool),
+        "null": value is None,
+        "object": isinstance(value, dict),
+        "array": isinstance(value, list),
+    }[kind]
+
+
+REPLACEMENTS = [None, 1, "", "BOGUS", [], {}, True]
+
+
+def variants(node):
+    """Every single edit of a decision: a value replaced, a key dropped or added, a list emptied or cut."""
+    yield from REPLACEMENTS
+    if isinstance(node, dict):
+        yield node | {"zz_extra": 1}
+        for key, child in node.items():
+            yield {k: v for k, v in node.items() if k != key}
+            for option in variants(child):
+                yield node | {key: option}
+    elif isinstance(node, list):
+        yield from (node[1:], node[:-1]) if node else ()
+        for index, child in enumerate(node):
+            for option in variants(child):
+                yield node[:index] + [option] + node[index + 1 :]
+
+
+def corpus(role):
+    seen = {}
+    for decision in branches(role).values():
+        for variant in [decision, *variants(decision)]:
+            seen.setdefault(json.dumps(variant, sort_keys=True), variant)
+    return list(seen.values())
+
+
+def canonical_accepts(role, value):
+    try:
+        structured.decode(role, json.dumps(value))
+    except InvalidDecision:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_the_wire_format_is_the_projection_with_references_resolved(role):
+    assert output_format(role)["schema"] == resolved(role)
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_the_wire_format_serializes_in_the_projection_order(role):
+    assert json.dumps(output_format(role)["schema"]) == json.dumps(resolved(role))
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_no_reference_or_definition_is_sent(role):
+    keys = {
+        key
+        for node in nodes(output_format(role))
+        if isinstance(node, dict)
+        for key in node
+    }
+    assert not keys & {"$ref", "$defs", "definitions"}
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_the_wire_format_accepts_and_refuses_the_same_decisions(role):
+    old, new = projection(role), output_format(role)["schema"]
+    cases = corpus(role)
+    old_verdicts = [admits(old, case, old) for case in cases]
+    new_verdicts = [admits(new, case, {}) for case in cases]
+    assert old_verdicts == new_verdicts
+    assert any(new_verdicts) and not all(new_verdicts)  # both verdicts are exercised
+    for case, verdict in zip(cases, new_verdicts, strict=True):
+        if canonical_accepts(role, case):
+            assert (
+                verdict
+            ), case  # the provider never refuses a decision the decoder accepts
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_the_wire_format_digest_is_pinned_per_role(role):
+    assert format_digest(output_format(role)) == ROLE_DIGESTS[role]
+    assert format_digest(old_format(role)) == OLD_DIGESTS[role]
+    assert ROLE_DIGESTS[role] != OLD_DIGESTS[role]
+
+
+def test_the_researcher_format_is_the_digest_the_provider_accepted():
+    assert format_digest(output_format(Role.RESEARCHER)) == (
+        "170c76d91d9786b004b390461fdc5e6d5d97a9c34aa09b72d46d402fb08b6303"
+    )
+
+
+def test_a_limit_is_enforced_on_the_inlined_format(monkeypatch):
+    monkeypatch.setattr(anthropic_messages, "MAX_OPTIONAL", 0)
+    with pytest.raises(ProviderFailure, match="cannot be enforced"):
+        output_format(Role.PLANNER)
+    monkeypatch.setattr(anthropic_messages, "MAX_OPTIONAL", MAX_OPTIONAL)
+    monkeypatch.setattr(anthropic_messages, "MAX_UNIONS", 0)
+    with pytest.raises(ProviderFailure, match="cannot be enforced"):
+        output_format(Role.REVIEWER)
+
+
+def test_the_inliner_inlines_a_reference_and_removes_the_definitions():
+    schema = {
+        "type": "object",
+        "properties": {"a": {"$ref": "#/$defs/A"}},
+        "required": ["a"],
+        "additionalProperties": False,
+        "$defs": {"A": {"type": "string"}},
+    }
+    assert inlined(schema) == {
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "required": ["a"],
+        "additionalProperties": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        # a reference with sibling keys would drop them silently
+        {"$defs": {"A": {}}, "properties": {"a": {"$ref": "#/$defs/A", "title": "t"}}},
+        {"$defs": {"A": {}}, "properties": {"a": {"$ref": "#/$defs/A", "$defs": {}}}},
+        # a reference that is not this schema's own definition
+        {"properties": {"a": {"$ref": "https://example.test/schema.json"}}},
+        {"$defs": {"A": {}}, "properties": {"a": {"$ref": "#/$defs/Missing"}}},
+        {"$defs": {"A": {}}, "properties": {"a": {"$ref": "#/definitions/A"}}},
+        # recursion
+        {
+            "$defs": {
+                "A": {"type": "object", "properties": {"a": {"$ref": "#/$defs/A"}}}
+            },
+            "properties": {"a": {"$ref": "#/$defs/A"}},
+        },
+        # definitions nested below the root
+        {"properties": {"a": {"$defs": {}, "type": "string"}}},
+        {"properties": {"a": {"definitions": {}, "type": "string"}}},
+    ],
+)
+def test_the_inliner_refuses_what_it_cannot_inline_exactly(schema):
+    with pytest.raises(ValueError):
+        inlined(schema)
+
+
+def test_names_and_data_that_look_like_keywords_are_left_alone():
+    schema = {
+        "type": "object",
+        "properties": {
+            "$ref": {"type": "string", "enum": ["#/$defs/A"]},
+            "$defs": {"type": "integer", "default": 3},
+        },
+        "required": ["$ref"],
+        "additionalProperties": False,
+        "$defs": {"A": {"type": "string"}},
+    }
+    assert inlined(schema) == {
+        "type": "object",
+        "properties": {
+            "$ref": {"type": "string", "enum": ["#/$defs/A"]},
+            "$defs": {"type": "integer", "default": 3},
+        },
+        "required": ["$ref"],
+        "additionalProperties": False,
+    }
+    data = {"enum": [{"$ref": "#/$defs/Nope"}], "const": {"$defs": {}}}
+    assert inlined(data | {"$defs": {}}) == data

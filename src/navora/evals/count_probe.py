@@ -23,7 +23,8 @@ from navora.providers.anthropic_messages import (
     JSONOutputFormatParam,
     OutputConfigParam,
     RelayTransport,
-    output_format,
+    inlined,
+    projection,
 )
 from navora.sandbox.provider_egress import format_digest
 
@@ -58,24 +59,6 @@ def _typed_literals(node: object) -> None:
             _typed_literals(value)
 
 
-def _inlined(node: object, defs: dict, stack: tuple[str, ...] = ()) -> object:
-    """The schema with every `$ref` to `$defs` replaced by its definition, and `$defs` removed."""
-    if isinstance(node, list):
-        return [_inlined(item, defs, stack) for item in node]
-    if not isinstance(node, dict):
-        return node
-    if "$ref" in node:
-        name = node["$ref"].removeprefix("#/$defs/")
-        if name in stack:
-            raise ValueError("A recursive reference cannot be inlined")
-        return _inlined(defs[name], defs, (*stack, name))
-    return {
-        key: _inlined(value, defs, stack)
-        for key, value in node.items()
-        if key != "$defs"
-    }
-
-
 def _reachable(root: dict, defs: dict) -> dict:
     """The root with only the `$defs` its references reach, directly or through one another."""
     used: dict = {}
@@ -100,21 +83,25 @@ def variant_format(name: str) -> JSONOutputFormatParam | None:
         return None
     if name == "trivial":
         return deepcopy(TRIVIAL)
-    exact = output_format(Role.RESEARCHER, MODEL)
+    # The historical projection, with $ref kept: the digests pinned by the consumed grant depend on it.
+    exact = cast(
+        JSONOutputFormatParam,
+        {"type": "json_schema", "schema": projection(Role.RESEARCHER, MODEL)},
+    )
     if name == "exact":
         return exact
     schema = cast(dict, deepcopy(exact["schema"]))
     if name == "explicit_type":
         _typed_literals(schema)
     elif name == "inline_refs":
-        schema = _inlined(schema, schema["$defs"])
+        schema = inlined(schema)
     elif (
         name == "single_branch"
     ):  # the FINAL branch alone, with only the definitions it reaches
         schema = _reachable(schema["$defs"]["ResearcherDecision"], schema["$defs"])
     else:
         raise ValueError(f"Unknown probe variant: {name}")
-    return cast(JSONOutputFormatParam, {"type": "json_schema", "schema": schema})
+    return {"type": "json_schema", "schema": schema}
 
 
 def variant_digests() -> dict[str, str | None]:

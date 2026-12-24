@@ -413,7 +413,14 @@ def test_the_variants_are_pinned_distinct_and_the_exact_one_is_the_consumed_form
         "single_branch",
     )
     digests = variant_digests()
-    assert digests["control"] is None and digests["exact"] == EXACT_DIGEST
+    assert digests == {
+        "control": None,
+        "trivial": "b667b0fcfbd94740f85fde3e491d524dbc0875cbe4cbdbc7a063e8811468105f",
+        "exact": EXACT_DIGEST,
+        "explicit_type": "f7fe00e11d2fd669fe8cf8bd95546f91b3c173256e65ada9f70d3f05b4c83a22",
+        "inline_refs": "170c76d91d9786b004b390461fdc5e6d5d97a9c34aa09b72d46d402fb08b6303",
+        "single_branch": "1e32857a81bfd4157494b5e4efc8e8a2cc1be1ae2a04846458f3d5620f523157",
+    }
     assert len({value for value in digests.values() if value}) == 5
 
 

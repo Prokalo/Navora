@@ -7,6 +7,7 @@ which only SPEC-003.6 does.
 """
 
 import base64
+import copy
 import json
 import math
 import os
@@ -179,20 +180,30 @@ def split(messages: list[dict[str, str]]) -> tuple[str, list[MessageParam]]:
     return system, turns or [NO_DATA_TURN]
 
 
-def _nodes(node: object):
-    """Every schema object under `node`, depth first."""
-    if isinstance(node, dict):
+REFERENCE = "#/$defs/"
+SCHEMA_LISTS = ("allOf", "anyOf", "oneOf", "prefixItems")  # each holds schemas
+SCHEMA_ONE = ("additionalProperties", "items", "not")  # a schema, or a list of them
+SCHEMA_MAPS = ("$defs", "properties")  # names mapped to schemas: a name is data
+
+
+def _schemas(node: object):
+    """Every schema under `node`. Only schema positions are read: a name in `properties` or `$defs` is data, and so is any enum, const or default value."""
+    if isinstance(node, list):
+        for item in node:
+            yield from _schemas(item)
+    elif isinstance(node, dict):
         yield node
-        for value in node.values():
-            yield from _nodes(value)
-    elif isinstance(node, list):
-        for value in node:
-            yield from _nodes(value)
+        for key, value in node.items():
+            if key in SCHEMA_MAPS and isinstance(value, dict):
+                for schema in value.values():
+                    yield from _schemas(schema)
+            elif key in SCHEMA_LISTS or key in SCHEMA_ONE:
+                yield from _schemas(value)
 
 
 def _required_first(node: object) -> None:
     """Haiku 4.5 writes properties in schema order and cannot go back, so required ones come first."""
-    for schema in _nodes(node):
+    for schema in _schemas(node):
         if isinstance(schema.get("properties"), dict):
             required = set(schema.get("required", ()))
             schema["properties"] = dict(
@@ -201,6 +212,52 @@ def _required_first(node: object) -> None:
                     key=lambda item: item[0] not in required,
                 )
             )
+
+
+def _inline(node: object, defs: dict, stack: tuple[str, ...]) -> object:
+    if isinstance(node, list):
+        return [_inline(item, defs, stack) for item in node]
+    if not isinstance(node, dict):
+        return copy.deepcopy(node)
+    if "$ref" in node:
+        ref = node["$ref"]
+        if len(node) != 1:
+            raise ValueError("A $ref with sibling keywords cannot be inlined")
+        name = ref.removeprefix(REFERENCE) if isinstance(ref, str) else ""
+        if (
+            not isinstance(ref, str)
+            or not ref.startswith(REFERENCE)
+            or name not in defs
+        ):
+            raise ValueError(
+                "Only references to this schema's own $defs can be inlined"
+            )
+        if name in stack:
+            raise ValueError("A recursive reference cannot be inlined")
+        return _inline(defs[name], defs, (*stack, name))
+    if "$defs" in node or "definitions" in node:
+        raise ValueError("Nested definitions cannot be inlined")
+    return {
+        key: (
+            {name: _inline(schema, defs, stack) for name, schema in value.items()}
+            if key == "properties" and isinstance(value, dict)
+            else (
+                _inline(value, defs, stack)
+                if key in SCHEMA_LISTS or key in SCHEMA_ONE
+                else copy.deepcopy(value)
+            )
+        )
+        for key, value in node.items()
+    }
+
+
+def inlined(schema: dict) -> dict:
+    """The schema with every `$ref` replaced by its definition and `$defs` removed. Refuses what it cannot inline exactly."""
+    defs = schema.get("$defs", {})
+    inlined_schema = _inline(
+        {key: value for key, value in schema.items() if key != "$defs"}, defs, ()
+    )
+    return cast(dict, inlined_schema)
 
 
 def _shape(node: object) -> object:
@@ -222,8 +279,8 @@ def _shape(node: object) -> object:
     }
 
 
-def output_format(role: Role, model: str = EVALUATION_MODEL) -> JSONOutputFormatParam:
-    """The `output_config.format` object sent on the wire, or a refusal this model cannot enforce."""
+def projection(role: Role, model: str = EVALUATION_MODEL) -> dict:
+    """The SDK's schema for `role` with `$ref` and `$defs` kept, required properties first. Refused unless the SDK kept every branch, field and literal."""
     if model != EVALUATION_MODEL or role not in ROLE_SCHEMAS:
         raise ProviderFailure(
             "Structured output is not approved for this model or role", unbilled=True
@@ -231,17 +288,29 @@ def output_format(role: Role, model: str = EVALUATION_MODEL) -> JSONOutputFormat
     source = structured.decision_schema(role)
     schema = anthropic.transform_schema(source)
     _required_first(schema)
-    objects = [node for node in _nodes(schema) if "properties" in node]
+    if _shape(source) != _shape(schema) or any(
+        node.get("additionalProperties") is not False
+        for node in _schemas(schema)
+        if "properties" in node
+    ):
+        raise ProviderFailure(
+            "The structured output schema cannot be enforced", unbilled=True
+        )
+    return schema
+
+
+def output_format(role: Role, model: str = EVALUATION_MODEL) -> JSONOutputFormatParam:
+    """The `output_config.format` sent on the wire: every `$ref` inlined, so the provider resolves nothing. Limits are counted after inlining, since it repeats definitions."""
+    schema = inlined(projection(role, model))
+    objects = [node for node in _schemas(schema) if "properties" in node]
     optional = sum(
         len(node["properties"]) - len(node.get("required", [])) for node in objects
     )
-    unions = sum("anyOf" in node for node in _nodes(schema))
-    if (
-        _shape(source) != _shape(schema)
-        or any(node.get("additionalProperties") is not False for node in objects)
-        or optional > MAX_OPTIONAL
-        or unions > MAX_UNIONS
-    ):
+    unions = sum(
+        "anyOf" in node or isinstance(node.get("type"), list)
+        for node in _schemas(schema)
+    )
+    if optional > MAX_OPTIONAL or unions > MAX_UNIONS:
         raise ProviderFailure(
             "The structured output schema cannot be enforced", unbilled=True
         )
