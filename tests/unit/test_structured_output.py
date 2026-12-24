@@ -515,6 +515,8 @@ def test_the_inliner_inlines_a_reference_and_removes_the_definitions():
             },
             "properties": {"a": {"$ref": "#/$defs/A"}},
         },
+        # a keyword the inliner does not walk would keep the reference dangling
+        {"$defs": {"A": {}}, "properties": {"a": {"contains": {"$ref": "#/$defs/A"}}}},
         # definitions nested below the root
         {"properties": {"a": {"$defs": {}, "type": "string"}}},
         {"properties": {"a": {"definitions": {}, "type": "string"}}},

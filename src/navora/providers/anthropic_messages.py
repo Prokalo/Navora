@@ -183,6 +183,7 @@ def split(messages: list[dict[str, str]]) -> tuple[str, list[MessageParam]]:
 REFERENCE = "#/$defs/"
 SCHEMA_LISTS = ("allOf", "anyOf", "oneOf", "prefixItems")  # each holds schemas
 SCHEMA_ONE = ("additionalProperties", "items", "not")  # a schema, or a list of them
+DATA_KEYWORDS = ("const", "default", "enum", "examples")  # values, never schemas
 SCHEMA_MAPS = ("$defs", "properties")  # names mapped to schemas: a name is data
 
 
@@ -214,6 +215,14 @@ def _required_first(node: object) -> None:
             )
 
 
+def _has_ref(node: object) -> bool:
+    if isinstance(node, dict):
+        return "$ref" in node or any(_has_ref(value) for value in node.values())
+    if isinstance(node, list):
+        return any(_has_ref(item) for item in node)
+    return False
+
+
 def _inline(node: object, defs: dict, stack: tuple[str, ...]) -> object:
     if isinstance(node, list):
         return [_inline(item, defs, stack) for item in node]
@@ -237,6 +246,17 @@ def _inline(node: object, defs: dict, stack: tuple[str, ...]) -> object:
         return _inline(defs[name], defs, (*stack, name))
     if "$defs" in node or "definitions" in node:
         raise ValueError("Nested definitions cannot be inlined")
+    for (
+        key,
+        value,
+    ) in node.items():  # a keyword that is not walked would keep its $ref dangling
+        if key not in (
+            *SCHEMA_LISTS,
+            *SCHEMA_ONE,
+            "properties",
+            *DATA_KEYWORDS,
+        ) and _has_ref(value):
+            raise ValueError(f"A $ref under {key!r} cannot be inlined")
     return {
         key: (
             {name: _inline(schema, defs, stack) for name, schema in value.items()}
