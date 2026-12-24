@@ -578,9 +578,9 @@ Status of the gates:
 - Cause: unproven. Neither the output format nor a spend limit is established. The docs document HTTP 400 `invalid_request_error` for a spend limit the customer sets, and HTTP 429 with `enforced_spend_limit_reached` for the tier cap. The recorded diagnostic holds only the status and error type, so this run does not separate the causes. Provider billing reconciliation (AC10) is pending. The count-only format diagnostic described below is built and tested offline; it is not approved or run.
 - AC08 through AC12 keep their statuses. G5 stays FAILED.
 
-#### Count-only format probe (offline; no manifest yet)
+#### Count-only format probe (manifest ran once; grant consumed)
 
-`python -m navora.evals.phase_two --structured-count-probe --verify-only` verifies the reviewed manifest in `specs/003-provider-integration/live-evaluation-candidate/structured-count-probe/` with no credential and no provider call. A live run needs a new manifest pinned to its commit, a separate owner approval of its SHA-256, the scoped Keychain entry and a one-shot run directory. Neither the candidate manifest nor its approval exists yet.
+`python -m navora.evals.phase_two --structured-count-probe --verify-only` verifies the reviewed manifest in `specs/003-provider-integration/live-evaluation-candidate/structured-count-probe/` with no credential and no provider call. A live run needs a new manifest pinned to its commit, a separate owner approval of its SHA-256, the scoped Keychain entry and a one-shot run directory. The reviewed manifest was approved and ran once on 2026-12-24; its grant is consumed (see the live result below).
 
 The mode sends only `count_tokens` requests for the frozen ResearcherToolOriented prompt, one per variant, in this order:
 
@@ -611,6 +611,20 @@ Reading the pattern (one count per variant, no spend):
 - A `schema_too_complex` reason: the internal compilation limit, not a shape rule.
 
 No pattern changes the production format or the decoder. Any result needs a separate owner review, and any later live run needs a new manifest and approval.
+
+#### Live count probe result (2026-12-24)
+
+- Manifest `b7e5d3e094126b97d0594c452065cb6b2ee837db680088c4823a611edd0fc47f` at commit `0586cf7`, approval `748bf270-7879-43af-9c76-05fc3267eb46`, run from 03:53:50 to 03:54:01 UTC. Exit 0, `probe_completed` true, `local_checks_passed` false, six counts, zero completions. Evidence: `specs/003-provider-integration/live-evaluation-candidate/structured-count-probe/run-748bf270-7879-43af-9c76-05fc3267eb46/evidence.json`, read only. The grant is consumed and was not retried.
+- Per variant: `control` accepted (757 input tokens); `trivial` accepted (898); `exact` rejected (HTTP 400 `invalid_request_error`, reason `unrecognized`); `explicit_type` rejected (same); `inline_refs` accepted (2055); `single_branch` accepted (1648).
+- What it supports: the key, prompt and spend limit were not the cause in this run. Adding `type` to the literals is not sufficient to explain the refusal. Removing every `$ref` was sufficient for the count to be accepted.
+- Leading candidate, not isolated: the root `anyOf` whose branches are bare `$ref`s. `single_branch` removes the root union, but it keeps nested `$ref`s and drops the other branch definitions, so it does not separate the two causes.
+- Count acceptance does not prove that a completion works, because counting does not compile the schema. Only the researcher format has been tested live. No completion and no other role has run.
+- Still open: the cause of the earlier refusal, provider billing reconciliation (AC10), and G5 (FAILED). AC08 through AC12 keep their statuses.
+
+#### Merge blocker: one-shot replay guard
+
+- The one-shot guard is only the existence of the git-ignored `run-<approval_id>` directory in a mode's directory (`phase_two.py`). The grant's ledger lives inside it. Deleting that directory, or running from another checkout, lets the same approved manifest run again. For a mode that allows completions, that is a repeat spend path.
+- Documented here and not fixed. It needs an owner decision before any merge. The one-shot check and the order that creates the directory before the record predate this work.
 
 Local verification at `7ccd291` (code; later commits change only this document), 2026-12-23:
 
