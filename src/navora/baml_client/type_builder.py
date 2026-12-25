@@ -20,7 +20,7 @@ from .globals import DO_NOT_USE_DIRECTLY_UNLESS_YOU_KNOW_WHAT_YOURE_DOING_RUNTIM
 class TypeBuilder(type_builder.TypeBuilder):
     def __init__(self):
         super().__init__(classes=set(
-          ["BuilderDecision","BuilderFinal","ChildProposal","ContextTurn","Critique","Finding","Hypothesis","OrchestratorDecision","OrchestratorFinal","PlanDependency","PlanStep","PlannerDecision","PlannerFinal","ResearcherDecision","ResearcherFinal","ReviewerDecision","ReviewerFinal","ToolRequest",]
+          ["BuilderDecision","BuilderFinal","ChildProposal","ContextTurn","Critique","Finding","Hypothesis","OrchestratorDecision","OrchestratorFinal","PlanDependency","PlanStep","PlannerDecision","PlannerFinal","QuestionDecision","ResearcherDecision","ResearcherFinal","ReviewerDecision","ReviewerFinal","ToolDecision","ToolRequest",]
         ), enums=set(
           []
         ), runtime=DO_NOT_USE_DIRECTLY_UNLESS_YOU_KNOW_WHAT_YOURE_DOING_RUNTIME)
@@ -31,7 +31,7 @@ class TypeBuilder(type_builder.TypeBuilder):
 
 
     # #########################################################################
-    # Generated classes 18
+    # Generated classes 20
     # #########################################################################
 
     @property
@@ -87,6 +87,10 @@ class TypeBuilder(type_builder.TypeBuilder):
         return PlannerFinalViewer(self)
 
     @property
+    def QuestionDecision(self) -> "QuestionDecisionViewer":
+        return QuestionDecisionViewer(self)
+
+    @property
     def ResearcherDecision(self) -> "ResearcherDecisionViewer":
         return ResearcherDecisionViewer(self)
 
@@ -103,6 +107,10 @@ class TypeBuilder(type_builder.TypeBuilder):
         return ReviewerFinalViewer(self)
 
     @property
+    def ToolDecision(self) -> "ToolDecisionViewer":
+        return ToolDecisionViewer(self)
+
+    @property
     def ToolRequest(self) -> "ToolRequestViewer":
         return ToolRequestViewer(self)
 
@@ -114,14 +122,14 @@ class TypeBuilder(type_builder.TypeBuilder):
 
 
 # #########################################################################
-# Generated classes 18
+# Generated classes 20
 # #########################################################################
 
 class BuilderDecisionAst:
     def __init__(self, tb: type_builder.TypeBuilder):
         _tb = tb._tb # type: ignore (we know how to use this private attribute)
         self._bldr = _tb.class_("BuilderDecision")
-        self._properties: typing.Set[str] = set([  "tool_calls",  "final",  "needs_input",  ])
+        self._properties: typing.Set[str] = set([  "kind",  "final",  ])
         self._props = BuilderDecisionProperties(self._bldr, self._properties)
 
     def type(self) -> baml_py.FieldType:
@@ -150,16 +158,12 @@ class BuilderDecisionProperties:
     
     
     @property
-    def tool_calls(self) -> type_builder.ClassPropertyViewer:
-        return type_builder.ClassPropertyViewer(self.__bldr.property("tool_calls"))
+    def kind(self) -> type_builder.ClassPropertyViewer:
+        return type_builder.ClassPropertyViewer(self.__bldr.property("kind"))
     
     @property
     def final(self) -> type_builder.ClassPropertyViewer:
         return type_builder.ClassPropertyViewer(self.__bldr.property("final"))
-    
-    @property
-    def needs_input(self) -> type_builder.ClassPropertyViewer:
-        return type_builder.ClassPropertyViewer(self.__bldr.property("needs_input"))
     
     
 
@@ -470,7 +474,7 @@ class OrchestratorDecisionAst:
     def __init__(self, tb: type_builder.TypeBuilder):
         _tb = tb._tb # type: ignore (we know how to use this private attribute)
         self._bldr = _tb.class_("OrchestratorDecision")
-        self._properties: typing.Set[str] = set([  "tool_calls",  "final",  "needs_input",  ])
+        self._properties: typing.Set[str] = set([  "kind",  "final",  ])
         self._props = OrchestratorDecisionProperties(self._bldr, self._properties)
 
     def type(self) -> baml_py.FieldType:
@@ -499,16 +503,12 @@ class OrchestratorDecisionProperties:
     
     
     @property
-    def tool_calls(self) -> type_builder.ClassPropertyViewer:
-        return type_builder.ClassPropertyViewer(self.__bldr.property("tool_calls"))
+    def kind(self) -> type_builder.ClassPropertyViewer:
+        return type_builder.ClassPropertyViewer(self.__bldr.property("kind"))
     
     @property
     def final(self) -> type_builder.ClassPropertyViewer:
         return type_builder.ClassPropertyViewer(self.__bldr.property("final"))
-    
-    @property
-    def needs_input(self) -> type_builder.ClassPropertyViewer:
-        return type_builder.ClassPropertyViewer(self.__bldr.property("needs_input"))
     
     
 
@@ -674,7 +674,7 @@ class PlannerDecisionAst:
     def __init__(self, tb: type_builder.TypeBuilder):
         _tb = tb._tb # type: ignore (we know how to use this private attribute)
         self._bldr = _tb.class_("PlannerDecision")
-        self._properties: typing.Set[str] = set([  "tool_calls",  "final",  "needs_input",  ])
+        self._properties: typing.Set[str] = set([  "kind",  "final",  ])
         self._props = PlannerDecisionProperties(self._bldr, self._properties)
 
     def type(self) -> baml_py.FieldType:
@@ -703,16 +703,12 @@ class PlannerDecisionProperties:
     
     
     @property
-    def tool_calls(self) -> type_builder.ClassPropertyViewer:
-        return type_builder.ClassPropertyViewer(self.__bldr.property("tool_calls"))
+    def kind(self) -> type_builder.ClassPropertyViewer:
+        return type_builder.ClassPropertyViewer(self.__bldr.property("kind"))
     
     @property
     def final(self) -> type_builder.ClassPropertyViewer:
         return type_builder.ClassPropertyViewer(self.__bldr.property("final"))
-    
-    @property
-    def needs_input(self) -> type_builder.ClassPropertyViewer:
-        return type_builder.ClassPropertyViewer(self.__bldr.property("needs_input"))
     
     
 
@@ -768,11 +764,54 @@ class PlannerFinalProperties:
     
 
 
+class QuestionDecisionAst:
+    def __init__(self, tb: type_builder.TypeBuilder):
+        _tb = tb._tb # type: ignore (we know how to use this private attribute)
+        self._bldr = _tb.class_("QuestionDecision")
+        self._properties: typing.Set[str] = set([  "kind",  "needs_input",  ])
+        self._props = QuestionDecisionProperties(self._bldr, self._properties)
+
+    def type(self) -> baml_py.FieldType:
+        return self._bldr.field()
+
+    @property
+    def props(self) -> "QuestionDecisionProperties":
+        return self._props
+
+
+class QuestionDecisionViewer(QuestionDecisionAst):
+    def __init__(self, tb: type_builder.TypeBuilder):
+        super().__init__(tb)
+
+    
+    def list_properties(self) -> typing.List[typing.Tuple[str, type_builder.ClassPropertyViewer]]:
+        return [(name, type_builder.ClassPropertyViewer(self._bldr.property(name))) for name in self._properties]
+    
+
+
+class QuestionDecisionProperties:
+    def __init__(self, bldr: baml_py.ClassBuilder, properties: typing.Set[str]):
+        self.__bldr = bldr
+        self.__properties = properties # type: ignore (we know how to use this private attribute) # noqa: F821
+
+    
+    
+    @property
+    def kind(self) -> type_builder.ClassPropertyViewer:
+        return type_builder.ClassPropertyViewer(self.__bldr.property("kind"))
+    
+    @property
+    def needs_input(self) -> type_builder.ClassPropertyViewer:
+        return type_builder.ClassPropertyViewer(self.__bldr.property("needs_input"))
+    
+    
+
+
 class ResearcherDecisionAst:
     def __init__(self, tb: type_builder.TypeBuilder):
         _tb = tb._tb # type: ignore (we know how to use this private attribute)
         self._bldr = _tb.class_("ResearcherDecision")
-        self._properties: typing.Set[str] = set([  "tool_calls",  "final",  "needs_input",  ])
+        self._properties: typing.Set[str] = set([  "kind",  "final",  ])
         self._props = ResearcherDecisionProperties(self._bldr, self._properties)
 
     def type(self) -> baml_py.FieldType:
@@ -801,16 +840,12 @@ class ResearcherDecisionProperties:
     
     
     @property
-    def tool_calls(self) -> type_builder.ClassPropertyViewer:
-        return type_builder.ClassPropertyViewer(self.__bldr.property("tool_calls"))
+    def kind(self) -> type_builder.ClassPropertyViewer:
+        return type_builder.ClassPropertyViewer(self.__bldr.property("kind"))
     
     @property
     def final(self) -> type_builder.ClassPropertyViewer:
         return type_builder.ClassPropertyViewer(self.__bldr.property("final"))
-    
-    @property
-    def needs_input(self) -> type_builder.ClassPropertyViewer:
-        return type_builder.ClassPropertyViewer(self.__bldr.property("needs_input"))
     
     
 
@@ -870,7 +905,7 @@ class ReviewerDecisionAst:
     def __init__(self, tb: type_builder.TypeBuilder):
         _tb = tb._tb # type: ignore (we know how to use this private attribute)
         self._bldr = _tb.class_("ReviewerDecision")
-        self._properties: typing.Set[str] = set([  "tool_calls",  "final",  "needs_input",  ])
+        self._properties: typing.Set[str] = set([  "kind",  "final",  ])
         self._props = ReviewerDecisionProperties(self._bldr, self._properties)
 
     def type(self) -> baml_py.FieldType:
@@ -899,16 +934,12 @@ class ReviewerDecisionProperties:
     
     
     @property
-    def tool_calls(self) -> type_builder.ClassPropertyViewer:
-        return type_builder.ClassPropertyViewer(self.__bldr.property("tool_calls"))
+    def kind(self) -> type_builder.ClassPropertyViewer:
+        return type_builder.ClassPropertyViewer(self.__bldr.property("kind"))
     
     @property
     def final(self) -> type_builder.ClassPropertyViewer:
         return type_builder.ClassPropertyViewer(self.__bldr.property("final"))
-    
-    @property
-    def needs_input(self) -> type_builder.ClassPropertyViewer:
-        return type_builder.ClassPropertyViewer(self.__bldr.property("needs_input"))
     
     
 
@@ -952,6 +983,49 @@ class ReviewerFinalProperties:
     @property
     def critique(self) -> type_builder.ClassPropertyViewer:
         return type_builder.ClassPropertyViewer(self.__bldr.property("critique"))
+    
+    
+
+
+class ToolDecisionAst:
+    def __init__(self, tb: type_builder.TypeBuilder):
+        _tb = tb._tb # type: ignore (we know how to use this private attribute)
+        self._bldr = _tb.class_("ToolDecision")
+        self._properties: typing.Set[str] = set([  "kind",  "tool_calls",  ])
+        self._props = ToolDecisionProperties(self._bldr, self._properties)
+
+    def type(self) -> baml_py.FieldType:
+        return self._bldr.field()
+
+    @property
+    def props(self) -> "ToolDecisionProperties":
+        return self._props
+
+
+class ToolDecisionViewer(ToolDecisionAst):
+    def __init__(self, tb: type_builder.TypeBuilder):
+        super().__init__(tb)
+
+    
+    def list_properties(self) -> typing.List[typing.Tuple[str, type_builder.ClassPropertyViewer]]:
+        return [(name, type_builder.ClassPropertyViewer(self._bldr.property(name))) for name in self._properties]
+    
+
+
+class ToolDecisionProperties:
+    def __init__(self, bldr: baml_py.ClassBuilder, properties: typing.Set[str]):
+        self.__bldr = bldr
+        self.__properties = properties # type: ignore (we know how to use this private attribute) # noqa: F821
+
+    
+    
+    @property
+    def kind(self) -> type_builder.ClassPropertyViewer:
+        return type_builder.ClassPropertyViewer(self.__bldr.property("kind"))
+    
+    @property
+    def tool_calls(self) -> type_builder.ClassPropertyViewer:
+        return type_builder.ClassPropertyViewer(self.__bldr.property("tool_calls"))
     
     
 

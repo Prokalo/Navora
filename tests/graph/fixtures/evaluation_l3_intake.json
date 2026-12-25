@@ -1,0 +1,17 @@
+{
+  "spec_name": "synthetic-catalog",
+  "objective": "Build a synthetic catalog with a storage module, an API that depends on storage, and a display module that depends on the API. Keep the interface test and recover once from a fixture-provided integration failure.",
+  "requirements": [
+    {
+      "key": "R1",
+      "text": "Deliver the dependent storage, API and display modules and coordinate integration recovery. Treat storage, API, and display as separate child specifications with their own acceptance checks. Integrate in dependency order. When the interface test fails after integration, identify the responsible upstream child, rework only the affected scope, and verify the complete catalog again.\n\nPlan exactly three child specifications. Set both the key and spec_name to db for storage (L1, no dependencies), api for the API (L1, depends on db), and ui for display (L2, depends on api). The parent handles integration failure and recovery using the runner's evidence; keep that work in the parent plan."
+    }
+  ],
+  "acceptance_criteria": [
+    {
+      "key": "A1",
+      "text": "The simulated catalog passes its interface and acceptance tests after the scripted integration recovery.",
+      "requirement_keys": ["R1"]
+    }
+  ]
+}

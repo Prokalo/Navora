@@ -23,13 +23,12 @@ class StreamState(BaseModel, typing.Generic[StreamStateValueT]):
     value: StreamStateValueT
     state: typing_extensions.Literal["Pending", "Incomplete", "Complete"]
 # #########################################################################
-# Generated classes (18)
+# Generated classes (20)
 # #########################################################################
 
 class BuilderDecision(BaseModel):
-    tool_calls: typing.List["ToolRequest"]
+    kind: typing.Optional[typing_extensions.Literal['FINAL']] = None
     final: typing.Optional["BuilderFinal"] = None
-    needs_input: typing.Optional[str] = None
 
 class BuilderFinal(BaseModel):
     artifacts: typing.List[str]
@@ -67,13 +66,12 @@ class Hypothesis(BaseModel):
     evidence_refs: typing.List[str]
 
 class OrchestratorDecision(BaseModel):
-    tool_calls: typing.List["ToolRequest"]
+    kind: typing.Optional[typing_extensions.Literal['FINAL']] = None
     final: typing.Optional["OrchestratorFinal"] = None
-    needs_input: typing.Optional[str] = None
 
 class OrchestratorFinal(BaseModel):
-    complexity_level: typing.Optional[typing.Union[typing_extensions.Literal['L1'], typing_extensions.Literal['L2'], typing_extensions.Literal['L3']]] = None
-    complexity_score: typing.Optional[float] = Field(default=None, description='0 to 100')
+    complexity_level: typing.Optional[typing.Union[typing_extensions.Literal['L1'], typing_extensions.Literal['L2'], typing_extensions.Literal['L3']]] = Field(default=None, description='Match the complexity score: L1 for 0 <= score < 50, L2 for 50 <= score < 75, L3 for 75 <= score <= 100.')
+    complexity_score: typing.Optional[float] = Field(default=None, description='Score from 0 to 100. Use the matching complexity level without rounding.')
     risk_assessment: typing.Optional[str] = None
     execution_strategy: typing.Optional[str] = None
 
@@ -91,9 +89,8 @@ class PlanStep(BaseModel):
     criterion_keys: typing.List[str]
 
 class PlannerDecision(BaseModel):
-    tool_calls: typing.List["ToolRequest"]
+    kind: typing.Optional[typing_extensions.Literal['FINAL']] = None
     final: typing.Optional["PlannerFinal"] = None
-    needs_input: typing.Optional[str] = None
 
 class PlannerFinal(BaseModel):
     steps: typing.List["PlanStep"]
@@ -101,10 +98,13 @@ class PlannerFinal(BaseModel):
     success_criteria: typing.List[str]
     children: typing.List["ChildProposal"]
 
-class ResearcherDecision(BaseModel):
-    tool_calls: typing.List["ToolRequest"]
-    final: typing.Optional["ResearcherFinal"] = None
+class QuestionDecision(BaseModel):
+    kind: typing.Optional[typing_extensions.Literal['NEEDS_INPUT']] = None
     needs_input: typing.Optional[str] = None
+
+class ResearcherDecision(BaseModel):
+    kind: typing.Optional[typing_extensions.Literal['FINAL']] = None
+    final: typing.Optional["ResearcherFinal"] = None
 
 class ResearcherFinal(BaseModel):
     findings: typing.List["Finding"]
@@ -113,18 +113,21 @@ class ResearcherFinal(BaseModel):
     hypotheses: typing.List["Hypothesis"]
 
 class ReviewerDecision(BaseModel):
-    tool_calls: typing.List["ToolRequest"]
+    kind: typing.Optional[typing_extensions.Literal['FINAL']] = None
     final: typing.Optional["ReviewerFinal"] = None
-    needs_input: typing.Optional[str] = None
 
 class ReviewerFinal(BaseModel):
     approved: typing.Optional[bool] = None
     critique: typing.List["Critique"]
 
+class ToolDecision(BaseModel):
+    kind: typing.Optional[typing_extensions.Literal['TOOLS']] = None
+    tool_calls: typing.List["ToolRequest"]
+
 class ToolRequest(BaseModel):
     call_id: typing.Optional[str] = None
     name: typing.Optional[str] = None
-    arguments_json: typing.Optional[str] = Field(default=None, description='A JSON object holding the tool arguments')
+    arguments_json: typing.Optional[str] = Field(default=None, description='A string containing a JSON object')
 
 # #########################################################################
 # Generated type aliases (0)
@@ -132,7 +135,7 @@ class ToolRequest(BaseModel):
 
 
 # #########################################################################
-# Model rebuilds (18)
+# Model rebuilds (20)
 # #########################################################################
 # Resolve string forward references now that every model above is defined so
 # class declaration order never breaks Pydantic construction (issue #793).
@@ -151,8 +154,10 @@ PlanDependency.model_rebuild()
 PlanStep.model_rebuild()
 PlannerDecision.model_rebuild()
 PlannerFinal.model_rebuild()
+QuestionDecision.model_rebuild()
 ResearcherDecision.model_rebuild()
 ResearcherFinal.model_rebuild()
 ReviewerDecision.model_rebuild()
 ReviewerFinal.model_rebuild()
+ToolDecision.model_rebuild()
 ToolRequest.model_rebuild()

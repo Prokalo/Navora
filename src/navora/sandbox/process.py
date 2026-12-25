@@ -199,6 +199,7 @@ def run_isolated(
     scratch: str | None = None,
     max_output: int = MAX_OUTPUT,
     ended: Callable[[Termination], None] | None = None,
+    relay_fds: tuple[int, int] | None = None,
 ) -> bytes:
     """Send `request` (UTF-8 text) to the child `argv` and return its reply text as bytes.
 
@@ -228,6 +229,7 @@ def run_isolated(
                 cwd=work,
                 env={**backend.BASE_ENV, **(env or {})},
                 start_new_session=True,
+                pass_fds=() if relay_fds is None else relay_fds,
             )
         except OSError as error:
             raise WorkerNotStarted(scrub(repr(error), env)) from None

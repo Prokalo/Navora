@@ -396,6 +396,12 @@ def test_a_settlement_above_the_reservation_is_charged_in_full(ledger, start):
     settle(ledger, call, tokens=130, cost=0.7)
     after = totals(ledger, call)
     assert (after.task_tokens, after.task_cost_usd) == (130, 0.7)
+    reopened = type(ledger)(ledger.path, clock=ledger.clock)
+    refused = reserve(reopened, call, dispatch=2, tokens=20, stop_on_overrun=True)
+    assert isinstance(refused, Refused)
+    assert refused.reason == "reservation_overrun"
+    assert totals(reopened, call) == after
+    assert count(reopened, call.run_id, "model.reserved") == 1
 
 
 def test_an_unbilled_settlement_charges_nothing(ledger, start):

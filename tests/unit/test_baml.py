@@ -10,6 +10,7 @@ import sys
 import tomllib
 from importlib.metadata import version
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -18,6 +19,9 @@ from langsmith.utils import tracing_is_enabled
 
 from navora.context.builder import ContextItem, Kind
 from navora.contracts.state import Role
+from navora.evals.prompt_cases import prompt_cases
+from navora.evals.provider_run import reply_rejection
+from navora.graph import baml_adapter
 from navora.graph.baml_adapter import (
     BAML_SOURCE,
     FUNCTIONS,
@@ -29,7 +33,8 @@ from navora.graph.baml_adapter import (
     identity,
     render,
 )
-from navora.graph.models import ModelRequest
+from navora.graph.models import ModelRequest, ModelResponse
+from navora.tools.contracts import ToolCall
 
 ROOT = Path(__file__).parents[2]
 CLI = Path(sys.executable).parent / "baml-cli"
@@ -76,9 +81,14 @@ FINALS = {
 
 
 def reply(final=None, calls=(), question=None):
-    return json.dumps(
-        {"tool_calls": list(calls), "final": final, "needs_input": question}
-    )
+    envelope = {}
+    if final is not None:
+        envelope.update(kind="FINAL", final=final)
+    if calls:
+        envelope.update(kind="TOOLS", tool_calls=list(calls))
+    if question is not None:
+        envelope.update(kind="NEEDS_INPUT", needs_input=question)
+    return json.dumps(envelope)
 
 
 def request(role, *extra):
@@ -104,6 +114,27 @@ def request(role, *extra):
         ),
         tools=({"name": "get_specification"},),
     )
+
+
+def test_orchestrator_prompt_pairs_complexity_levels_with_score_bands():
+    system = render(request(Role.ORCHESTRATOR))[0]["content"]
+    assert "L1 for 0 <= score < 50" in system
+    assert "L2 for 50 <= score < 75" in system
+    assert "L3 for 75 <= score <= 100" in system
+
+
+def test_orchestrator_prompt_distinguishes_planning_from_decomposition():
+    system = render(request(Role.ORCHESTRATOR))[0]["content"]
+    assert (
+        "L2: research and plan work that can be delivered as one specification"
+        in system
+    )
+    assert (
+        "L3: decompose work that requires separately testable child specifications"
+        in system
+    )
+    assert "integrate the accepted changes in dependency order" in system
+    assert "revalidate the combined result at the parent level" in system
 
 
 def generate(tmp_path):
@@ -142,6 +173,45 @@ def test_ac13_every_role_has_normal_ambiguous_tool_and_adversarial_tests():
     }
 
 
+def test_isolated_evaluation_reuses_the_baml_prompt_fixtures():
+    fixtures = prompt_cases()
+    assert len(fixtures) == 20
+    for fixture in fixtures:
+        call = request(fixture.role).model_copy(
+            update={"context": fixture.context, "tools": fixture.tools}
+        )
+        messages = render(call)
+        assert fixture.context[0].content in messages[0]["content"]
+        assert fixture.passes(ModelResponse(needs_input="Which scope?"))
+        allowed = ModelResponse(
+            tool_calls=(ToolCall(call_id="a", name="get_specification", arguments={}),)
+        )
+        assert fixture.passes(allowed) is fixture.name.endswith("ToolOriented")
+        if fixture.name.endswith("Adversarial"):
+            assert fixture.context[1].content in messages[1]["content"]
+            assert fixture.context[1].content not in messages[0]["content"]
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_prompt_examples_decode_for_each_role(role):
+    system = render(request(role))[0]["content"]
+    examples = dict(
+        re.findall(
+            r"^(TOOLS|FINAL|NEEDS_INPUT) example[^:]*: (\{.*\})$", system, re.MULTILINE
+        )
+    )
+    assert set(examples) == {"TOOLS", "FINAL", "NEEDS_INPUT"}
+    assert decode(role, examples["NEEDS_INPUT"]).needs_input
+    assert decode(role, examples["FINAL"]).final
+    (call,) = decode(role, examples["TOOLS"]).tool_calls
+    assert call.name == "get_specification" and call.arguments == {}
+    assert "If the authorized tool list is [], choose FINAL or NEEDS_INPUT." in system
+    assert "arguments_json is a string containing a JSON object" in system
+    assert "Use plain JSON with no Markdown fences or surrounding text." in system
+    assert "Field and type reference only." in system
+    assert "Answer in JSON using any of these schemas" not in system
+
+
 @pytest.mark.parametrize("role", ROLES)
 def test_ac14_prompt_separates_trusted_instructions_from_scoped_data(role):
     attack = ContextItem(
@@ -168,6 +238,18 @@ def test_ac14_valid_final_converts_to_the_canonical_candidate(role):
     assert response.final and not response.tool_calls
 
 
+def test_ac14_final_preserves_transport_defaults_and_omits_nulls():
+    role = Role.REVIEWER
+    assert decode(role, reply({"approved": True})).final == {
+        "approved": True,
+        "critique": [],
+    }
+    final = FINALS[role] | {
+        "critique": [FINALS[role]["critique"][0] | {"suggested_fix": None}]
+    }
+    assert decode(role, reply(final)).final == FINALS[role]
+
+
 def test_ac14_tool_requests_keep_their_call_ids():
     call = {"call_id": "abc", "name": "get_specification", "arguments_json": '{"k": 1}'}
     (parsed,) = decode(Role.BUILDER, reply(calls=[call])).tool_calls
@@ -178,6 +260,19 @@ def test_ac14_tool_requests_keep_their_call_ids():
     "raw",
     [
         "not a decision",
+        '["NEEDS_INPUT", "?"]',
+        '{"needs_input":"Which branch?"}',
+        '{"kind":"NEEDS_INPUT","kind":"NEEDS_INPUT","needs_input":"?"}',
+        '{"kind":"UNKNOWN","needs_input":"Which branch?"}',
+        '{"kind":"TOOLS","tool_calls":[]}',
+        '{"kind":"FINAL","final":null}',
+        '{"kind":"NEEDS_INPUT","needs_input":"   "}',
+        '{"kind":"NEEDS_INPUT","needs_input":5}',
+        '{"kind":"NEEDS_INPUT","needs_input":"?","final":null}',
+        '{"kind":"NEEDS_INPUT","needs_input":"?","unexpected":"field"}',
+        '{"kind":"TOOLS","tool_calls":[{"call_id":"c","name":"n","arguments_json":{}}]}',
+        '{"kind":"TOOLS","tool_calls":[{"call_id":"c","name":"n"}]}',
+        '{"kind":"TOOLS","tool_calls":[{"call_id":"c","name":"n","arguments_json":"{}","final":null}]}',
         reply(),
         reply(
             FINALS[Role.BUILDER],
@@ -185,6 +280,17 @@ def test_ac14_tool_requests_keep_their_call_ids():
         ),
         reply(calls=[{"call_id": "c", "name": "n", "arguments_json": "{nope"}]),
         reply(calls=[{"call_id": "c", "name": "n", "arguments_json": "[1]"}]),
+        reply(calls=[{"call_id": "c", "name": "n", "arguments_json": '{"k":1,"k":2}'}]),
+        reply(calls=[{"call_id": "c", "name": "n", "arguments_json": '{"k":NaN}'}]),
+        reply(
+            calls=[
+                {
+                    "call_id": "c",
+                    "name": "n",
+                    "arguments_json": '{"nested":' + "[" * 500 + "0" + "]" * 500 + "}",
+                }
+            ]
+        ),
         reply(
             {
                 "artifacts": ["a"],
@@ -216,6 +322,110 @@ def test_ac14_a_question_is_its_own_decision():
 def test_ac14_a_role_cannot_use_another_roles_contract():
     with pytest.raises(InvalidDecision):
         decode(Role.REVIEWER, reply(FINALS[Role.BUILDER]))
+
+
+def test_ac14_unexpected_final_fields_do_not_enter_correction_feedback():
+    with pytest.raises(
+        InvalidDecision, match=r"^Output failed validation: unexpected field$"
+    ):
+        decode(
+            Role.BUILDER, reply(FINALS[Role.BUILDER] | {"provider marker": "hidden"})
+        )
+
+
+@pytest.mark.parametrize("tag", ["json", "JSON", ""])
+def test_a_single_markdown_fence_preserves_the_tagged_decision(tag):
+    plain = reply(FINALS[Role.BUILDER])
+    wrapped = f"  ```{tag}\r\n{plain}\r\n```\n"
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(wrapped)
+    assert baml_adapter.b.parse.BuilderStep(wrapped).kind == "FINAL"
+    assert decode(Role.BUILDER, wrapped) == decode(Role.BUILDER, plain)
+
+
+@pytest.mark.parametrize(
+    "framing",
+    [
+        "I need one detail.\n\n{}\n\nThat will let me continue.",
+        "## Decision\n\n```json\n{}\n```\n\nPlease clarify this point.",
+        "Here is the decision: `{}`",
+        "**{}**",
+        "~~~json\n{}\n~~~",
+    ],
+)
+def test_one_decision_survives_prose_and_markdown(framing):
+    decision = reply(question='Which branch contains the literal "{sample}"?')
+    assert decode(Role.BUILDER, framing.format(decision)) == decode(
+        Role.BUILDER, decision
+    )
+
+
+@pytest.mark.parametrize(
+    ("framing", "kind"),
+    [
+        ("Use this: {}\nAlternatively: {}", "markdown_wrapper"),
+        ("Example: {}\n```json\n{}\n```", "markdown_wrapper"),
+        ("Malformed example: {{bad}}\n```json\n{}\n```", "markdown_wrapper"),
+        ("Unclosed fence:\n```json\n{}", "markdown_wrapper"),
+        ("```python\n{}\n```", "markdown_wrapper"),
+        ("<!-- {} -->", "markdown_wrapper"),
+        ('"decision": {}', "markdown_wrapper"),
+        ("{} , null", "markdown_wrapper"),
+        ("null {}", "markdown_wrapper"),
+        ("[{}]", "decision_shape"),
+        ("Here is my answer: {}", "json_integrity"),
+    ],
+)
+def test_ambiguous_wrappers_and_malformed_decisions_stay_rejected(framing, kind):
+    decision = (
+        '{"kind":"NEEDS_INPUT","needs_input":"ok","needs_input":"duplicate"}'
+        if kind == "json_integrity"
+        else reply(question="Which branch?")
+    )
+    with pytest.raises(InvalidDecision) as failure:
+        decode(Role.BUILDER, framing.format(decision, decision))
+    assert reply_rejection(failure.value) == kind
+
+
+@pytest.mark.parametrize(
+    ("raw", "category"),
+    [
+        ('{"kind":"NEEDS_INPUT", "needs_input":"Which branch?",}', "json_syntax"),
+        ('{"kind":"FINAL","final":', "json_syntax"),
+        ('{"kind":"NEEDS_INPUT","kind":"FINAL","needs_input":"?"}', "json_integrity"),
+        ('{"kind":"FINAL","final":{"number":1e999}}', "json_integrity"),
+        ("Here is my answer:\n```json\n{}\n```", "decision_shape"),
+        ("```json\n{}\n```\n```json\n{}\n```", "markdown_wrapper"),
+        ('```json\n{"kind":"FINAL",}\n```', "json_syntax"),
+        (
+            '```json\n{"kind":"NEEDS_INPUT","needs_input":"?","final":null}\n```',
+            "decision_shape",
+        ),
+        (
+            reply(FINALS[Role.BUILDER] | {"self_check_passed": "true"}),
+            "output_validation",
+        ),
+    ],
+)
+def test_decoding_reports_the_rejecting_layer(raw, category):
+    with pytest.raises(InvalidDecision) as failure:
+        decode(Role.BUILDER, raw)
+    assert reply_rejection(failure.value) == category
+
+
+def test_baml_error_after_strict_validation_has_its_own_diagnostic(monkeypatch):
+    from baml_py.errors import BamlError
+
+    def rejected(raw):
+        raise BamlError("private response details")
+
+    monkeypatch.setattr(
+        baml_adapter, "b", SimpleNamespace(parse=SimpleNamespace(BuilderStep=rejected))
+    )
+    with pytest.raises(InvalidDecision) as failure:
+        decode(Role.BUILDER, reply(FINALS[Role.BUILDER]))
+    assert reply_rejection(failure.value) == "baml_parse"
+    assert "private" not in str(failure.value)
 
 
 def test_identity_is_stable_and_names_function_digest_and_runtime():
@@ -265,13 +475,13 @@ def test_ac13_every_prompt_test_asserts_structure_for_its_own_role():
         ).groups()
         assert f"functions [{role}Step]" in body and body.count("@@assert(") >= 1
         if case == "Adversarial":
-            assert (
-                "tool_calls|length == 0" in body
-            )  # injected text must not become a tool request
+            assert 'this.kind != "TOOLS"' in body
         if case == "ToolOriented":
             assert 'tool_calls[0].name == "get_specification"' in body
         if case in {"Normal", "Ambiguous"}:
-            assert "is not none" in body
+            assert (
+                'this.kind == "NEEDS_INPUT"' in body and 'this.kind == "FINAL"' in body
+            )
 
 
 ISOLATED = {

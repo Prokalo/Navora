@@ -31,9 +31,11 @@ from navora.context.builder import (
 from navora.contracts.agent import ROLE_SCHEMAS, AgentInput, AgentResult
 from navora.contracts.budgets import counter_key
 from navora.contracts.committed_events import RetryClassified, TimerRecorded
+from navora.contracts.event_payloads import ContextManifest
 from navora.contracts.execution import BudgetKind, Route, ToolStatus, route
 from navora.contracts.handoffs import InvocationBinding
 from navora.contracts.model import (
+    MODEL_OUTCOME_UNVERIFIED,
     ChargeLimits,
     DispatchOutcome,
     ModelPrice,
@@ -380,15 +382,24 @@ class AgentGraph:
                         return self._failed(request, accepted.error)
                     return accepted
                 if held is not None:
+                    operation_id, cancel_only = held
                     return AgentResult(
                         identity=identity,
                         role=request.role,
                         status=Status.PAUSED,
                         error=ExecutionError(
-                            code="quarantined",
-                            message="A model call has an unresolved stop request",
+                            code=(
+                                MODEL_OUTCOME_UNVERIFIED
+                                if cancel_only
+                                else "quarantined"
+                            ),
+                            message=(
+                                "The provider outcome is unverified; cancel this execution"
+                                if cancel_only
+                                else "A model call has an unresolved stop request"
+                            ),
                             kind=ErrorCategory.INTERRUPTED,
-                            operation_id=held,
+                            operation_id=operation_id,
                         ),
                     )
             execution = run.executions.get(key) or AgentExecutionState(
@@ -1055,6 +1066,7 @@ class AgentGraph:
             reservation=reservation,
             limits=ChargeLimits(
                 ahead=not self.model.mock,
+                stop_on_overrun=getattr(self.model, "stop_on_overrun", False),
                 task_tokens=role.max_total_tokens,
                 task_cost_usd=role.max_cost_usd,
                 spec_tokens=factory.max_spec_tokens,
@@ -1063,6 +1075,12 @@ class AgentGraph:
             ),
         )
         if isinstance(taken, Refused):
+            if taken.reason == "reservation_overrun":
+                return _failure(
+                    ErrorCategory.BUDGET_EXCEEDED,
+                    "reservation_overrun",
+                    "Reported usage exceeded its reservation; further dispatch is stopped",
+                )
             return _failure(
                 ErrorCategory.BUDGET_EXCEEDED,
                 "budget",
@@ -1100,7 +1118,7 @@ class AgentGraph:
         run: RunProjection,
         invocation_input: dict,
         input_ref: str,
-    ) -> UUID | None:
+    ) -> tuple[UUID, bool] | None:
         """Settle orphaned dispatches and identify the current held model operation.
 
         Each may have reached the provider, so it stays charged at its reservation. A dispatch under
@@ -1125,6 +1143,16 @@ class AgentGraph:
             return None
         dispatches = self.ledger.lost_dispatches(identity.run_id, identity.execution_id)
         control = self.engine.control_for(identity.run_id)
+        guard_ambiguous = getattr(
+            self.model, "hold_ambiguous_dispatch", False
+        ) or self.ledger.evaluation_scopes(identity.run_id)
+
+        def hold(reason: str) -> None:
+            parent = self.engine._dispatch_scope(
+                control, identity.run_id, identity.spec_id, identity.execution_id
+            )
+            control.quarantine(parent, reason)
+
         for operation_id, lost in dispatches:
             child = f"{key}:{operation_id}:{lost.dispatch}"
             stop = self.ledger.find(
@@ -1136,20 +1164,27 @@ class AgentGraph:
             held = control.blocked(child) or (
                 stop is not None and not stop.data["confirmed_gone"]
             )
-            if held and not control.quarantined(key):
-                parent = self.engine._dispatch_scope(
-                    control, identity.run_id, identity.spec_id, identity.execution_id
+            classified = self.ledger.find(
+                identity.run_id, "retry.decided", f"{operation_id}:{lost.dispatch}"
+            )
+            ambiguous = (
+                guard_ambiguous
+                and classified is None
+                and not (
+                    stop is not None
+                    and stop.data["confirmed_gone"]
+                    and stop.data["reason"] == "deadline"
                 )
-                control.quarantine(parent, "worker_stop_unconfirmed")
-            if not (held or control.blocked(key)) and (
-                self.ledger.find(
-                    identity.run_id, "retry.decided", f"{operation_id}:{lost.dispatch}"
-                )
-                is None
-            ):
+            )
+            if ambiguous:
+                if not self.ledger.model_outcome_held(identity.run_id, operation_id):
+                    hold(MODEL_OUTCOME_UNVERIFIED)
+            elif held and not control.quarantined(key):
+                hold("worker_stop_unconfirmed")
+            if not (held or control.blocked(key)) and classified is None:
                 self._audit(identity.run_id, operation_id, lost.dispatch, _transient())
             self._settle(identity.run_id, operation_id, lost, DispatchOutcome.ABANDONED)
-        if control.blocked(key):
+        if control.blocked(key) or guard_ambiguous:
             for operation in run.operations.values():
                 if (
                     operation.kind != "model"
@@ -1167,13 +1202,30 @@ class AgentGraph:
                 settled = self.ledger.find(
                     identity.run_id, "model.settled", f"{operation_id}:{ordinal}"
                 )
+                if settled is None or settled.data["execution_id"] != key:
+                    continue
+                outcome = Settlement.model_validate(settled.data["settlement"]).outcome
                 if (
-                    settled is not None
-                    and settled.data["execution_id"] == key
-                    and Settlement.model_validate(settled.data["settlement"]).outcome
-                    == DispatchOutcome.ABANDONED
+                    guard_ambiguous
+                    and outcome
+                    in (
+                        DispatchOutcome.RESPONDED,
+                        DispatchOutcome.REJECTED,
+                    )
+                    and self.ledger.find(
+                        identity.run_id, "agent.correction", str(operation_id)
+                    )
+                    is None
                 ):
-                    return operation_id
+                    if not self.ledger.model_outcome_held(
+                        identity.run_id, operation_id
+                    ):
+                        hold(MODEL_OUTCOME_UNVERIFIED)
+                    return operation_id, True
+                if control.blocked(key) and outcome == DispatchOutcome.ABANDONED:
+                    return operation_id, self.ledger.model_outcome_held(
+                        identity.run_id, operation_id
+                    )
         return None
 
     def _settle(
@@ -1236,7 +1288,16 @@ class AgentGraph:
                 state,
                 _failure(ErrorCategory.INVALID_OUTPUT, "context_invalid", str(error)),
             )
-        key = f"{identity.execution_id}:{state['steps'] + 1}"
+        step = state["steps"] + 1
+        key = f"{identity.execution_id}:{step}"
+        previous = self.ledger.find(
+            identity.run_id, "context.built", f"{identity.execution_id}:{step - 1}"
+        )
+        previous_manifest = (
+            ContextManifest.model_validate(previous.data["manifest"])
+            if previous is not None
+            else None
+        )
         manifest = built.manifest
 
         def record(event_type, data, evidence=()):
@@ -1256,19 +1317,19 @@ class AgentGraph:
                 {"manifest": manifest},
                 tuple(built.offloaded_content.values()),
             )
-        for crossed, event_type, threshold in (
-            (manifest.warning, "context.warning", "warning"),
-            (manifest.quality_alert, "context.quality_exceeded", "quality"),
+        for flag, event_type in (
+            ("warning", "context.warning"),
+            ("quality_alert", "context.quality_exceeded"),
         ):
-            if crossed:
+            if getattr(manifest, flag) and not getattr(previous_manifest, flag, False):
                 record(event_type, {"utilization": manifest.utilization})
                 if self.policy.notifications.emit_context_alerts:
                     self.alert(
                         run_id=identity.run_id,
                         spec_id=identity.spec_id,
                         kind=event_type,
-                        dedup_key=f"context:{identity.execution_id}:{threshold}",
-                        message=f"Context utilization {manifest.utilization:.0%}",
+                        dedup_key=f"context:{key}:{event_type}",
+                        message=f"Context utilization {manifest.tokens_before / manifest.capacity:.0%}",
                     )
         return {"built": built, "context_manifest_ref": evidence_ref(manifest)}
 

@@ -79,8 +79,9 @@ none of it and never reads a score.
   runs, and a failed export leaves the run's state intact.
 
 The local `llm_judge(judge)` evaluator accepts an injected callable and reports
-`not_scored` for a missing or malformed verdict. Live judge activation is deferred
-to SPEC-003.6.
+`not_scored` for a missing or malformed verdict. The SPEC-003.6 judge uses the
+same isolated allowance as the workflow and prompt cases. Its Anthropic
+adapter accepts a JSON object as plain text or inside one Markdown code fence.
 
 ## Core graph
 
@@ -213,5 +214,35 @@ identity uses the same source digest in an installed wheel and a checkout.
 - Regenerate: `uv run baml-cli generate` (`tests/unit/test_baml.py` fails on drift).
 - List the prompt tests: `uv run baml-cli test --list`. Do not run them without
   `--list`: they would call a live model.
-- `navora.graph.baml_adapter` renders prompts and decodes replies locally; its
-  `complete()` always raises `LiveInferenceDisabled` until SPEC-003.3 and activation (SPEC-003.6).
+- `navora.graph.baml_adapter` renders prompts and decodes replies locally. A
+  reply has a `kind` of `TOOLS`, `FINAL`, or `NEEDS_INPUT` and only the matching
+  payload (`tool_calls`, `final`, or `needs_input`). Without a configured
+  transport, `complete()` raises `LiveInferenceDisabled`.
+
+### Scoped provider evaluation
+
+The [SPEC-003.6 acceptance matrix](docs/architecture/SPEC-003.6-ACCEPTANCE-MATRIX.md)
+tracks the offline evidence and the separate approvals for a bounded evaluation
+and general activation. Normal runtime and the demos continue to use offline
+models.
+
+The evaluation adapter takes a recorded owner-approved manifest. It pins the
+project, workflows, policy, model price, prompt fixtures, rubric, request
+allowance and expiry. An isolated macOS child prepares each request. The trusted
+relay holds the provider key and connects to the fixed Anthropic HTTPS endpoint
+with hostname verification.
+Workflow, prompt and judge calls share the persisted evaluation allowance.
+An ambiguous lost live reply holds its charge and permits cancellation only.
+
+Run the scoped activation and relay checks offline with
+`uv run --locked pytest tests/graph/test_evaluation_activation.py tests/unit/test_provider_egress.py`.
+
+### Phase 2 evaluation commands
+
+`python -m navora.evals.phase_two` runs the owner-approved evaluation manifests. Each manifest is a git-ignored pair, `manifest.json` and `preflight.txt`, in a directory under `specs/003-provider-integration/live-evaluation-candidate/`.
+
+- `--verify-only` checks the frozen manifest offline. It needs no credential and sends nothing. Add `--inputs DIR` to check a reviewed copy elsewhere. `--inputs` is accepted only with `--verify-only`.
+- Modes, one at a time: `--structured-smoke` (one researcher case), `--structured-count-probe` (counts only, no completion), and `--structured-roles` (one case each for orchestrator, builder, reviewer and planner, capped at `$0.124`). `--baml-diagnostic` and `--researcher-tool-diagnostic` are the earlier diagnostics. With no mode flag, the default prompt run is selected. `--approve-sanitized-replay` belongs to the researcher diagnostic.
+- A live run needs `--owner-approved-manifest <sha256>`, the exact SHA-256 of that directory's `manifest.json`, and `--keychain-service` and `--keychain-account` for the scoped Keychain entry. It refuses if the checkout is not clean or is not at the manifest's commit, and it refuses if the approval is already consumed.
+
+Consumed-grant store: a live run checks this store before it reads the credential, then claims its approval once, after the read and before any run directory or request exists. The claim is a file at `~/Library/Application Support/navora/consumed-grants/<approval_id>`. The account's home comes from its passwd entry, not `$HOME`, and there is no override. A claim is never released. A run that fails, crashes or is interrupted keeps its grant consumed, and deleting its run directory does not free it. The store is per user and per machine. Do not delete it, because removing it lets the same approved grant run again. `--verify-only` refuses a consumed grant and never creates a claim. For tracked code, commits before `741976a` do not check the store.

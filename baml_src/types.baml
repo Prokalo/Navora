@@ -10,12 +10,12 @@ class ContextTurn {
 class ToolRequest {
   call_id string
   name string
-  arguments_json string @description("A JSON object holding the tool arguments")
+  arguments_json string @description("A string containing a JSON object")
 }
 
 class OrchestratorFinal {
-  complexity_level "L1" | "L2" | "L3"
-  complexity_score float @description("0 to 100")
+  complexity_level "L1" | "L2" | "L3" @description("Match the complexity score: L1 for 0 <= score < 50, L2 for 50 <= score < 75, L3 for 75 <= score <= 100.")
+  complexity_score float @description("Score from 0 to 100. Use the matching complexity level without rounding.")
   risk_assessment string
   execution_strategy string
 }
@@ -89,33 +89,37 @@ class ReviewerFinal {
   critique Critique[]
 }
 
-// One decision per model cycle: tool_calls OR final OR needs_input. Python rejects anything else.
-class OrchestratorDecision {
+class ToolDecision {
+  kind "TOOLS"
   tool_calls ToolRequest[]
-  final OrchestratorFinal?
-  needs_input string?
+}
+
+class QuestionDecision {
+  kind "NEEDS_INPUT"
+  needs_input string
+}
+
+class OrchestratorDecision {
+  kind "FINAL"
+  final OrchestratorFinal
 }
 
 class ResearcherDecision {
-  tool_calls ToolRequest[]
-  final ResearcherFinal?
-  needs_input string?
+  kind "FINAL"
+  final ResearcherFinal
 }
 
 class PlannerDecision {
-  tool_calls ToolRequest[]
-  final PlannerFinal?
-  needs_input string?
+  kind "FINAL"
+  final PlannerFinal
 }
 
 class BuilderDecision {
-  tool_calls ToolRequest[]
-  final BuilderFinal?
-  needs_input string?
+  kind "FINAL"
+  final BuilderFinal
 }
 
 class ReviewerDecision {
-  tool_calls ToolRequest[]
-  final ReviewerFinal?
-  needs_input string?
+  kind "FINAL"
+  final ReviewerFinal
 }

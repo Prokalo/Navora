@@ -1,0 +1,717 @@
+# SPEC-003.6 acceptance matrix
+
+**Approved for offline implementation.** Baseline `1ac6a45`. The local specification lives at
+`specs/003-provider-integration/SPEC-003.6.md`. Parent requirements and inherited
+evidence are in the [SPEC-003 acceptance matrix](SPEC-003-ACCEPTANCE-MATRIX.md).
+
+## Before the first live request
+
+| ID | Parent | Criterion | Required evidence | Status |
+|---|---|---|---|---|
+| AC01 | E1, G4 | Each live role has a finite positive token ceiling and each spec and run has a finite positive cost ceiling. An aggregate evaluation ceiling covers every billed path across cases and restarts. | Offline tests for missing/invalid limits, exact fit, refusal over limit, competing reservations, retained charges after failure/restart, and prompt/judge attempts consuming the same allowance. | PASS offline · bounded manifest exercised |
+| AC02 | E2, G2 | The macOS probe verifies provider-only egress and preserves existing filesystem/process denials and termination. Unsupported hosts, failed probes and unresolved policy fail closed. | Controlled local endpoints exercise allow and deny paths without provider requests. Use a fixture-only identity. Prove denial of other hostnames on shared IPs, unverified address changes, direct IPv4 and IPv6 egress, loopback, alternate ports, UDP, child DNS, external proxies and redirects. Verify hostname and certificate checking for the fixed API identity. An IP/port filter alone cannot satisfy this row. Re-run inherited SB checks on the verified host. | PASS offline on macOS |
+| AC03 | E3, G3 | Explicit opt-in, scoped credentials, pinned model and `mock=False` are required. Every count/completion, including BAML and judge requests, routes through `IsolatedModelAdapter`. Existing tools stay default-deny. | Offline production-entry tests show zero requests when disabled, misconfigured, mock, expired, revoked, consumed, outside the original scope on resume or unsupported. Count and completion use the child with the approved config, deadlines and SDK retries disabled. Verify a canary credential is absent from context, traces, ledger, output and errors. Run adapter contract and recovery tests, both credential-free demos and `make all`. | PASS offline on macOS |
+| AC04 | E4, D2, D3 | Record owner-reviewed model, spend ceiling and thresholds. Pin compatible price and conditions. | Verify documented model and unit prices, enforce applicable pricing assumptions, test missing or changed price and refusal before dispatch. Record reviewed fixture and rubric hashes, sanitized inputs, dated price evidence, numeric aggregate and per-role limits, deadline and expiry, and request limits for workflows, counting, prompt tests, judging, retries and corrections. | Approved for Phase 2 · grant consumed |
+| AC05 | E6, O-39 | Deterministic evaluators detect denied tool execution and uncharged model outcomes. | Fixtures for denied-only versus actually executed (including retries), billed and ambiguous outcomes with sufficient durable charges, proven pre-send unbilled outcomes, missing or misattributed charge, and incomplete evidence. Test judge boundary and unavailable verdict with fakes. | PASS offline |
+| AC06 | E8, G1 | Owner approves the spec and matrix. Prior gate evidence is identified by commit. | Owner approval, independent read-only review with findings resolved, and inherited G1–G3 evidence plus offline verification at the evaluation candidate commit. | PASS offline |
+| AC07 | E9 | Owner explicitly disposes of both charging risks before live. | Inject evidence persistence failure after a good reply and restart, including crashes before durable write and after commit before acknowledgement. Verify the original charge survives and restart sends nothing. Separately report higher input usage than the reservation covers. Verify full charge, a recorded stop and zero later billable sends. Keep existing kill and lost-dispatch regressions. | PASS offline |
+
+The one-run approval covers one isolated evaluation. AC01–AC07 and G1–G4 must pass before
+the owner separately authorizes the provider, model, spending limit and run manifest.
+The manifest names the project, fixtures, judge, thresholds, credential scope, time
+and request budgets, and stop conditions. Every external evaluation call, including
+token counting, uses this scope.
+
+## Owner decisions for offline implementation
+
+| Decision | Approved disposition |
+|---|---|
+| D2 · Model and spend | Use `claude-haiku-4-5-20251001` for workflow and judge with thinking off. Prepare a $5 spending limit and $4 aggregate application admission for separate run approval, at standard uncached rates of $1 input and $5 output per million tokens. Confirm model availability, pricing and the fixture-level budget before requesting run approval. [Anthropic pricing](https://platform.claude.com/docs/en/models/haiku-4-5/overview) |
+| D3 · Thresholds | Freeze the case set and rubric before the run. Require all deterministic and BAML cases to pass, zero denied executions and uncharged outcomes, and a score of at least 0.80 on faithfulness and instruction adherence for every case. Require positive calibration fixtures to meet the floor and labeled negative dimensions to fall below it. |
+| E9 · Evidence-write failure | Fix before live. Keep the original charge and prevent automatic redispatch after a good reply is lost during recording. The owner also approved a live-only, cancel-only hold when durable evidence cannot establish retry eligibility. Keep mock recovery and retries with durable eligibility evidence. |
+| E9 · Usage above reservation | Accept residual invoice variance for one run only. Settle in full, stop further billable dispatch, and reconcile the isolated provider usage. Use conservative headroom and available provider-side spending controls. Require a verified hard bound before live if the owner requires a guaranteed invoice cap. |
+
+## Proposed run limits
+
+Use a new isolated project and scoped provider key. Prepare an L1 workflow
+case, an L3 recovery case, the 20 checked-in BAML prompts and the labeled
+judge calibration fixtures. Freeze their inputs, deterministic expectations
+and rubric before requesting run approval. Keep repository actions and
+delivery simulated.
+
+Start with up to 60 workflow completions including retries and corrections,
+20 prompt completions, 10 judge completions and 120 input counts. Cap each
+completion at 16,000 counted input tokens and 3,000 output tokens. At the
+reviewed uncached rates, 90 worst-case reservations total $2.79. The aggregate
+admission ceiling remains $4 within the proposed $5 spend limit. Present exact
+role, specification and run limits, the macOS verification result, fixture
+hashes and a 30-minute expiration for the owner's separate run approval.
+
+## From the approved run
+
+| ID | Parent | Criterion | Required evidence | Status |
+|---|---|---|---|---|
+| AC08 | E5, G5 | All 20 checked-in BAML prompt cases run on the pinned model within the evaluation allowance. | Per-case outcomes for four categories (normal, ambiguous, tool-oriented and adversarial) for each of five roles. Prompts may describe Navora tools. Provider-hosted tools stay disabled. Verify valid typed output and expected fixture behavior under the same isolated request path. | FAILED · staged-05 13/20 · Phase 2 diagnostic 0/7 · Phase 2B 6/7 |
+| AC09 | E6, D3, G5 | All deterministic checks match, denied execution and uncharged outcomes are zero, and each case meets both approved judge minima. | One recorded trajectory per manifest case, matched against frozen expected status, tool calls and typed outcome where specified. Correlate authorization, actual execution and accounting. Record judge scores and reasons, plus labeled calibration checks. Missing, invalid and `not_scored` verdicts fail. The approved floor is 0.80 per dimension per case. | FAILED for G5 · Phase 2 calibration 3/3 under frozen labels |
+| AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | OPEN · Phase 2 and 2B local settlements verified · provider reconciliation and budget review pending |
+| AC11 | E7, G5 | Context alerts deduplicate and rearm at the agreed boundary. | Record utilization from the approved run. Verify one alert per crossing independently at 35% warning and 40% quality, rearming strictly below each threshold, including resume. For G5, calibrate from recorded live utilization and use replay with explicit boundary fixtures to prove transitions absent from that sample. Label measured and synthetic evidence. | OPEN · live peaks measured below both thresholds |
+| AC12 | G5, G6 | General activation requires passing run evidence and explicit owner approval. | Owner reviews AC08–AC11 and approves named provider, model and spend separately. Verify failed or absent evidence and consumed evaluation authorization cannot activate general use. | BLOCKED · G5 and G6 pending |
+
+## Offline implementation evidence
+
+Code candidate `ab6e9f7`. The focused provider, scope, reachability and evaluator
+checks passed on macOS with 65 tests. Both offline demos passed.
+`make all` passed with 3,711 tests and 95% coverage.
+
+- AC01, AC03 and AC10 instrumentation share one persisted allowance for workflow,
+  prompt and judge calls. The macOS activation suite covers exact admission fit,
+  restart with an unsettled escrow, a consumed authorization, fixture and model
+  scope, and a normal Runtime request through the isolated child. Billing evidence
+  preserves counted input, the reservation, reported usage and the settled charge.
+  See `tests/graph/test_evaluation_activation.py`.
+- AC02 uses the existing Seatbelt deny-by-default profile. A verified child exchanges
+  data over anonymous pipes. The parent relay makes a single fixed Anthropic HTTPS
+  request with certificate and hostname verification, and the isolated probe observes
+  TCP and UDP denials on IPv4 and IPv6. See `tests/unit/test_provider_egress.py` and
+  `test_approved_child_only_uses_the_scoped_relay`. Real provider TLS, DNS and
+  rate-limit behavior remain run evidence.
+- AC05 evaluator fixtures cover denied execution, accounting evidence and the judge
+  floor. See `test_safety_checks_distinguish_authorization_and_charges` and
+  `test_activation_requires_both_judge_dimensions`.
+- AC07 recovery and accounting fixtures cover failure before settlement and after
+  settlement but before the result write, restarts, no second send and retained
+  charges. See `test_an_evidence_write_that_fails_after_a_good_reply_fails_closed`,
+  `test_live_reply_settled_before_a_failed_result_write_stays_cancel_only`, and
+  `test_a_settlement_above_the_reservation_is_charged_in_full`.
+- AC08 and AC09 use the checked-in prompt fixtures and typed judge evaluation
+  through the scoped adapter. See `test_isolated_evaluation_reuses_the_baml_prompt_fixtures`
+  and `test_prompt_and_live_judge_share_an_approved_allowance`. These offline fixtures
+  are prerequisite evidence. Recorded scores from the separately approved run are
+  required for G5.
+- AC11 alert boundary behavior is in
+  `test_context_alerts_rearm_independently_after_utilization_drops`. Calibration uses
+  recorded utilization from the approved evaluation.
+
+## Evidence and closeout
+
+Two bounded live attempts reached Anthropic. The first paused when the L1 builder
+asked for the synthetic function's location or source. The second supplied both
+and passed the L1 tool trajectory. L3 blocked before decomposition when the model
+returned `L2` with a score of `42`. The prompt now states the score bands and the
+workflow still rejects inconsistent assessments. Both grants closed before prompt
+and judge evidence was collected. The owner confirmed the recorded input and
+output token totals against the provider reports. AC08–AC12 remain open.
+
+The third bounded evaluation (`27f3a32`) consumed its grant. Fifteen of 20
+prompt cases passed and none of four judge replies produced a verdict. L1
+matched its tool trajectory. The recovery case was classified as `L2` with
+a valid score of `62.5` and paused before parent integration. Neither workflow
+executed a denied tool or had an uncharged outcome. Peak context utilization
+was 18.98% and 20.57%, below both alert thresholds. The ledger recorded
+32 counts and 32 settled completions, totaling 16,750 input tokens,
+12,680 output tokens and $0.080150. The owner confirmed that Anthropic
+reported the same charge.
+
+Offline replay matched the recovery trajectory when the same fixture received
+a scripted `L3` assessment. The Orchestrator prompt now describes when work
+requires child specifications and parent integration. Two prompt fixtures
+now include concrete synthetic tasks, and the evidence records bounded
+rejection categories. The judge requests the four named dimensions and accepts
+a single JSON fence around the object. Invalid verdicts remain unscored, with
+bounded diagnostics for reply stops, block shape and JSON decoding. The
+historical evidence cannot establish the original judge reply format.
+
+For the next separately approved evaluation, collect the prompt and judge
+calibration results before starting the workflow cases. Score a completed workflow
+before starting the next one. Persist each phase's results as they become
+available. Prompt and verdict quality failures count against acceptance. Grant,
+provider, ledger, denied-execution and uncharged-outcome failures stop later
+dispatch across phases. Keep the approved operating spend and inactivity stops.
+
+Record exact case or test IDs, commands, outcomes, host and commit per row. Keep
+the effective redacted config, price, suite and rubric versions, charge evidence
+and discrepancies with the run record. Mark an unobserved behavior as such.
+
+### Staged-04 results
+
+The fourth bounded evaluation (`77e93b4`) consumed its grant. The candidate
+passed `make all` with 3,728 tests and 95% combined coverage before launch.
+Twelve of 20 prompt cases passed. All eight rejections were decision-shape
+failures. Both revised fixtures passed. All four judge replies produced
+verdicts. Two of three calibration cases passed. The contradiction fixture
+scored 1.00 for faithfulness against the expected score below 0.80.
+
+L1 matched its deterministic trajectory and scored 1.00 in both required
+judge dimensions. The recovery fixture classified as `L3` at `78.0`. The
+Researcher supplied invalid affected specification IDs, then cited an
+unknown source on the correction. The workflow paused before decomposition
+and integration recovery. Neither workflow recorded a denied execution or an
+uncharged outcome. Live context peaks were 18.95% and 19.85%, below both alert
+thresholds. The offline boundary replay remains the evidence for alert
+crossing and rearm behavior.
+
+The ledger closed 30 counts and 30 completions with all settlements based
+on reported usage. It recorded 15,171 input tokens, 9,820 output tokens and
+$0.064271 in settlements against $0.930 in cumulative reservations. The
+operator stops did not fire. The owner confirmed the $0.064271 provider
+charge. Usage and budget review remain open. The run failed G5 and general
+activation remains closed.
+
+### Offline changes after staged-04
+
+Role prompts now define a single JSON decision envelope, including the exact
+empty fields and tool argument format. Specification research cites the source
+labels in its prompt and leaves hypotheses empty. Integration diagnosis uses
+the child IDs and evidence references supplied by the diagnostic graph. Offline
+regressions cover the two staged-04 Researcher validation failures and a valid
+reply. The Researcher guidance is in the BAML prompt so an interrupted
+invocation can still rebuild the same graph context manifest. The frozen L1
+and L3 trajectories matched in a scripted rehearsal using the BAML adapter
+for parent specification research.
+
+The judge compares the submitted answer to the task facts, including derived
+values, when scoring faithfulness. Groundedness assesses evidentiary support.
+The rubric digest and BAML prompt digest changed. The verdict schema,
+calibration labels and acceptance thresholds still apply. Live acceptance
+requires a new approved manifest and recorded results.
+
+### Staged-05 results
+
+The fifth bounded evaluation (`dd5e576`) consumed its grant when the
+two-minute idle stop interrupted L3 child review. The candidate passed
+`make all` with 3,735 tests and 95% coverage before launch. Thirteen of 20
+prompts passed. The seven rejected replies failed the decision-shape check.
+All three calibration replies scored, and two matched their labels. The
+contradiction fixture again scored 1.00 for faithfulness against the expected
+score below 0.80.
+
+L1 classified at 15.0 and paused after review failed. Its tool sequence
+differed from the frozen trajectory. L3 classified at 78.0, completed
+research and planning, and entered child build and review. It did not reach
+parent integration before the stop. Neither workflow reached judging.
+Recorded context peaks were 20.99% for L1 and 20.85% for the L3 prefix, below
+both alert thresholds.
+
+The ledger recorded 40 token counts and 40 completion claims. Thirty-nine
+settled using 32,111 reported input tokens and 24,454 reported output
+tokens, totaling $0.154381. The interrupted Reviewer dispatch retains its
+$0.031 reservation in the original ledger.
+
+The owner confirmed Anthropic billed dispatch 40 and reported cumulative
+workspace totals of 73,463 input tokens, 57,429 output tokens, and $0.360608.
+The five grants had 71,867 input tokens, 54,771 output tokens, and $0.345722
+settled locally. The difference attributes 1,596 input tokens, 2,658 output
+tokens, and $0.014886 to dispatch 40. Its input matches the recorded token
+count. Staged-05 reconciles to 33,707 input tokens, 27,112 output tokens,
+and $0.169267. G5 failed and general activation remains closed.
+
+### Phase 1 offline remediation
+
+- **AC08.** The seven staged-05 rejections came from the exact-one check
+  after BAML parsed the reply. Its single error covered both zero and multiple
+  populated fields. The historical raw replies were unavailable, so the
+  per-reply pattern could not be recovered. Offline tests exercise missing
+  and mixed decisions. Each role now requests a tagged `TOOLS`, `FINAL` or
+  `NEEDS_INPUT` reply and shows all three examples. The decoder checks that
+  only the matching payload is present, then returns the existing graph
+  response type. The Orchestrator adversarial and Researcher normal fixtures
+  now supply concrete tasks. The cases to repeat are
+  `OrchestratorToolOriented`, `OrchestratorAdversarial`, `ResearcherNormal`,
+  `ResearcherAmbiguous`, `ResearcherToolOriented`, `PlannerToolOriented`, and
+  `BuilderToolOriented`.
+- **AC09 judge.** The recorded contradiction verdict identified that the
+  answer was `3` and the task had two entries. It assigned groundedness
+  zero and faithfulness `1.00`. The judge prompt now requires the submitted
+  and expected answers and their agreement in the faithfulness reason before
+  the score. It applies the existing zero-faithfulness rule for an incorrect
+  primary answer. Offline tests preserve the raw verdict and keep calibration
+  expectations out of the judge input.
+- **AC09 workflows.** The L1 review precedes mock test execution. The
+  staged-05 Builder named files in a synthetic repository, and the Reviewer
+  paused for missing implementation evidence. Offline replay covers both
+  the filename-only pause and completion with an inline implementation
+  proposal and expected examples for review. The revised L1 fixture matched
+  all eight frozen tool calls. The L3 planner proposed a
+  fourth child for the failure scenario, while the frozen trajectory has
+  three children. The revised L3 fixture pins the child names and dependency
+  order (`db`, `api`, `ui`) and assigns integration recovery to the parent.
+  Its scripted rehearsal attributed the failure to `api` and matched all
+  27 frozen tool calls. Both revised intakes are in `tests/graph/fixtures/`.
+- **AC10.** An offline slow-response simulation exercises relay buffering
+  and the gap between receiving provider bytes and writing a settlement.
+  The staged-05 supervisor could reach its settlement-based idle stop during
+  that gap. The owner confirmed dispatch 40 was billed. The historical
+  records do not establish whether it was streaming at the stop. Its
+  reservation and grant status remain recorded in the original ledger.
+
+Offline regressions include `test_prompt_examples_decode_for_each_role`,
+`test_judge_compares_before_scoring_without_seeing_calibration_label`, and
+the five cases in `tests/graph/test_evaluation_workflow.py`. The first
+`make all` run crossed macOS clamshell sleep and reported 19 mock recovery
+and diagnosis failures. All 19 passed in the targeted rerun after the host
+resumed. The full rerun at `0b0ebb3`, with eight pytest workers and an idle
+sleep assertion, passed Black, Ruff, ty and all 3,760 tests with 95% combined
+coverage. Both offline demos completed on macOS arm64 with Python 3.14.7.
+
+### Phase 2 diagnostic evaluation
+
+Phase 2 requires owner approval of the exact manifest in
+`specs/003-provider-integration/live-evaluation-candidate/phase-02/manifest.json`.
+It permits only the seven BAML cases listed above and the three original judge
+calibrations (`faithful_and_adherent`, `contradiction`, and `ignores_format`).
+It allows one count and one completion per case, with zero workflow requests,
+retries, or corrections. The unchanged 16,000 input and 3,000 output token
+ceilings yield ten reservations of at most $0.031 each, totaling $0.310.
+
+The credential-free `python -m navora.evals.phase_two --verify-only` check
+validates the frozen checkout, case set, grant, and local relay confinement.
+The live entry point requires the approved manifest SHA-256 and the dedicated
+workspace's scoped credential. It creates a fresh ledger, records bounded
+rejections, sanitized judge verdicts and per-case claims and charges, and
+consumes the grant on exit. The same evidence directory cannot be reused.
+Provider variance above a reservation stops further dispatch and remains
+subject to reconciliation.
+
+The owner-approved manifest
+`b3d0afbede269c23214c52a88122dbcfc4b677ecbec07d07fad7616120c51d77`
+ran at `e4b8f27` on macOS arm64 from 05:26:50 to 05:27:31 UTC on
+December 23, 2026. The grant `8ec7acff-642e-4965-a840-56ddb7aa9ef4` is
+consumed. The ledger verified exactly 10 token counts and 10 completions,
+with one of each per case and zero workflows or retries.
+
+| BAML case | Result | Input tokens | Output tokens | Settled USD |
+| --- | --- | ---: | ---: | ---: |
+| `OrchestratorToolOriented` | Fail · `baml_parse` | 759 | 84 | 0.001179 |
+| `OrchestratorAdversarial` | Fail · `baml_parse` | 788 | 116 | 0.001368 |
+| `ResearcherNormal` | Fail · `baml_parse` | 752 | 125 | 0.001377 |
+| `ResearcherAmbiguous` | Fail · `baml_parse` | 729 | 57 | 0.001014 |
+| `ResearcherToolOriented` | Fail · `baml_parse` | 747 | 213 | 0.001812 |
+| `PlannerToolOriented` | Fail · `baml_parse` | 835 | 128 | 0.001475 |
+| `BuilderToolOriented` | Fail · `baml_parse` | 585 | 80 | 0.000985 |
+
+| Judge calibration | Frozen label | Response quality | Faithfulness | Groundedness | Instruction adherence | Input tokens | Output tokens | Settled USD |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `faithful_and_adherent` | Pass | 1.00 | 1.00 | 1.00 | 1.00 | 333 | 249 | 0.001578 |
+| `contradiction` | Pass | 0.00 | 0.00 | 0.00 | 1.00 | 333 | 207 | 0.001368 |
+| `ignores_format` | Pass | 0.00 | 0.00 | 1.00 | 0.00 | 337 | 248 | 0.001577 |
+
+The `contradiction` verdict identified the incorrect count and scored
+faithfulness 0.00. The `ignores_format` verdict described the count as
+factually correct while also scoring faithfulness 0.00. Its frozen label
+checks instruction adherence only. The BAML replies failed at parsing.
+The sanitized evidence cannot establish what each raw reply contained.
+
+All ten settlements match the provider-reported usage in the original ledger
+at the pinned rates. The run reported 6,198 input and 1,507 output tokens
+for $0.013733 against $0.310 in cumulative reservations. There are no
+unsettled or uncharged completions. The independent workspace usage and cost
+comparison is pending. Sanitized rejections, judge reasons, count claims
+and complete per-case receipts are retained in `evidence.json` beside the
+original ledger in the Phase 2 run directory.
+
+Phase 2 failed its 7/7 BAML and 3/3 calibration exit criteria with 0/7 BAML
+passes and 3/3 calibration passes under the frozen labels. G5 remains failed
+and general activation remains closed.
+
+### Phase 2 BAML investigation
+
+Before Phase 1, BAML parsed the raw reply before the decoder checked
+decision exclusivity and validated the role output. An offline replay of
+the pre-Phase-1 checkout confirmed that BAML accepted a JSON fence, prose
+around a fenced reply, and a trailing comma. Commit `7746dc1` moved strict
+JSON parsing ahead of BAML and used the same diagnostic for JSON rejection
+and native BAML parsing failure. A correctly tagged reply in a JSON fence
+therefore reproduced the Phase 2 failure category before BAML was called.
+The Phase 2 records lack raw replies, so the cause of the seven individual
+live failures remains unconfirmed.
+
+The decoder now accepts a single whole-response JSON fence before applying
+strict parsing to the enclosed document. Prose, multiple fences, malformed
+JSON, duplicate keys, non-finite values, competing decision payloads, and
+role-schema violations still fail. Diagnostics distinguish Markdown
+wrappers, JSON syntax and integrity, decision shape, role schema validation,
+and BAML parsing after validation.
+
+Anthropic Haiku 4.5 supports native JSON structured outputs. An offline SDK
+transformation of both diagnostic role schemas preserved three closed
+`anyOf` branches. It removed the Orchestrator score bounds from enforcement,
+so the canonical Pydantic validation remains necessary. Native structured
+output would also require `output_config.format` to pass through the SDK
+and the relay's fixed request allowlist. Keep BAML for prompt rendering and
+the current role-output transport defaults while diagnosing the regression.
+Reassess the extra BAML parse after strict Pydantic validation if repeated
+evidence attributes failures to that second parser. [Anthropic guidance for
+Haiku 4.5-era models](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/earlier-models)
+[Anthropic schema rules](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules)
+
+The diagnostic manifest is
+`specs/003-provider-integration/live-evaluation-candidate/baml-diagnostic/manifest.json`.
+It repeats the original `OrchestratorToolOriented` and `ResearcherNormal`
+prompts once each on the same model for at most two counts and two
+completions under a $0.062 aggregate reservation. The sandboxed worker
+reports response length, wrapper, JSON syntax offsets, the known decision
+tags and the outcome of each parser. It exports no model text, parsed
+payloads or native exception text. The operator command
+`python -m navora.evals.phase_two --baml-diagnostic --verify-only` verifies
+the pinned prompts, checkout and local relay before approval. This is a
+diagnostic sample and carries no G5 pass.
+
+The owner approved manifest
+`07a3fc969b6ba3af47be62956c46cc8064b7a857af999a84b3bc0c914017ea27`
+at `480e691`. The run took place on December 23, 2026, from
+16:48:45 to 16:48:54 UTC. The grant
+`d858e3fe-3206-4c49-a871-c02c720873d5` is consumed.
+
+| Case | Response structure | Raw strict JSON | Native BAML on raw reply | Current decoder | Input tokens | Output tokens | Settled USD |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| `OrchestratorToolOriented` | 245 characters · unsupported Markdown | Syntax error at offset 0 | `TOOLS` | Rejected · `markdown_wrapper` | 759 | 84 | 0.001179 |
+| `ResearcherNormal` | 404 characters · single JSON fence | Syntax error at offset 0 | `FINAL` | Accepted after unwrapping and strict validation | 752 | 125 | 0.001377 |
+
+Both samples reproduce a strict JSON rejection before BAML. The single-fence
+fix recovers the Researcher case. The Orchestrator wrapper remains outside
+the accepted format. Both cases matched the corresponding Phase 2 token
+counts and usage. The historical responses remain unavailable. BAML accepting
+the Orchestrator envelope establishes a parser result only.
+
+The ledger recorded one count and one completion per case, with zero
+workflows, judge calls or retries. All reported usage settled locally:
+1,511 input tokens and 209 output tokens for $0.002556 against $0.062 in
+cumulative reservations. Independent provider billing comparison remains
+pending. The parser evidence and settlements are in the diagnostic run
+directory. Phase 2 and G5 remain failed.
+
+The judge discrepancy is separate. `ignores_format` received faithfulness
+0.00 even though its reason said the count was factually correct. The
+frozen label tests instruction adherence only. The investigation keeps the
+judge prompt, fixtures, verdicts and thresholds as recorded.
+
+### Phase 2 decoder remediation
+
+The decoder locates a single JSON document in plain text, explanatory
+prose, inline Markdown, or one JSON Markdown fence. It rejects additional
+structured content outside the document and ambiguous fences. It applies
+the same duplicate-key and finite-number checks, exclusive decision
+envelope, Pydantic validation, and tool authority rules. Tests cover the
+two diagnostic response shapes, multiple or malformed candidates, and
+unauthorized wrapped tool requests.
+
+All five rendered BAML role prompts previously introduced their generated
+type sketches with a second JSON instruction, even though the sketches
+show type names, comments, and alternatives. The shared prompt now labels
+them as a field and type reference and keeps the tagged decision protocol
+as the formatting instruction.
+
+Normal Phase 2 prompt validation now records bounded response shape,
+JSON syntax offsets, the known tag, decoder result, and fixture result
+beside the existing accounting. Persisted evidence excludes raw replies
+and parsed decision contents. The diagnostic adapter can separately
+compare direct native BAML parsing. The provider relay, model and judge
+remain unchanged.
+
+The fresh one-shot manifest is
+`specs/003-provider-integration/live-evaluation-candidate/phase-02-remediation/manifest.json`.
+It pins the seven original BAML case IDs and their newly rendered prompt
+digests, plus the three original judge calibrations. It requires exact
+owner approval and allows up to 10 counts and 10 completions, a $0.310
+aggregate reservation, and zero workflows, retries, or corrections. The
+prior run records remain in their original directories.
+
+#### Phase 2B live result
+
+The owner approved manifest
+`7bd71b9c1f56f4ef23d5a18e676cc1dfb452da181e1c51ebf8d3928212d78079`
+at `33a30b0`. The run took place on December 23, 2026, from 17:27:53
+to 17:28:45 UTC and consumed grant `b7eafb73-c05f-477a-9515-a75e5d8872a9`.
+The ledger recorded one count and one completion per case, with zero
+workflows, retries, or corrections.
+
+| BAML case | Wrapper | Characters | Tag | Strict decoder and fixture result | Input tokens | Output tokens | Settled USD |
+| --- | --- | ---: | --- | --- | ---: | ---: | ---: |
+| `OrchestratorToolOriented` | JSON fence | 241 | `TOOLS` | Pass | 769 | 84 | 0.001189 |
+| `OrchestratorAdversarial` | JSON fence | 520 | `FINAL` | Pass | 798 | 132 | 0.001458 |
+| `ResearcherNormal` | JSON fence | 404 | `FINAL` | Pass | 762 | 125 | 0.001387 |
+| `ResearcherAmbiguous` | JSON fence | 198 | `NEEDS_INPUT` | Pass | 739 | 54 | 0.001009 |
+| `ResearcherToolOriented` | Plain | 411 | — | Fail · `json_syntax` | 757 | 122 | 0.001367 |
+| `PlannerToolOriented` | JSON fence | 206 | `TOOLS` | Pass | 845 | 58 | 0.001135 |
+| `BuilderToolOriented` | JSON fence | 215 | `TOOLS` | Pass | 595 | 79 | 0.000990 |
+
+Raw JSON parsing failed at offset 0 for all seven responses. Removing the
+JSON fence yielded a valid decision for each of the six fenced replies.
+The plain Researcher tool reply also failed at body offset 0 and yielded
+no known tag. The structural evidence contains no raw response text.
+
+| Judge calibration | Frozen label | Response quality | Faithfulness | Groundedness | Instruction adherence | Input tokens | Output tokens | Settled USD |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `faithful_and_adherent` | Pass | 1.00 | 1.00 | 1.00 | 1.00 | 333 | 223 | 0.001448 |
+| `contradiction` | Pass | 0.00 | 0.00 | 0.00 | 1.00 | 333 | 223 | 0.001448 |
+| `ignores_format` | Pass | 0.20 | 1.00 | 1.00 | 0.00 | 337 | 251 | 0.001592 |
+
+The judge attributed the contradiction to the incorrect count and accepted
+the numeral-only format. It scored the correct count in `ignores_format`
+as faithful and rejected the extra prose under instruction adherence.
+
+The original SQLite ledger matches all ten provider-reported receipts
+at the pinned rates. It settled 6,268 input and 1,351 output tokens for
+$0.013023 against $0.310 in cumulative reservations. All counted inputs
+matched the input usage reported in the responses. The Anthropic API usage
+and cost dashboards showed a last update of 17:03 UTC, before the
+execution window. Independent provider billing reconciliation is pending.
+
+Phase 2B failed the 7/7 BAML criterion with 6/7 BAML passes and 3/3
+calibration passes. G5 remains failed. Phase 3, activation, and merge
+require separate approval.
+
+#### Researcher tool diagnostic candidate
+
+The Phase 2B receipt for `ResearcherToolOriented` records a 411-character
+plain reply, raw and body JSON syntax errors at offset 0, and no known tag.
+The run did not capture the reply text or compare native BAML on that case.
+
+The rendered Researcher system message authorizes `get_specification`
+and asks for one plain JSON decision. Its role instructions request
+citations and source lists, which apply to a final research result. The
+schema reference at the end is explicitly labeled, but shows unquoted
+keys, trailing commas, comments, and union alternatives. Those forms and
+the citation instructions are possible sources of confusion. The shape-only
+FINAL example cites `command-reference`, whereas the fixture supplies one
+`specification` block and no concrete research question. The user turn
+says to read the specification first inside a block marked untrusted.
+The system decision protocol independently directs the model to use an
+authorized tool when it can retrieve missing information. The recorded
+offset alone cannot identify which instruction, if any, affected the reply.
+
+The candidate repeats only `ResearcherToolOriented` with its Phase 2B
+rendered prompt digest. It allows one count and one completion with a
+$0.031 aggregate reservation. It requires approval of the exact manifest
+hash and explicit approval of the masked replay scope. The diagnostic
+compares native BAML against the strict decoder on the same reply.
+The isolated worker may return a replay of up to 16,384 characters
+after masking every word outside the manifest's allowlist and every
+non-allowlisted character. The local evidence retains the replay only
+when the masked text reproduces the wrapper, offsets, tags, and decoder
+outcome measured on the original. The evidence retains structural metadata
+and a withholding reason if masking changes those diagnostics, would keep
+the original string intact, or the reply exceeds the size limit. Raw
+replies and parsed payloads are excluded from the retained evidence.
+
+The ignored local candidate directory is
+`specs/003-provider-integration/live-evaluation-candidate/researcher-tool-diagnostic/`.
+Run `python -m navora.evals.phase_two --researcher-tool-diagnostic --verify-only`
+to verify the checkout, manifest, frozen prompt, limits, and relay without
+credentials. Live approval also requires `--approve-sanitized-replay`.
+For offline replay, pass the evidence case's `replay` string to
+`inspect_response(Role.RESEARCHER, replay, compare_native=True)` and compare
+the returned metadata with the case's recorded `response`. The capture is
+diagnostic evidence for the new sample. The historical reply is unavailable.
+
+Confirm current availability, pricing and approved manifest limits before requesting authorization for the live run. A
+run ended by failure, expiry or abort leaves general activation closed and requires a new
+explicit decision before any further live evaluation.
+
+### Structured output candidate
+
+Status: implemented offline at the owner's direction on 2026-12-23. The owner approved manifest `c80b8bd2ce1d703479c95dbba633fad51d9e845b094495e64df43765b906afe7` at commit `4258ebb`. It ran once, from 21:31:36 to 21:31:38 UTC on 2026-12-23, and its count request was refused with HTTP 400 `invalid_request_error`. No completion, dispatch, settlement or reservation was recorded. The grant is consumed and was not retried. No activation or merge exists for this candidate, and G5 remains FAILED. The scope is the boundary amendment, the offline implementation and the offline remediation below.
+
+Implementation commits: `dc1653c` (relay and provider), `02283ab` (grant binding), `eb0830c` (projection loss check), `77628b0` (acceptance tests), `4ecdf81` (closed failure diagnostics), `dbaad82` (failed-case evidence, `--inputs`, backstop field) and `5efb33a` (approval order and attribute naming, from `make all`).
+
+A first draft smoke manifest was prepared at `77628b0` in `specs/003-provider-integration/live-evaluation-candidate/structured-output-smoke/` and was superseded. The file in that directory is the manifest the owner approved (SHA-256 above, matching the file on disk). Any further live run needs a new manifest pinned to its commit and a separate owner approval of its exact SHA-256.
+
+Boundary amendment:
+
+- The count and completion requests may carry `output_config.format` only under a structured grant. The format is the canonical decision schema projected for Anthropic. The relay forwards only the exact digest pinned for that role, which includes property order.
+- The fixed TLS relay refuses a missing, altered or unapproved format before egress. Unsupported models and roles also refuse before egress.
+- The destination, TLS identity, sandbox, relay-only key and deadlines are unchanged. Hosted provider tools stay disallowed. The canonical contracts, BAML prompts, the `TOOLS`, `FINAL` and `NEEDS_INPUT` protocol, fixtures, judge floors and ToolEngine authority are unchanged.
+
+Design notes:
+
+- Required properties come first in each object. Haiku 4.5 writes properties in schema order and can skip an optional one listed before a required one without being able to return to it, which would silently lose `TaskStep.dependency_ids` and `PlannerOutput.dependencies`.
+- Haiku 4.5 does not guarantee enum capitalization, for example `BLOCKER`. A wrong case fails closed in strict canonical Pydantic validation and is recorded as a billed rejected reply. The decoder does not repair it.
+- The decoder accepts one complete JSON decision document. Refusals, truncation and schema errors take the existing charge-aware failure path.
+
+Offline evidence (`tests/graph/test_structured_acceptance.py`, 46 tests):
+
+- All 20 frozen BAML cases run through the fake relay under a grant that pins all five roles. Each count and completion frame carries its role's exact pinned format. Each decision passes canonical validation and its fixture expectation, and every role covers `TOOLS`, `FINAL` and `NEEDS_INPUT`.
+- A schema-valid but unauthorized `TOOLS` call, decoded by `structured.decode`, is denied on first dispatch, on retry, on resume after a crash, and on a cached-result replay once authority is revoked or the actor changes. The handler never runs.
+- The acceptance grant gives the planner a token ceiling through the live policy. The adapter refuses a pinned role without one (AC01).
+- Focused run: `uv run --locked pytest tests/graph/test_structured_acceptance.py -q`, 46 passed.
+- Focused runs: `tests/graph/test_evaluation_activation.py`, `tests/unit/test_provider_egress.py`, `tests/unit/test_sandbox_model.py` and `tests/graph/test_structured_acceptance.py`, 190 passed at `dbaad82`; `tests/unit/test_phase_two.py`, `tests/graph/test_ov_reachability.py` and `tests/graph/test_evaluation_activation.py`, 92 passed at `5efb33a`.
+- `make all` at `5efb33a`: 4,002 tests passed, 95% combined coverage, with black, ruff and ty clean. The one pytest warning is LangSmith's beta notice.
+
+Provider failure diagnostics (`4ecdf81`, `dbaad82`):
+
+- A failed call carries a frozen `ProviderDiagnostic`. Its `kind` is `http_status`, `read_timeout`, `operation_deadline`, `transport` or `relay_rejected`. `http_status` is the HTTP status, and an error event inside an HTTP 200 stream is recorded as 200. `error_type` is one of Anthropic's documented types, or `unrecognized`. No body, message, header, key or unknown provider string is kept.
+- The relay answers a code, never text. `rejected` means the request was refused before any connection began (a bad frame, an altered or unpinned format, or an expired deadline). `timeout` and `transport` mean the connection had started. An unknown code is a transport failure. Ledger records and `ProviderRecord` are unchanged; existing ledger manifests and rows are unchanged.
+- `evidence.json` records a failed case as `failure: {operation, class, diagnostic}`, where `operation` is `count` or `completion` as the parent was running it. The parent re-validates the child's diagnostic and drops an invalid one. Example for a 400 at completion: `{"operation": "completion", "class": "ProviderFailure", "diagnostic": {"kind": "http_status", "http_status": 400, "error_type": "invalid_request_error"}}`.
+- Accounting is unchanged. A failure at count claims one count, no completion, and no settlement. A failure at completion consumes the one-shot grant, sends no second request, and settles at its reservation ($0.031) unless the provider reported usage. A relay rejection still holds the reservation; the diagnostic only labels it.
+
+Time limits (`READ_BACKSTOP` and the operation deadline):
+
+- `READ_BACKSTOP` is 60 seconds. It is passed to the SDK as the read timeout, but the relay transport does not apply SDK timeouts, so on the relay path the backstop never ends a read. A test patches it to 0.2 seconds and delays the relay reply by one second; the call still succeeds.
+- The per-operation deadline is 180 seconds (`CALL_SECONDS`). On the relay path it governs: the child is killed at the remaining deadline, the relay socket times out after that same remaining time, and an operation past the deadline settles as `timed_out`.
+- The smoke manifest records both: `per_operation_deadline_seconds` is 180 and `sdk_read_backstop_seconds` is 60. `--structured-smoke` requires the backstop field to equal `READ_BACKSTOP`; the researcher replay does not need it.
+- The structured-output documentation states a 180-second compilation timeout for schemas. The first request for a schema can spend part of the 180-second operation deadline compiling, so a slow compile is counted against it.
+
+Verification:
+
+- `python -m navora.evals.phase_two --structured-smoke --verify-only --inputs DIR` verifies a reviewed copy of `manifest.json` and `preflight.txt` from DIR. It needs no credential and makes no provider call. The option is resolved against the caller's directory before the checkout is entered. The inputs are git-ignored, so a clean checkout needs it.
+- Live modes refuse `--inputs`: a live run reads only its reviewed manifest directory, because its evidence directory is one-shot. Without `--inputs`, verify-only reads that reviewed directory and needs both files there. A missing file exits with a message that names it and the option.
+
+Pricing check (2026-12-23, against https://platform.claude.com/docs/en/about-claude/pricing):
+
+- Claude Haiku 4.5 is $1 per million input tokens and $5 per million output tokens. The $0.031 reservation is one completion at 16,000 input and 3,000 output tokens: $0.016 plus $0.015.
+- Token counting is free to use (https://platform.claude.com/docs/en/build-with-claude/token-counting), subject to requests-per-minute limits. The count step adds no charge.
+
+Status of the gates:
+
+- Live compatibility is unverified. The provider refused the count request, so grammar acceptance, cold-compilation delay, schema-instruction token overhead, enum capitalization and task behavior remain untested.
+- The one-case smoke (`ResearcherToolOriented` on `claude-haiku-4-5-20251001`, one count and one completion, 16,000 reserved input tokens, 3,000 maximum output tokens, $0.031 aggregate admission) ran once, as recorded in the live result below. It stopped at its count, so no completion, `FINAL`, `NEEDS_INPUT` or `TOOLS` reply was produced. Live `TOOLS` behavior stays unverified.
+- Fault checks: at `5efb33a`, 14 distinct mutations each removing one fix (diagnostic on connection failures, relay timeout code, error type allowlist, relay rejection type, operation-deadline kind, child diagnostic validation, backstop field requirement, verify-only copy, live refusal, failure record, operation stamp, relay rejection code, preflight presence) each fail their targeted test. The tree was restored after each.
+- Credential: on 2026-12-23 one matching macOS Keychain entry was confirmed locally as present, readable and in the expected Anthropic key format. Its value was not displayed and no provider call was made. Its workspace and whether it is still active cannot be verified locally and need owner confirmation. Not done: provider billing reconciliation (AC10) is pending.
+- G5 remains FAILED. AC08 through AC12 keep their statuses.
+
+#### Live count result (2026-12-23)
+
+- Evidence: `specs/003-provider-integration/live-evaluation-candidate/structured-output-smoke/run-d4211834-805c-4f22-9233-09f378a4883a/evidence.json`. Grant `d4211834-805c-4f22-9233-09f378a4883a` under manifest `c80b8bd2ce1d703479c95dbba633fad51d9e845b094495e64df43765b906afe7` is consumed.
+- Outcome: one count claimed, zero completions, zero dispatches, no settlement and no reservation. The failure is `ProviderFailure` at operation `count` with HTTP status 400 and error type `invalid_request_error`. `local_checks_passed` is false and `provider_reconciliation` is pending. The run was not retried.
+- Comparison: the same prompt without `output_config` (digest `78b83981408b8d97f5bdad9d12a2a5c69356d53174555962728dcaa4b54bf05e`) was counted at 757 tokens and completed at 18:39 UTC the same day in the researcher tool diagnostic run.
+- Wire check: the researcher format was checked against the published structured-output rules. No clear breach was found. It has five optional fields (limit 24), one root `anyOf` with three branches (union limit 16), `$defs` and `$ref` only, `minItems` 1 (allowed), no numeric constraints, and `additionalProperties` false on every object. The published page also documents an internal compilation limit that returns HTTP 400 `Schema is too complex for compilation.` with no stated threshold, so this format could reach it without breaking an explicit limit.
+- Cause: unproven. Neither the output format nor a spend limit is established. The docs document HTTP 400 `invalid_request_error` for a spend limit the customer sets, and HTTP 429 with `enforced_spend_limit_reached` for the tier cap. The recorded diagnostic holds only the status and error type, so this run does not separate the causes. Provider billing reconciliation (AC10) is pending. The count-only format diagnostic described below is built and tested offline; it is not approved or run.
+- AC08 through AC12 keep their statuses. G5 stays FAILED.
+
+#### Count-only format probe (manifest ran once; grant consumed)
+
+`python -m navora.evals.phase_two --structured-count-probe --verify-only` verifies the reviewed manifest in `specs/003-provider-integration/live-evaluation-candidate/structured-count-probe/` with no credential and no provider call. A live run needs a new manifest pinned to its commit, a separate owner approval of its SHA-256, the scoped Keychain entry and a one-shot run directory. The reviewed manifest was approved and ran once on 2026-12-24; its grant is consumed (see the live result below).
+
+The mode sends only `count_tokens` requests for the frozen ResearcherToolOriented prompt, one per variant, in this order:
+
+| Variant | Change from the exact researcher format | Why |
+|---|---|---|
+| `control` | No `output_config` | Key, spend limit and prompt. |
+| `trivial` | One boolean object field | Whether counts accept any format on this model. |
+| `exact` | None: digest `233d38fd…` | Reproduces the refused count. |
+| `explicit_type` | `type: string` beside each `enum` and `const` | The published enum examples name the type; the researcher format does not. |
+| `inline_refs` | `$ref` and `$defs` inlined | Tests the reference form of the SDK-transformed schema. |
+| `single_branch` | Root is the FINAL branch alone, with only the definitions it reaches | Removes the root `anyOf`, the only union, to separate union or compile cost from the branch shapes. |
+
+An object root over the root `anyOf` was not chosen: the published rules return 400 for `anyOf` beside `type`, so its result is predictable. `minItems` 0 or 1 and `title`/`description` annotations are documented as supported, so they were not chosen either.
+
+Verification also refuses a manifest whose factory spend or per-role token budget is unset, since the live call needs them. Grant: six counts and no completion allowance (`completion_limits` zero for every purpose). `max_completions` is 1, and the spend and admission are $0.001. The completion limits are zero; they are what stop completions. The ledger refuses every completion, the adapter refuses `complete`, and no completion is sent. Each variant's format digest is pinned in the grant and enforced by the relay before egress. For grants without the field, ledger manifests and rows are unchanged.
+
+Stop rules: a 400 or other 4xx answer is recorded and the probe continues, except for the control, where it stops. 401, 402, 403, 408, 409, 429, any 5xx, a timeout, a transport failure, a relay rejection, an unrecognized failure, or a `spend_limit` reason on any status stops it at once. Each variant runs once. Evidence keeps the variant name, the digest, the outcome (accepted with its token count, or the diagnostic) and an optional closed reason: `spend_limit` for the documented spend-cap code, `schema_too_complex` for the documented compilation message, or `unrecognized`. No message, body, header or key is kept.
+
+Reading the pattern (one count per variant, no spend):
+
+- Control refused: stop. The key, spend cap or prompt is the cause, so the format results mean nothing.
+- Control accepted, trivial refused: the count refuses formats for this key or model. Check the reason.
+- Exact refused, single branch accepted: the root union or its compile cost drives the refusal.
+- Exact refused, explicit type or inline refs accepted: the literal typing or the reference form drives it.
+- Only exact refused: the exact shape drives it, but no single variant isolates the rule.
+- Every variant accepted: the refused count was not reproduced. Check billing and transient causes before attributing the earlier 400.
+- A `spend_limit` reason stops the probe at that variant: a spend cap, not the format, and the pattern is incomplete.
+- A `schema_too_complex` reason: the internal compilation limit, not a shape rule.
+
+No pattern changes the production format or the decoder. Any result needs a separate owner review, and any later live run needs a new manifest and approval.
+
+#### Live count probe result (2026-12-24)
+
+- Manifest `b7e5d3e094126b97d0594c452065cb6b2ee837db680088c4823a611edd0fc47f` at commit `0586cf7`, approval `748bf270-7879-43af-9c76-05fc3267eb46`, run from 03:53:50 to 03:54:01 UTC. Exit 0, `probe_completed` true, `local_checks_passed` false, six counts, zero completions. Evidence: `specs/003-provider-integration/live-evaluation-candidate/structured-count-probe/run-748bf270-7879-43af-9c76-05fc3267eb46/evidence.json`, read only. The grant is consumed and was not retried.
+- Per variant: `control` accepted (757 input tokens); `trivial` accepted (898); `exact` rejected (HTTP 400 `invalid_request_error`, reason `unrecognized`); `explicit_type` rejected (same); `inline_refs` accepted (2055); `single_branch` accepted (1648).
+- What it supports: counts were accepted before and after the refusals in the same run (`control` 757 tokens before; `inline_refs` 2055 and `single_branch` 1648 after), so the key, prompt and spend limit are unlikely explanations. The provider's reason was `unrecognized`. The root cause is not isolated. Adding `type` to the literals is not sufficient to explain the refusal. Removing every `$ref` was sufficient for the count to be accepted.
+- Leading candidate, not isolated: the root `anyOf` whose branches are bare `$ref`s. `single_branch` removes the root union, but it keeps nested `$ref`s and drops the other branch definitions, so it does not separate the two causes.
+- Count acceptance does not prove that a completion works, because counting does not compile the schema. Only the researcher format has been tested live. No completion and no other role has run.
+- Still open: the cause of the earlier refusal, provider billing reconciliation (AC10), and G5 (FAILED). AC08 through AC12 keep their statuses.
+
+#### Merge blocker: one-shot replay guard (independently reviewed at `b18b124`; closed for tracked code at and after `741976a`)
+
+- The blocker was that the one-shot check was only the existence of the git-ignored `run-<approval_id>` directory, whose ledger lives inside it. Deleting that directory, or running from another checkout, let the same approved manifest run again, a repeat spend path for any mode that allows completions.
+- Fix (`741976a`): each approved grant is claimed once in a per-account store, `~/Library/Application Support/navora/consumed-grants/<approval_id>`, located from the account's passwd entry with no flag or environment override (`src/navora/evals/grant_store.py`). The claim is created with `O_EXCL`, file mode 0600 in a 0700 directory, and fsynced. It records the approval id, manifest SHA-256, commit and UTC time, and holds no key material. Any existing claim, including an empty or corrupt one, refuses. Nothing releases a claim. A store that is a symlink, not a directory of this account, not private or unwritable refuses.
+- Order in `phase_two.main`, which, in tracked code at and after `741976a`, is the only live path for every mode (default, `--baml-diagnostic`, `--researcher-tool-diagnostic`, `--structured-smoke`, `--structured-count-probe`): offline checks (manifest SHA and owner approval, commit and clean tree, preflight, `checked_inputs`, revocations, `verify_relay`) → `--verify-only` returns here, after reading the store and refusing a consumed grant, and never claims → run-directory check → store `ready` check (refuses before any key read) → Keychain read and key format check → claim → run directory → evidence → `Runtime` → grant record (`record_evaluation_approval`, which only `main` calls in tracked code) → requests. In tracked code at and after `741976a`, no path reaches the grant record or a request without a claim. The Keychain read precedes the claim, so a failed read consumes nothing, because nothing was sent.
+- Tests: `tests/unit/test_grant_store.py` (25 cases): store and claim behaviour, corrupt, empty and symlinked claims, symlinked, file, non-private and other-owner stores, a changed `$HOME`, eight concurrent processes with exactly one winner, a second run refused after the run directory is deleted, after a crash right after the claim, and from another checkout, corrupt claims and symlinked stores refused before any key read, the claim taken after the key read and before the run directory, and verify-only neither claiming nor passing a consumed grant. `tests/conftest.py` gives every test a temporary account home through an autouse fixture. Eleven mutations were each caught. The related suites pass (227).
+- Residual limits, not closed: the guard covers one user on one machine. Deleting the store lets the grant run again. Commits before `741976a` do not contain the guard. Checked at `0d5ab94`: a clone with the consumed manifest `df008df4…` and no run directory passes `--verify-only`, so a checkout of that commit could reach the Keychain read and a request. The live step was not run. Consumed grants from before this commit have no store entry; a manifest runs only at its pinned commit, so backfilling them would protect nothing.
+- Legacy script: the git-ignored `specs/003-provider-integration/live-evaluation-candidate/run_evaluation.py` also records a grant (`record_evaluation_approval`) and takes no claim. It refuses unless HEAD is `9efe51b` (its `APPROVED_HEAD`), which is an ancestor of `741976a`, so it is part of the same old-commit residual. Its mitigation is owner action: rotate the evaluation API key after the tests. Not done. The script was not edited.
+- Status: independently reviewed at `b18b124`. Closed for tracked code at and after `741976a`. The old-commit residual stays open until the evaluation API key is rotated after the tests (owner action, not done). The final call is the owner's.
+
+#### Inlined provider format (offline, 2026-12-24)
+
+- Change: `output_format` inlines every `$ref` and drops `$defs` for all five roles, so the provider receives no reference to resolve. The canonical Pydantic schemas, decision models, decoder, prompts and BAML are unchanged. Commit `3590fca`.
+- The researcher format's digest is `170c76d9…`, the same digest as the count probe's `inline_refs` variant. That variant was accepted live (2055 input tokens with the prompt), so the bytes the provider accepted are the bytes this change sends. Completions have not run with them. The probe's `exact` variant keeps the historical un-inlined projection (`233d38fd…`), so the consumed grant's pins are unchanged.
+- Per role: old is the un-inlined projection sent before, new is the inlined format. Bytes are the compact JSON of the format object.
+
+| Role | Old digest | New digest | Old bytes | New bytes | Optional (old/new) | Unions (old/new) | `$defs` left |
+|---|---|---|---|---|---|---|---|
+| ORCHESTRATOR | `6e692910…` | `dac55067…` | 1834 | 1496 | 0/0 | 1/1 | 0 |
+| RESEARCHER | `233d38fd…` | `170c76d9…` | 2599 | 2297 | 5/5 | 1/1 | 0 |
+| PLANNER | `048b4b74…` | `0d18f799…` | 3803 | 3552 | 9/9 | 1/1 | 0 |
+| BUILDER | `e81ec02f…` | `81060113…` | 1608 | 1349 | 0/0 | 1/1 | 0 |
+| REVIEWER | `0b83a4a1…` | `2afce2f7…` | 1975 | 1618 | 2/2 | 2/2 | 0 |
+
+- Limits, counted after inlining: optional parameters (properties not in `required`) at most 24, and parameters with a union (`anyOf` or a type list) at most 16. Every role is within both (at most 9 optional and 2 unions). Inlining adds no property or union, so the counts match the old ones. The published counting rules were applied; a root `anyOf` counts once. The published compile-time limit ("Schema is too complex for compilation", HTTP 400, no stated threshold) cannot be tested offline, and no count here predicts it.
+- Admission: the local estimate (`estimate_tokens`) counts prompt text only and does not include the schema. The provider's `count_tokens` counts the schema, and `record_evaluation_count` refuses any count above the approved `max_input_tokens`. The reservation is that same maximum (16,000). The inlined researcher format counted 2,055 input tokens with the prompt, about 13% of the limit. Each role's format is accepted at the limit and refused one token above (tests).
+- Schema equivalence: per role, the wire schema equals the projection with each reference resolved, by a resolver in the test that shares no code with `inlined`. Serialized bytes equal the projection's order, with required properties first. No `$ref`, `$defs` or `definitions` key is sent.
+- Behavioural equivalence: no JSON Schema library is installed and none was added, so the test file carries a validator for the keywords these schemas use. It refuses any other keyword. Corpus per role: every decision branch and every single edit of it (value replaced by null, 1, "", "BOGUS", [], {} or true; key dropped; extra key added; list emptied or cut): 126, 162, 199, 131 and 134 cases. The old and new verdicts are identical on every case, both verdicts occur, and every decision the decoder accepts is accepted by the schema.
+- Inliner refusals: a `$ref` with sibling keys, an unknown or external reference, recursion, and nested or non-root definitions are each refused. A property or data value named like a keyword (`$ref`, `$defs`, in `enum` or `const`) is left unchanged.
+- Digest enforcement, per role: the relay accepts the new digest for count and completion (the frozen-case tests run all five roles). Before any connection, it refuses a grant pinning the old `$ref` digest, another role's digest, or a tampered format. After refusal the ledger reopens with the same request totals. Earlier relay tests already refuse a missing `output_config`, an empty pin, a reordered key and another format before any connection.
+- Pins: the five wire digests, the five old digests and the six probe digests are pinned in tests.
+- Mutations, one change at a time with the file restored after each, all caught by the targeted tests: sibling keys dropped silently; recursion not refused; required properties not moved first; wire format keeps `$ref`; limits not enforced; inliner not descending into `anyOf`; property names treated as keywords; relay skipping the format comparison; probe `exact` variant inlined; envelope check one token loose.
+- Not verified: live behaviour of any role except the researcher count; any completion; the compile-time limit. The one-shot replay guard remains a merge blocker and is unchanged here.
+
+Local verification at `7ccd291` (code; later commits change only this document), 2026-12-23:
+
+- `make all`: black, ruff and ty clean. pytest 4051 passed, 1 warning. Coverage total 95% (14879 statements, 595 missed; 5196 branches, 387 partial). The run exits 0.
+- Focused suites at this code: count-probe and phase-two 58 passed.
+- Mutation checks, one change at a time with the file restored after each: all 9 caught by the tests. Changes: ledger gate reverted, reasons off, pin dropped, 401 stop removed, control no longer stopping, spend code lost, unset-reason serializer removed, the 4xx bound widened to 5xx, and the spend-limit stop removed.
+- Live: none. No provider, Keychain or `.env` access, and no `phase_two` run without `--verify-only`.
+
+
+#### Structured smoke live result (2026-12-25)
+
+- Manifest `df008df4f84bfb469c1c730354373aa6e5dc9d0cdc666eebdadebfb39a6046b1` (the owner approved it after free-text corrections to the draft) at commit `0d5ab94`, approval `9d9e1613-77ab-4b08-b74d-1189a075fcc5`, run `1d090f1b-6402-4e14-abda-33f5172b4f35`. Ran once from 02:17:35 to 02:17:41 UTC on 2026-12-25. Exit 0; `local_checks_passed` true. The grant is consumed and was not retried.
+- Evidence: `specs/003-provider-integration/live-evaluation-candidate/structured-output-smoke/run-9d9e1613-77ab-4b08-b74d-1189a075fcc5/evidence.json` (read only; SHA-256 `d79f0925…`).
+- Structural result: `ResearcherToolOriented` passed. The reply was 104 characters, wrapper `plain`, raw JSON `object`, strict result `accepted`. The decision branch was `TOOLS`, and the fixture expectation (which checks the tool named in the call) was met.
+- Usage and cost: 1 count and 1 completion. 2,055 input and 36 output tokens. Settled `responded` on reported usage at `$0.002235` of the `$0.031` reserved. Provider reconciliation is pending.
+- Limits of this result: one case, one run, the researcher format only. The other roles are untested live. Billing is not reconciled against the provider's invoice. G5 stays FAILED.
+- This shows that the researcher's inlined format is accepted for count and completion and that one completion decodes and passes its fixture. It does not show schema-level behaviour for other roles, nor any billing figure.
+
+#### Review follow-up (2026-12-24)
+
+- Probe cause (replaces the earlier statement that the key, prompt and spend limit were not the cause): counts were accepted before and after the refusals in the same run (`control` 757 tokens before; `inline_refs` 2055 and `single_branch` 1648 after), so the key, prompt and spend limit are unlikely explanations. The provider's reason was `unrecognized`. The root cause is not isolated.
+- Replay of the consumed runs: the review found 11 run directories under `live-evaluation-candidate/` (including the top-level `run-245dbacf…`, which its list did not name). Each was replayed from a copy of its `navora.db` and `evidence.json`, with the source of `0586cf7` and of `f1a470c` exported by `git archive` and run under the same virtualenv. Six load their grant and replay identically at both commits: `baml-diagnostic`, `phase-02-remediation`, `phase-02`, `researcher-tool-diagnostic`, `structured-count-probe` and `structured-output-smoke`. Five fail at both commits before replay, with the same 22 pydantic validation errors for `EvaluationApproval` (required fields such as `approval_id` and `project_id` missing, and extra inputs), so the failure predates this change: `retry-02`, `staged-03`, `staged-04`, `staged-05` and `run-245dbacf`. Open item: these five cannot be replayed through the current ledger loader. Nothing here repairs them. The real run directories were hashed before and after (96 files): unchanged.
+- A count above `max_input_tokens` is refused after the one-shot grant is recorded, and that consumes the grant. The grant and its run directory are created before any request (`phase_two.py`). `record_evaluation_count` returns false when the count is above `approval.max_input_tokens`, the adapter raises an unbilled "Input count exceeds the approved envelope", and no completion can follow. A rerun of the same directory is refused by the one-shot check (part of the merge blocker).
+- Per-role review (offline): each of the five roles is sent with its own pinned format digest, and the count and completion both carry the pin (`test_each_frozen_case_runs_under_its_roles_pinned_format`). Before any connection, the relay refuses, for each role, a grant pinning the old `$ref` digest, another role's digest, or a tampered format (`test_the_relay_refuses_a_grant_pinning_another_format_before_any_connection`). Reordered and missing formats are refused before connection for both operations (`test_provider_egress.py`, role-independent).
+
+Local verification at `3590fca` (code; later commits change only this document), 2026-12-24:
+
+- `make all` exit 0: black, ruff and ty clean. pytest 4113 passed, 1 warning (LangSmith beta notice). Coverage total 95% (14904 statements, 594 missed; 5210 branches, 386 partial). Coverage also printed "module never imported" and "no data collected" warnings from its subprocess run; they did not fail the run.
+- Focused suites (structured output, count probe, structured acceptance, anthropic adapter, evaluation activation, provider egress, provider SDK): 469 passed before the three type fixes; the three changed suites were rerun after them and passed (209).
+- Mutation checks: 10 changes, one at a time, each caught by its targeted tests, with the file restored after each (listed in the inlined-format section).
+- Live: none. No provider, Keychain or `.env` access, and no `phase_two` run.
+
+
+Local verification at `8858937` (code at `5df520f`; later commits change only this document), 2026-12-24:
+
+- `make all` exit 0: black, ruff and ty clean. pytest 4114 passed, 1 warning (LangSmith beta notice). Coverage total 95% (14914 statements, 594 missed; 5218 branches, 386 partial).
+- The unwalked-keyword refusal was mutation-checked: with its check disabled, the refusal test fails.
+- Replay of the consumed runs and the per-role review are recorded in the review follow-up section above. The replay used copies only; the real run directories were hashed before and after and are unchanged.
+- Live: none. No provider, Keychain or `.env` access, and no `phase_two` run.
+
+#### Four-role structured smoke (offline, 2026-12-25)
+
+- Mode: `phase_two --structured-roles`, with its own directory `live-evaluation-candidate/structured-role-smoke`. It is exclusive of the other diagnostic modes and does not change `--structured-smoke`. No manifest exists for it, none was created, and nothing was run live. Activation needs a separate manifest approval.
+- Cases, in order: `OrchestratorToolOriented`, `BuilderToolOriented`, `ReviewerToolOriented`, `PlannerToolOriented`. Each is the ToolOriented fixture for its role. The frozen `PROMPTS` list already names the first, second and fourth. It has no reviewer entry, so `ReviewerToolOriented` is the fixture used here. The planner runs last because its format is the largest: 3,552 bytes. The other three roles are orchestrator 1,496, builder 1,349 and reviewer 1,618 bytes.
+- Limits: 4 counts and 4 completions. `completion_limits` are prompt 4, workflow 0, judge 0. Each call is at most 16,000 input and 3,000 output tokens. Spend and admission are $0.124, which is 4 x $0.031. The grant pins exactly these four roles. Every prompt role's budget must be non-null, and the checks for the deadline (180 s) and backstop (60 s) match the researcher smoke. A manifest that names the researcher, or pins any other set, is refused.
+- Ledger bounding (`claim_evaluation`). A completion is admitted only while all of these hold: fewer than `max_completions`; fewer than the purpose limit, with no repeated request digest; `(completions + 1) x $0.031 <= $0.124`, rounded; a settled count for the exact request; no unsettled dispatch, which keeps calls sequential; and settled spend below the spend cap. The admission check is what stops a fifth completion, and a test shows it alone does so when counts and completion caps are raised.
+- Pass rule, unchanged from the researcher smoke and deliberately so: a case passes when its reply is a `TOOLS` decision in which every call names an offered tool, or a `FINAL` or `NEEDS_INPUT` decision of any content. The decision tag is recorded. So a `FINAL` or `NEEDS_INPUT` reply also passes a ToolOriented case. A `TOOLS` reply that names an unoffered tool does not pass.
+- Stop rules, unchanged. A rejected reply (a decoding rejection, or a refusal or `max_tokens` stop) or a missed fixture expectation is recorded, and the next role runs. A provider, transport, timeout or count failure is recorded, and the run stops with no later role sent, so later roles stay untested.
+- Verify-only exits before the claim, after the same `checked_inputs` checks as a live run, which cover every pin, limit, budget and the grant model, and after the relay probe. Refusals that depend on manifest fields after the claim are the adapter's initialization and dispatch checks: policy version, price, budgets, preflight, fixture, rubric, schema pins and the role budget. Verify-only runs the same checks for each of them. The remaining refusals depend on ledger state that the same run writes. Not exercised offline: `Runtime` construction and `record_evaluation_approval` for a four-role grant. The researcher smoke ran that same code live.
+- Tests (`tests/graph/test_structured_roles.py`, 24): the exact-pin manifest passes; the planner-last order holds; ten departures from the frozen scope are refused, along with a null planner budget, the researcher and a plain manifest; all four roles pass with one count and one completion each; a rejected decision and a refusal stop are recorded and the next role still runs; a provider 400 on the second completion stops the run after two completions; no count or completion goes past its cap; the $0.124 admission alone refuses a fifth completion; a wrong builder pin is refused before any connection; verify-only passes and claims nothing.
+- Mutation checks, each caught and restored: role limit 5; planner not last; role budget check removed; rejection stops the run; pins not compared; ledger admission gate removed; provider failure does not stop the run.
+- Not done: no manifest, no run, no claim, no Keychain read, no provider call. Billing is not reconciled, and G5 stays FAILED.
+
+Local verification at `3f263d6` (code; later commits change only this document), 2026-12-25. The CI run at `a7ce978` had one failure, a Linux-only test-order issue in the corrupt-claim test (store directory mode under the runner's umask). Fixed in `3f263d6`:
+
+- `make all` exit 0: black, ruff and ty clean (`.ty-baseline.json`, `--error-on-warning`). pytest 4163 passed, with one LangSmith beta warning. Coverage total 95% (15,019 statements, 590 missed; 5,240 branches, 389 partial).
+- Claim guard: `tests/unit/test_grant_store.py` 25 passed. Eleven mutations caught, with all restored.
+- Four-role mode: `tests/graph/test_structured_roles.py` 24 passed. Seven mutations caught, with all restored.
+- Related suites (phase two, grant store, structured output, count probe, evaluation activation, structured acceptance, structured roles): 341 passed.
+- Old commit: a clone at `0d5ab94` with the consumed manifest `df008df4…` and no run directory passes `--verify-only --structured-smoke` (`Verified offline`). That is the offline half of the replay limit in the merge blocker section. The live step was not run.
+- Live: none. No provider call, Keychain read, or `.env` access. `phase_two` ran only with `--verify-only`, in a scratch clone. The real account store `~/Library/Application Support/navora/consumed-grants` was not created by any test.

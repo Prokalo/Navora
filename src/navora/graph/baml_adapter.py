@@ -8,14 +8,16 @@ against the role's real output contract. Nothing here sends a request.
 import hashlib
 import json
 import math
+import re
 from base64 import urlsafe_b64encode
 from collections.abc import Callable
 from importlib.metadata import files as distribution_files
 from importlib.metadata import version
 from pathlib import Path
 
+from baml_py.errors import BamlError
 from langsmith import tracing_context
-from pydantic import JsonValue, ValidationError
+from pydantic import ValidationError
 
 from navora.baml_client.inlinedbaml import get_baml_files
 from navora.baml_client.sync_client import b as _generated
@@ -46,6 +48,27 @@ b = _generated.with_options(env=OFFLINE_ENV)
 FUNCTIONS = {
     role: f"{role.name.capitalize()}Step" for role in Role if role in ROLE_SCHEMAS
 }
+DECISION_PAYLOADS = {
+    "TOOLS": "tool_calls",
+    "FINAL": "final",
+    "NEEDS_INPUT": "needs_input",
+}
+DECISION_SHAPE = "A decision is exactly one of tools, final or a question"
+JSON_SYNTAX = "Decision is not valid JSON"
+JSON_INTEGRITY = (
+    "Decision JSON contains duplicate keys, non-finite numbers or excessive nesting"
+)
+MARKDOWN_WRAPPER = "Decision has an unsupported Markdown wrapper"
+BAML_PARSE = "BAML could not parse the validated decision"
+_FENCE_LINE = re.compile(r"^[ \t]*(?:```|~~~)", re.MULTILINE)
+_JSON_FENCE = re.compile(
+    r"^[ \t]*(?P<fence>`{3,}|~{3,})(?:json)?[ \t]*\r?\n"
+    r"(?P<body>.*?)\r?\n[ \t]*(?P=fence)[ \t]*\r?$",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
+)
+_STRUCTURE = re.compile(r"[{}\[\]]")
+_WRAPPER_SYNTAX = re.compile(r'[{}\[\]`<>"\\]')
+_INLINE_MARKUP = ("``", "`", "**", "__", "*", "_", "~~")
 
 
 class TransportReply(Record):
@@ -130,41 +153,163 @@ def render(request: ModelRequest) -> list[dict[str, str]]:
     return prompt.body.json()["messages"]
 
 
-def decode(role: Role, raw: str) -> ModelResponse:
-    """Parse a raw model reply into one decision: tool calls, a final candidate, or a question."""
+def _json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON object key")
+    return result
+
+
+def _json_number(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
+
+
+def _parse_json(raw: str):
+    return json.loads(
+        raw,
+        object_pairs_hook=_json_object,
+        parse_float=_json_number,
+        parse_constant=_json_number,
+    )
+
+
+def _ambiguous_prose(prefix: str, suffix: str) -> bool:
+    return suffix.lstrip().startswith((",", ":")) or any(
+        _WRAPPER_SYNTAX.search(part) or part.strip() in {"true", "false", "null"}
+        for part in (prefix, suffix)
+    )
+
+
+def decision_body(raw: str) -> tuple[str, str]:
+    """Locate one JSON document without skipping malformed or competing candidates."""
+    text = raw.strip()
+    fences = _FENCE_LINE.findall(text)
+    if fences:
+        fenced = _JSON_FENCE.search(text)
+        if (
+            len(fences) == 2
+            and fenced
+            and not _ambiguous_prose(text[: fenced.start()], text[fenced.end() :])
+        ):
+            return "json_fence", fenced["body"]
+        return "unsupported_markdown", text
+
+    start = _STRUCTURE.search(text)
+    if not start:
+        return "plain", text
+    prefix = text[: start.start()]
     try:
-        decision = getattr(b.parse, FUNCTIONS[role])(raw)
-    except Exception as error:
-        raise InvalidDecision("Model reply did not parse") from error
-    chosen = [
-        bool(decision.tool_calls),
-        decision.final is not None,
-        decision.needs_input is not None,
-    ]
-    if sum(chosen) != 1:
-        raise InvalidDecision("A decision is exactly one of tools, final or a question")
-    calls = []
-    for call in decision.tool_calls:
+        # Find the document end. The strict decoder still checks the entire selected body.
+        _, end = json.JSONDecoder().raw_decode(text, start.start())
+    except ValueError, RecursionError:
+        return ("prose" if prefix else "plain"), text[start.start() :]
+    suffix = text[end:]
+    if not prefix and not suffix:
+        return "plain", text
+    wrapper = "prose"
+    for mark in _INLINE_MARKUP:
+        if prefix.endswith(mark) and suffix.startswith(mark):
+            prefix, suffix = prefix.removesuffix(mark), suffix.removeprefix(mark)
+            wrapper = "inline_markdown"
+            break
+    if _ambiguous_prose(prefix, suffix) or any(
+        part.strip() and not any(char.isalpha() for char in part)
+        for part in (prefix, suffix)
+    ):
+        return "unsupported_markdown", text
+    return wrapper, text[start.start() : end]
+
+
+def strict_json(text: str):
+    """The one JSON document in `text`; malformed or integrity-breaking JSON is refused."""
+    try:
+        return _parse_json(text)
+    except json.JSONDecodeError:
+        raise InvalidDecision(JSON_SYNTAX) from None
+    except ValueError, RecursionError:
+        raise InvalidDecision(JSON_INTEGRITY) from None
+
+
+def canonical(role: Role, envelope) -> ModelResponse:
+    """Check a parsed decision envelope against the role's canonical contract."""
+    kind = envelope.get("kind") if isinstance(envelope, dict) else None
+    field = DECISION_PAYLOADS.get(kind) if isinstance(kind, str) else None
+    if field is None or set(envelope) != {"kind", field}:
+        raise InvalidDecision(DECISION_SHAPE)
+    payload = envelope[field]
+
+    if kind == "NEEDS_INPUT":
+        if not isinstance(payload, str) or not payload.strip():
+            raise InvalidDecision(DECISION_SHAPE)
+        return ModelResponse(needs_input=payload)
+
+    if kind == "FINAL":
+        if not isinstance(payload, dict):
+            raise InvalidDecision(DECISION_SHAPE)
         try:
-            arguments = json.loads(call.arguments_json or "{}")
-        except json.JSONDecodeError as error:
-            raise InvalidDecision("Tool arguments are not JSON") from error
+            validated = ROLE_SCHEMAS[role][1].model_validate_json(
+                json.dumps(payload), strict=True
+            )
+        except RecursionError:
+            raise InvalidDecision(JSON_INTEGRITY) from None
+        except ValidationError as error:
+            feedback = (
+                "unexpected field"
+                if any(item["type"] == "extra_forbidden" for item in error.errors())
+                else problems(error)
+            )
+            raise InvalidDecision(f"Output failed validation: {feedback}") from None
+        return ModelResponse(final=validated.model_dump(mode="json", exclude_none=True))
+
+    if not isinstance(payload, list) or not payload:
+        raise InvalidDecision(DECISION_SHAPE)
+    calls = []
+    for call in payload:
+        if (
+            not isinstance(call, dict)
+            or set(call) != {"call_id", "name", "arguments_json"}
+            or not all(
+                isinstance(value, str) and value.strip() for value in call.values()
+            )
+        ):
+            raise InvalidDecision(DECISION_SHAPE)
+        try:
+            arguments = _parse_json(call["arguments_json"])
+        except ValueError, RecursionError:
+            raise InvalidDecision("Tool arguments are not JSON") from None
         if not isinstance(arguments, dict):
             raise InvalidDecision("Tool arguments must be an object")
-        calls.append(
-            ToolCall(call_id=call.call_id, name=call.name, arguments=arguments)
-        )
-    final: dict[str, JsonValue] | None = None
-    if decision.final is not None:
-        final = decision.final.model_dump(mode="json", exclude_none=True)
         try:
-            ROLE_SCHEMAS[role][1].model_validate(final)
-        except ValidationError as error:
-            raise InvalidDecision(
-                f"Output failed validation: {problems(error)}"
-            ) from error
+            calls.append(
+                ToolCall(
+                    call_id=call["call_id"], name=call["name"], arguments=arguments
+                )
+            )
+        except ValidationError:
+            raise InvalidDecision("Tool arguments are not JSON") from None
+    return ModelResponse(tool_calls=tuple(calls))
+
+
+def decode(role: Role, raw: str) -> ModelResponse:
+    """Validate a tagged BAML reply before producing the existing graph response."""
+    wrapper, body = decision_body(raw)
+    if wrapper == "unsupported_markdown":
+        raise InvalidDecision(MARKDOWN_WRAPPER)
+    response = canonical(role, strict_json(body))
+    if response.final is None:
+        return response
+    # The native parser fills the BAML transport defaults for the graph.
+    try:
+        decision = getattr(b.parse, FUNCTIONS[role])(body)
+        if decision.kind != "FINAL":
+            raise InvalidDecision(BAML_PARSE)
+    except BamlError, ValidationError:
+        raise InvalidDecision(BAML_PARSE) from None
     return ModelResponse(
-        tool_calls=tuple(calls), final=final, needs_input=decision.needs_input
+        final=decision.final.model_dump(mode="json", exclude_none=True)
     )
 
 
@@ -175,6 +320,14 @@ class BamlModelAdapter:
     or fixture code that maps rendered messages to a reply, and it marks the
     adapter as a mock so the graph's real-inference budget gates still apply.
     """
+
+    @staticmethod
+    def render(request: ModelRequest) -> list[dict[str, str]]:
+        return render(request)
+
+    @staticmethod
+    def decode(role: Role, raw: str) -> ModelResponse:
+        return decode(role, raw)
 
     def __init__(
         self,
@@ -208,7 +361,7 @@ class BamlModelAdapter:
             raise ProviderCancelled("Cancelled before the request", unbilled=True)
         if seconds <= 0:
             raise DeadlineExceeded("No time left for the request", unbilled=True)
-        messages = render(request)
+        messages = self.render(request)
         reply = self.transport(messages, cancel=cancel, seconds=seconds)
         if isinstance(reply, str):
             reply = TransportReply(text=reply)
@@ -220,7 +373,7 @@ class BamlModelAdapter:
                 prompt_digest=prompt_digest(messages),
             )
         try:
-            response = decode(request.role, reply.text)
+            response = self.decode(request.role, reply.text)
         except InvalidDecision as invalid:  # billed, so it keeps what the reply cost
             raise InvalidDecision(
                 str(invalid), usage=reply.usage, provider=provider

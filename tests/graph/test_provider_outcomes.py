@@ -33,8 +33,8 @@ def request(*context):
     )
 
 
-def reply(**decision):
-    return json.dumps({"tool_calls": [], "final": None, "needs_input": None} | decision)
+def reply(kind, **decision):
+    return json.dumps({"kind": kind, **decision})
 
 
 def adapter(outcome, **identity):
@@ -61,7 +61,7 @@ KNOWN = {"provider": "acme", "model_name": "m-1"}
 
 def test_pc09_the_prompt_digest_is_the_hash_of_the_rendered_messages():
     ask = request(note("build it"))
-    model, _ = adapter(reply(needs_input="?"), **KNOWN)
+    model, _ = adapter(reply("NEEDS_INPUT", needs_input="?"), **KNOWN)
     record = model.complete(ask).provider
     expected = hashlib.sha256(
         json.dumps(render(ask), sort_keys=True, separators=(",", ":")).encode()
@@ -74,7 +74,7 @@ def test_pc09_the_prompt_digest_is_the_hash_of_the_rendered_messages():
 
 
 def test_pc09_the_digest_is_stable_for_one_context_and_differs_for_another():
-    model, _ = adapter(reply(needs_input="?"), **KNOWN)
+    model, _ = adapter(reply("NEEDS_INPUT", needs_input="?"), **KNOWN)
     one = model.complete(request(note("build it"))).provider.prompt_digest
     again = model.complete(request(note("build it"))).provider.prompt_digest
     other = model.complete(request(note("build something else"))).provider.prompt_digest
@@ -91,14 +91,15 @@ def test_pc09_an_invalid_decision_carries_the_digest_too():
 def test_pc09_the_transports_record_wins_over_the_adapters_own():
     record = ProviderRecord(provider="acme", model="m-2", request_id="req-1")
     model, _ = adapter(
-        TransportReply(text=reply(needs_input="?"), provider=record), **KNOWN
+        TransportReply(text=reply("NEEDS_INPUT", needs_input="?"), provider=record),
+        **KNOWN,
     )
     assert model.complete(request()).provider == record
 
 
 @pytest.mark.parametrize("known", [{"provider": "acme"}, {"model_name": "m-1"}, {}])
 def test_pc09_a_half_known_identity_records_no_provider(known):
-    model, _ = adapter(reply(needs_input="?"), **known)
+    model, _ = adapter(reply("NEEDS_INPUT", needs_input="?"), **known)
     assert model.complete(request()).provider is None
 
 
@@ -131,6 +132,7 @@ MALFORMED = {
     "json-list": json.dumps([SECRET]),
     "json-scalar": json.dumps(SECRET),
     "tools-and-final": reply(
+        "TOOLS",
         tool_calls=[CALL],
         final={
             "artifacts": ["a"],
@@ -141,10 +143,12 @@ MALFORMED = {
     "binary-ish": SECRET + "\x00\x01\xfe\xff" * 5_000,
     "oversized": SECRET * 200_000,
     "arguments-list": reply(
-        tool_calls=[{"call_id": "c", "name": "t", "arguments_json": f'["{SECRET}"]'}]
+        "TOOLS",
+        tool_calls=[{"call_id": "c", "name": "t", "arguments_json": f'["{SECRET}"]'}],
     ),
     "arguments-not-json": reply(
-        tool_calls=[{"call_id": "c", "name": "t", "arguments_json": f"{{{SECRET}"}]
+        "TOOLS",
+        tool_calls=[{"call_id": "c", "name": "t", "arguments_json": f"{{{SECRET}"}],
     ),
 }
 

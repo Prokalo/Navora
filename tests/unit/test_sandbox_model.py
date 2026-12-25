@@ -405,6 +405,7 @@ def test_s08_the_other_typed_failures_are_rebuilt_from_a_child_reply(
             "provider": None,
             "unbilled": False,
             "retry_after": None,
+            "diagnostic": None,
         } | extra
         return lambda *a, **k: ('{"error": ' + json.dumps(error) + "}").encode()
 

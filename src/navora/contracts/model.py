@@ -7,9 +7,15 @@ conservative-charge rule in `charge` is the single place that decides what a dis
 import math
 from decimal import ROUND_CEILING, Decimal
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import Field, JsonValue, model_validator
+from pydantic import (
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from navora.config import NonEmptyString
 from navora.contracts.state import Budget, Count, Record
@@ -17,6 +23,7 @@ from navora.tools.contracts import ToolCall
 
 Money = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+MODEL_OUTCOME_UNVERIFIED = "model_outcome_unverified"
 
 
 class Usage(Record):
@@ -33,6 +40,50 @@ class ProviderRecord(Record):
     sdk: NonEmptyString | None = None  # e.g. "anthropic 2.22.0"
     prompt_digest: Digest | None = None  # sha256 of the rendered request
     request_id: NonEmptyString | None = None  # the provider's own ID for the request
+
+
+# Anthropic's documented error types; any other provider value is "unrecognized" and never kept.
+ProviderErrorType = Literal[
+    "invalid_request_error",
+    "authentication_error",
+    "billing_error",
+    "permission_error",
+    "not_found_error",
+    "conflict_error",
+    "request_too_large",
+    "rate_limit_error",
+    "api_error",
+    "timeout_error",
+    "overloaded_error",
+    "unrecognized",
+]
+
+
+# Closed causes for the count probe only; a provider message is never kept.
+ProviderReason = Literal["spend_limit", "schema_too_complex", "unrecognized"]
+
+
+class ProviderDiagnostic(Record):
+    """Why a provider call failed, without any provider text: a closed kind, an HTTP status and an allowlisted type."""
+
+    kind: Literal[
+        "http_status",
+        "read_timeout",
+        "operation_deadline",
+        "transport",
+        "relay_rejected",
+    ]
+    http_status: int | None = None
+    error_type: ProviderErrorType | None = None
+    reason: ProviderReason | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_unset_reason(self, handler: SerializerFunctionWrapHandler) -> dict:
+        """An unset reason is left out, so every record that predates it serializes as before."""
+        data = handler(self)
+        if self.reason is None:
+            data.pop("reason", None)
+        return data
 
 
 class ModelResponse(Record):
@@ -210,6 +261,7 @@ class ChargeLimits(Record):
     # False keeps the offline rule: refuse once a ceiling is already reached. True refuses a dispatch whose
     # worst case would cross it, which is what a real provider needs (I6).
     ahead: bool = True
+    stop_on_overrun: bool = False
 
 
 class ChargeTotals(Record):
@@ -221,3 +273,4 @@ class ChargeTotals(Record):
     spec_tokens: Count = 0
     spec_cost_usd: Money = 0.0
     run_cost_usd: Money = 0.0
+    run_overrun: bool = False

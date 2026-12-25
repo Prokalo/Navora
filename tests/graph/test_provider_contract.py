@@ -85,8 +85,8 @@ def request():
     )
 
 
-def reply(**decision):
-    return json.dumps({"tool_calls": [], "final": None, "needs_input": None} | decision)
+def reply(kind, **decision):
+    return json.dumps({"kind": kind, **decision})
 
 
 def scripted(outcome):
@@ -126,15 +126,16 @@ def test_pc02_pc03_a_failure_propagates_unchanged_after_one_request(make, failur
     "raw",
     [
         "not a decision",
-        reply(),
-        reply(needs_input="?", tool_calls=[CALL]),
+        reply("TOOLS", tool_calls=[]),
+        reply("TOOLS", needs_input="?", tool_calls=[CALL]),
         # Parses in BAML; only the Pydantic role contract refuses the empty text.
         reply(
+            "FINAL",
             final={
                 "artifacts": [""],
                 "implementation_notes": ["n"],
                 "self_check_passed": True,
-            }
+            },
         ),
     ],
     ids=["unparsed", "empty", "two-decisions", "breaks-the-role-contract"],
@@ -148,7 +149,7 @@ def test_pc04_an_unusable_reply_is_rejected_after_one_request(make, raw):
 
 @pytest.mark.parametrize("make", ADAPTERS)
 def test_pc05_a_tool_request_is_returned_as_data_for_the_engine_to_judge(make):
-    transport, sent = scripted(reply(tool_calls=[CALL]))
+    transport, sent = scripted(reply("TOOLS", tool_calls=[CALL]))
     (call,) = make(transport).complete(request()).tool_calls
     assert (call.call_id, call.name, call.arguments) == (
         "call-1",
@@ -161,19 +162,20 @@ def test_pc05_a_tool_request_is_returned_as_data_for_the_engine_to_judge(make):
 # PC06 to PC09, cancellation and malformed replies: every adapter, through the protocol only.
 USAGE = Usage(input_tokens=120, output_tokens=30, cost_usd=0.002)
 RECORD = ProviderRecord(provider="acme", model="m-1", request_id="req-42")
-TWO_DECISIONS = reply(needs_input="?", tool_calls=[CALL])
+TWO_DECISIONS = reply("TOOLS", needs_input="?", tool_calls=[CALL])
 BAD_ARGUMENTS = reply(
-    tool_calls=[{"call_id": "c", "name": "t", "arguments_json": "{not json"}]
+    "TOOLS", tool_calls=[{"call_id": "c", "name": "t", "arguments_json": "{not json"}]
 )
 UNUSABLE = {
     "unparsed": "not a decision",
     "two-decisions": TWO_DECISIONS,
     "breaks-the-role-contract": reply(
+        "FINAL",
         final={
             "artifacts": [""],
             "implementation_notes": ["n"],
             "self_check_passed": True,
-        }
+        },
     ),
     "arguments-not-json": BAD_ARGUMENTS,
 }
@@ -181,7 +183,9 @@ UNUSABLE = {
 
 @pytest.mark.parametrize("make", ADAPTERS)
 def test_pc06_a_usable_reply_carries_the_usage_the_transport_reported(make):
-    transport, _ = scripted(TransportReply(text=reply(tool_calls=[CALL]), usage=USAGE))
+    transport, _ = scripted(
+        TransportReply(text=reply("TOOLS", tool_calls=[CALL]), usage=USAGE)
+    )
     assert reported(make, make(transport).complete(request()).usage) == reported(
         make, USAGE
     )
@@ -198,7 +202,7 @@ def test_pc06_an_unusable_reply_still_carries_its_usage(make, raw):
 
 @pytest.mark.parametrize("make", ADAPTERS)
 def test_pc06_a_transport_that_reports_nothing_yields_no_invented_usage(make):
-    transport, _ = scripted(TransportReply(text=reply(tool_calls=[CALL])))
+    transport, _ = scripted(TransportReply(text=reply("TOOLS", tool_calls=[CALL])))
     # Zero here means "not reported": the agent charges it at the reservation, never as free.
     assert make(transport).complete(request()).usage == Usage()
     transport, _ = scripted(TransportReply(text="garbage"))
@@ -232,7 +236,7 @@ def test_pc07_an_adapter_declares_a_window_and_an_output_cap(make):
 
 @pytest.mark.parametrize("make", ADAPTERS)
 def test_pc08_a_call_that_is_already_cancelled_sends_nothing_and_is_unbilled(make):
-    transport, sent = scripted(reply(tool_calls=[CALL]))
+    transport, sent = scripted(reply("TOOLS", tool_calls=[CALL]))
     token = CancelToken()
     token.cancel()
     with pytest.raises(ProviderCancelled) as caught:
@@ -243,7 +247,7 @@ def test_pc08_a_call_that_is_already_cancelled_sends_nothing_and_is_unbilled(mak
 @pytest.mark.parametrize("make", ADAPTERS)
 @pytest.mark.parametrize("seconds", [0, -1])
 def test_pc08_a_call_with_no_time_left_sends_nothing_and_is_unbilled(make, seconds):
-    transport, sent = scripted(reply(tool_calls=[CALL]))
+    transport, sent = scripted(reply("TOOLS", tool_calls=[CALL]))
     with pytest.raises(DeadlineExceeded) as caught:
         make(transport).complete(request(), cancel=NEVER, seconds=seconds)
     assert caught.value.unbilled and sent == []
@@ -255,7 +259,7 @@ def test_pc08_the_transport_gets_the_callers_token_and_deadline(make):
 
     def transport(messages, **kw):
         seen.update(kw)
-        return reply(tool_calls=[CALL])
+        return reply("TOOLS", tool_calls=[CALL])
 
     make(transport).complete(request(), cancel=token, seconds=12.5)
     assert seen["cancel"] is token and seen["seconds"] == 12.5
@@ -305,7 +309,7 @@ def test_pc08_a_cancel_reaches_a_transport_that_is_blocked_in_the_call(make):
 @pytest.mark.parametrize("make", CALLABLE_TRANSPORT)
 def test_pc09_a_transport_supplied_record_is_attached_to_the_outcome(make):
     transport, _ = scripted(
-        TransportReply(text=reply(tool_calls=[CALL]), provider=RECORD)
+        TransportReply(text=reply("TOOLS", tool_calls=[CALL]), provider=RECORD)
     )
     assert make(transport).complete(request()).provider == RECORD
     transport, _ = scripted(TransportReply(text="garbage", provider=RECORD))
@@ -316,5 +320,5 @@ def test_pc09_a_transport_supplied_record_is_attached_to_the_outcome(make):
 
 @pytest.mark.parametrize("make", CALLABLE_TRANSPORT)
 def test_pc09_an_adapter_that_does_not_know_its_model_records_no_provider(make):
-    transport, _ = scripted(reply(tool_calls=[CALL]))
+    transport, _ = scripted(reply("TOOLS", tool_calls=[CALL]))
     assert make(transport).complete(request()).provider is None
