@@ -57,6 +57,16 @@ def _directory(*, create: bool) -> Path | None:
     return current
 
 
+def _claim_directory() -> Path:
+    """The store for a claim or a readiness check: created when missing, and always a directory."""
+    directory = _directory(create=True)
+    if (
+        directory is None
+    ):  # create=True never returns None; the check keeps the type exact
+        raise GrantStoreError("The grant store cannot be created.")
+    return directory
+
+
 def _path(directory: Path, approval_id: str) -> Path:
     return directory / str(UUID(approval_id))  # validates the id: no path separators
 
@@ -84,7 +94,7 @@ def consumed(approval_id: str) -> str | None:
 
 def ready(approval_id: str) -> None:
     """Before any key read: the store is usable and holds no claim for this grant."""
-    directory = _directory(create=True)
+    directory = _claim_directory()
     if not os.access(directory, os.W_OK | os.X_OK):
         raise GrantStoreError("The grant store is not writable.")
     if _existing(directory, approval_id) is not None:
@@ -93,7 +103,7 @@ def ready(approval_id: str) -> None:
 
 def claim(approval_id: str, manifest_sha: str, commit: str) -> None:
     """Consume the grant. Exactly one caller can create the claim; no caller can remove it."""
-    directory = _directory(create=True)
+    directory = _claim_directory()
     record = json.dumps(
         {
             "approval_id": str(UUID(approval_id)),
