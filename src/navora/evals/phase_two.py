@@ -574,7 +574,7 @@ def main() -> int:
 
     require(
         bool(args.keychain_service and args.keychain_account),
-        "Provide the dedicated staged-05 Anthropic workspace Keychain entry.",
+        "Provide the dedicated Anthropic workspace Keychain entry.",
     )
     require(not unsafe_environment(), "The provider environment is not isolated.")
     root = (directory / f"run-{approval.approval_id}").resolve()
