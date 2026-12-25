@@ -658,6 +658,15 @@ Local verification at `7ccd291` (code; later commits change only this document),
 - Live: none. No provider, Keychain or `.env` access, and no `phase_two` run without `--verify-only`.
 
 
+#### Structured smoke live result (2026-12-25)
+
+- Manifest `df008df4f84bfb469c1c730354373aa6e5dc9d0cdc666eebdadebfb39a6046b1` (the owner approved it after free-text corrections to the draft) at commit `0d5ab94`, approval `9d9e1613-77ab-4b08-b74d-1189a075fcc5`, run `1d090f1b-6402-4e14-abda-33f5172b4f35`. Ran once from 02:17:35 to 02:17:41 UTC on 2026-12-25. Exit 0; `local_checks_passed` true. The grant is consumed and was not retried.
+- Evidence: `specs/003-provider-integration/live-evaluation-candidate/structured-output-smoke/run-9d9e1613-77ab-4b08-b74d-1189a075fcc5/evidence.json` (read only; SHA-256 `d79f0925…`).
+- Structural result: `ResearcherToolOriented` passed. The reply was 104 characters, wrapper `plain`, raw JSON `object`, strict result `accepted`. The decision branch was `TOOLS`, and the fixture expectation (which checks the tool named in the call) was met.
+- Usage and cost: 1 count and 1 completion. 2,055 input and 36 output tokens. Settled `responded` on reported usage at `$0.002235` of the `$0.031` reserved. Provider reconciliation is pending.
+- Limits of this result: one case, one run, the researcher format only. The other roles are untested live. Billing is not reconciled against the provider's invoice. G5 stays FAILED.
+- This shows that the researcher's inlined format is accepted for count and completion and that one completion decodes and passes its fixture. It does not show schema-level behaviour for other roles, nor any billing figure.
+
 #### Review follow-up (2026-12-24)
 
 - Probe cause (replaces the earlier statement that the key, prompt and spend limit were not the cause): counts were accepted before and after the refusals in the same run (`control` 757 tokens before; `inline_refs` 2055 and `single_branch` 1648 after), so the key, prompt and spend limit are unlikely explanations. The provider's reason was `unrecognized`. The root cause is not isolated.
