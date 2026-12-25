@@ -19,6 +19,7 @@ from navora.contracts.evaluation import (
 from navora.contracts.intake import SpecIntake
 from navora.contracts.model import ChargeBasis
 from navora.contracts.state import Role
+from navora.evals import grant_store
 from navora.evals.activation import EvaluationAdapter
 from navora.evals.baml_diagnostic import (
     REPLAY_CAPTURE,
@@ -89,6 +90,14 @@ def digest(value: object) -> str:
 def require(condition: bool, reason: str) -> None:
     if not condition:
         raise SystemExit(reason)
+
+
+def _store(action, *args):
+    """A store that cannot be trusted refuses, with no key read and no request."""
+    try:
+        return action(*args)
+    except grant_store.GrantStoreError as error:
+        raise SystemExit(str(error)) from None
 
 
 def checked_inputs(
@@ -534,7 +543,10 @@ def main() -> int:
         load_revocations(revocations) is not None, "Revocation policy cannot be read."
     )
     verify_relay(backend.probe())
-    if args.verify_only:
+    approval_id = str(approval.approval_id)
+    if args.verify_only:  # reads the store, never claims
+        claimed = _store(grant_store.consumed, approval_id)
+        require(claimed is None, f"This approval is already consumed: {claimed}.")
         print(f"Verified offline: {manifest_sha}")
         return 0
 
@@ -547,6 +559,9 @@ def main() -> int:
     require(
         not root.exists(), "This one-shot manifest already has an evidence directory."
     )
+    _store(
+        grant_store.ready, approval_id
+    )  # a bad store or a claim refuses before any key read
     try:
         key = subprocess.check_output(
             [
@@ -569,6 +584,8 @@ def main() -> int:
         "The scoped Keychain credential has an unexpected format.",
     )
 
+    # The claim precedes the run directory, the grant record and every request; nothing releases it.
+    _store(grant_store.claim, approval_id, manifest_sha, head)
     os.umask(0o077)
     root.mkdir(mode=0o700)
     record = {
