@@ -705,7 +705,7 @@ Local verification at `8858937` (code at `5df520f`; later commits change only th
 - Mutation checks, each caught and restored: role limit 5; planner not last; role budget check removed; rejection stops the run; pins not compared; ledger admission gate removed; provider failure does not stop the run.
 - Not done: no manifest, no run, no claim, no Keychain read, no provider call. Billing is not reconciled, and G5 stays FAILED.
 
-Local verification at `a5eb94a` (code; later commits change only this document), 2026-12-25:
+Local verification at `3f263d6` (code; later commits change only this document), 2026-12-25. The CI run at `a7ce978` had one failure, a Linux-only test-order issue in the corrupt-claim test (store directory mode under the runner's umask). Fixed in `3f263d6`:
 
 - `make all` exit 0: black, ruff and ty clean (`.ty-baseline.json`, `--error-on-warning`). pytest 4163 passed, with one LangSmith beta warning. Coverage total 95% (15,019 statements, 590 missed; 5,240 branches, 389 partial).
 - Claim guard: `tests/unit/test_grant_store.py` 25 passed. Eleven mutations caught, with all restored.
