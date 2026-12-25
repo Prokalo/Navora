@@ -123,13 +123,24 @@ def claim(approval_id: str, manifest_sha: str, commit: str) -> None:
         raise GrantStoreError("This approval is already consumed.") from None
     except OSError as error:
         raise GrantStoreError("The grant store is not writable.") from error
+    # The claim file exists from here on, so a failure below leaves the grant consumed.
     try:
-        os.write(fd, record)
-        os.fsync(fd)
-    finally:
-        os.close(fd)  # the claim exists from here on, even if a later step fails
-    directory_fd = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
+        try:
+            view = memoryview(record)
+            while view:  # a short write is continued; no progress is an error
+                written = os.write(fd, view)
+                if written == 0:
+                    raise OSError("The claim could not be written.")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        directory_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError as error:
+        raise GrantStoreError(
+            "The claim could not be made durable; the grant stays consumed."
+        ) from error

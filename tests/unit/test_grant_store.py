@@ -322,3 +322,60 @@ def test_verify_only_refuses_a_consumed_grant(world):
     with pytest.raises(SystemExit, match="already consumed"):
         run(world, verify=True)
     assert keys_read(world) == []
+
+
+REAL_WRITE = os.write
+REAL_FSYNC = os.fsync
+
+
+def test_a_failed_write_after_the_exclusive_create_refuses_and_keeps_the_claim(
+    grant_store_home, monkeypatch
+):
+    def full_disk(*_):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(grant_store.os, "write", full_disk)
+    with pytest.raises(GrantStoreError, match="stays consumed"):
+        grant_store.claim(APPROVAL, "c" * 64, COMMIT)
+    assert claim_path(grant_store_home).exists()
+    monkeypatch.setattr(grant_store.os, "write", REAL_WRITE)
+    with pytest.raises(GrantStoreError, match="already consumed"):
+        grant_store.ready(APPROVAL)
+
+
+def test_a_failed_fsync_after_the_write_refuses_and_keeps_the_claim(
+    grant_store_home, monkeypatch
+):
+    def failing_sync(*_):
+        raise OSError("i/o error")
+
+    monkeypatch.setattr(grant_store.os, "fsync", failing_sync)
+    with pytest.raises(GrantStoreError, match="stays consumed"):
+        grant_store.claim(APPROVAL, "c" * 64, COMMIT)
+    assert claim_path(grant_store_home).exists()
+    monkeypatch.setattr(grant_store.os, "fsync", REAL_FSYNC)
+    with pytest.raises(GrantStoreError, match="already consumed"):
+        grant_store.claim(APPROVAL, "d" * 64, COMMIT)
+
+
+def test_a_short_write_is_continued_until_the_whole_claim_is_written(
+    grant_store_home, monkeypatch
+):
+    def one_byte(fd, data):
+        return REAL_WRITE(fd, bytes(data[:1]))
+
+    monkeypatch.setattr(grant_store.os, "write", one_byte)
+    grant_store.claim(APPROVAL, "c" * 64, COMMIT)
+    record = json.loads(claim_path(grant_store_home).read_bytes())
+    assert record["approval_id"] == APPROVAL
+    assert record["manifest_sha256"] == "c" * 64
+    assert record["commit"] == COMMIT
+
+
+def test_a_write_that_makes_no_progress_refuses_and_keeps_the_claim(
+    grant_store_home, monkeypatch
+):
+    monkeypatch.setattr(grant_store.os, "write", lambda fd, data: 0)
+    with pytest.raises(GrantStoreError, match="stays consumed"):
+        grant_store.claim(APPROVAL, "c" * 64, COMMIT)
+    assert claim_path(grant_store_home).exists()
