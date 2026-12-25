@@ -284,7 +284,7 @@ def test_a_changed_home_does_not_bypass_the_claim(world, monkeypatch, tmp_path):
 
 
 def test_a_corrupt_claim_refuses_before_any_key_read(world):
-    claim_path(world.home).parent.mkdir(parents=True)
+    claim_path(world.home).parent.mkdir(mode=0o700, parents=True)
     claim_path(world.home).write_bytes(b"")
     with pytest.raises(SystemExit, match="already consumed"):
         run(world)
