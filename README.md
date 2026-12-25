@@ -236,3 +236,13 @@ An ambiguous lost live reply holds its charge and permits cancellation only.
 
 Run the scoped activation and relay checks offline with
 `uv run --locked pytest tests/graph/test_evaluation_activation.py tests/unit/test_provider_egress.py`.
+
+### Phase 2 evaluation commands
+
+`python -m navora.evals.phase_two` runs the owner-approved evaluation manifests. Each manifest is a git-ignored pair, `manifest.json` and `preflight.txt`, in a directory under `specs/003-provider-integration/live-evaluation-candidate/`.
+
+- `--verify-only` checks the frozen manifest offline. It needs no credential and sends nothing. Add `--inputs DIR` to check a reviewed copy elsewhere. `--inputs` is accepted only with `--verify-only`.
+- Modes, one at a time: `--structured-smoke` (one researcher case), `--structured-count-probe` (counts only, no completion), and `--structured-roles` (one case each for orchestrator, builder, reviewer and planner, capped at `$0.124`). `--baml-diagnostic` and `--researcher-tool-diagnostic` are the earlier diagnostics. With no mode flag, the remediation manifest runs. `--researcher-tool-diagnostic` also needs `--approve-sanitized-replay`.
+- A live run needs `--owner-approved-manifest <sha256>`, the exact SHA-256 of that directory's `manifest.json`, and `--keychain-service` and `--keychain-account` for the scoped Keychain entry. It refuses if the checkout is not clean or is not at the manifest's commit, and it refuses if the approval is already consumed.
+
+Consumed-grant store: before any credential is read or any request is sent, a live run claims its approval once. The claim is a file at `~/Library/Application Support/navora/consumed-grants/<approval_id>`. The account's home comes from its passwd entry, not `$HOME`, and there is no override. A claim is never released. A run that fails, crashes or is interrupted keeps its grant consumed, and deleting its run directory does not free it. The store is per user and per machine. Do not delete it, because removing it lets the same approved grant run again. `--verify-only` refuses a consumed grant and never creates a claim. For tracked code, commits before `741976a` do not check the store.
