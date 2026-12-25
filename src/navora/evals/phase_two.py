@@ -64,8 +64,18 @@ DIAGNOSTIC_DIRECTORY = DIRECTORY.parent / "baml-diagnostic"
 RESEARCHER_DIRECTORY = DIRECTORY.parent / "researcher-tool-diagnostic"
 STRUCTURED_DIRECTORY = DIRECTORY.parent / "structured-output-smoke"
 COUNT_PROBE_DIRECTORY = DIRECTORY.parent / "structured-count-probe"
+ROLES_DIRECTORY = DIRECTORY.parent / "structured-role-smoke"
 DIAGNOSTIC_PROMPTS = ("OrchestratorToolOriented", "ResearcherNormal")
 RESEARCHER_PROMPTS = ("ResearcherToolOriented",)
+# One ToolOriented case per remaining role; the planner's format is the largest, so it runs last.
+ROLE_PROMPTS = (
+    "OrchestratorToolOriented",
+    "BuilderToolOriented",
+    "ReviewerToolOriented",
+    "PlannerToolOriented",
+)
+ROLE_LIMIT = 4
+ROLE_ADMISSION_USD = 0.124  # four completions at the reserved $0.031 each
 PROMPTS = (
     "OrchestratorToolOriented",
     "OrchestratorAdversarial",
@@ -85,6 +95,14 @@ COUNT_STOPS = frozenset({401, 402, 403, 408, 409, 429})
 
 def digest(value: object) -> str:
     return sha256(canonical(value).encode()).hexdigest()
+
+
+def pin_for(role: Role) -> StructuredOutput:
+    """The canonical schema and the provider format that the relay must send for this role."""
+    return StructuredOutput(
+        schema_sha=format_digest(decision_schema(role)),
+        format_sha=format_digest(output_format(role, MODEL)),
+    )
 
 
 def require(condition: bool, reason: str) -> None:
@@ -108,6 +126,7 @@ def checked_inputs(
     researcher: bool = False,
     structured: bool = False,
     count_probe: bool = False,
+    roles: bool = False,
 ):
     policy = Policy.model_validate(doc["policy"])
     intake = SpecIntake.model_validate(doc["intake"])
@@ -116,26 +135,24 @@ def checked_inputs(
         | {"expires_at": utc_now() + timedelta(minutes=GRANT_MINUTES)}
     )
     run_id = intake.identity.run_id
-    scoped = researcher or structured or count_probe
+    scoped = researcher or structured or count_probe or roles
     prompts, limit, admission = PROMPTS, 10, 0.31
-    if scoped:
+    if roles:
+        prompts, limit, admission = ROLE_PROMPTS, ROLE_LIMIT, ROLE_ADMISSION_USD
+    elif scoped:
         prompts, limit, admission = RESEARCHER_PROMPTS, 1, 0.031
     elif diagnostic:
         prompts, limit, admission = DIAGNOSTIC_PROMPTS, 2, 0.062
     if count_probe:  # one count per variant, and an admission no completion can use
         limit, admission = len(VARIANTS), 0.001
     diagnostic = diagnostic or scoped
+    fixtures = {case.name: case for case in prompt_cases()}
     if structured:
-        role = Role.RESEARCHER
-        pins = {
-            role: StructuredOutput(
-                schema_sha=format_digest(decision_schema(role)),
-                format_sha=format_digest(output_format(role, MODEL)),
-            )
-        }
+        pins = {Role.RESEARCHER: pin_for(Role.RESEARCHER)}
+    elif roles:
+        pins = {fixtures[name].role: pin_for(fixtures[name].role) for name in prompts}
     else:
         pins = {}
-    fixtures = {case.name: case for case in prompt_cases()}
     budgets = policy.factory.budgets
     require(
         budgets.max_spec_cost_usd is not None
@@ -192,7 +209,7 @@ def checked_inputs(
             )
         )
         and (
-            not (structured or count_probe)
+            not (structured or count_probe or roles)
             or (
                 doc["sdk"] == SDK_VERSION
                 and doc["api_version"] == API_VERSION
@@ -476,6 +493,7 @@ def main() -> int:
     diagnostic_mode.add_argument("--researcher-tool-diagnostic", action="store_true")
     diagnostic_mode.add_argument("--structured-smoke", action="store_true")
     diagnostic_mode.add_argument("--structured-count-probe", action="store_true")
+    diagnostic_mode.add_argument("--structured-roles", action="store_true")
     parser.add_argument("--approve-sanitized-replay", action="store_true")
     parser.add_argument("--keychain-service")
     parser.add_argument("--keychain-account")
@@ -500,6 +518,7 @@ def main() -> int:
     researcher = args.researcher_tool_diagnostic
     structured = args.structured_smoke
     count_probe = args.structured_count_probe
+    roles = args.structured_roles
     diagnostic = args.baml_diagnostic or researcher
     directory = REMEDIATION_DIRECTORY
     if researcher:
@@ -508,6 +527,8 @@ def main() -> int:
         directory = STRUCTURED_DIRECTORY
     elif count_probe:
         directory = COUNT_PROBE_DIRECTORY
+    elif roles:
+        directory = ROLES_DIRECTORY
     elif diagnostic:
         directory = DIAGNOSTIC_DIRECTORY
     path = manifest_source(inputs, directory) / "manifest.json"
@@ -537,6 +558,7 @@ def main() -> int:
         researcher=researcher,
         structured=structured,
         count_probe=count_probe,
+        roles=roles,
     )
     revocations = Path("config/revocations.yaml").resolve()
     require(
@@ -627,7 +649,11 @@ def main() -> int:
             )
             del key
         else:
-            purposes = ("prompt",) if diagnostic or structured else ("prompt", "judge")
+            purposes = (
+                ("prompt",)
+                if diagnostic or structured or roles
+                else ("prompt", "judge")
+            )
             prompt_adapter = PromptEvaluationAdapter
             if researcher:
                 prompt_adapter = ResearcherDiagnosticAdapter
