@@ -29,15 +29,12 @@ from navora.sandbox.provider_egress import API_VERSION
 REPO = Path(__file__).resolve().parents[2]
 REPOSITORY_REF = "repository:spec-003.6-synthetic"
 FIXTURES = REPO / "tests/graph/fixtures"
-STAGE_ONE_POLICY = (
-    REPO
-    / "specs/003-provider-integration/live-evaluation-candidate/structured-role-smoke/manifest.json"
+G5_FIXTURES = FIXTURES / "g5"
+STAGE_ONE_POLICY = G5_FIXTURES / "policy_stage_one.json"
+STAGE_TWO_POLICY = G5_FIXTURES / "policy_stage_two.json"
+STAGE_ONE_CALIBRATION = json.loads(
+    (G5_FIXTURES / "calibration_fixtures.json").read_text()
 )
-STAGE_TWO_POLICY = (
-    REPO
-    / "specs/003-provider-integration/live-evaluation-candidate/staged-05/manifest.json"
-)
-STAGE_ONE_CALIBRATION = json.loads(STAGE_TWO_POLICY.read_text())["calibration_fixtures"]
 FIXTURE_FILES = {
     "l1": "evaluation_l1_intake.json",
     "l3-integration-failure": "evaluation_l3_intake.json",
@@ -60,7 +57,7 @@ STAGE_ONE_SPEC = {
 
 def policy_for(stage: int) -> Policy:
     source = STAGE_TWO_POLICY if stage == 2 else STAGE_ONE_POLICY
-    return Policy.model_validate(json.loads(source.read_text())["policy"])
+    return Policy.model_validate(json.loads(source.read_text()))
 
 
 def intake(policy: Policy, project_id, spec: dict) -> SpecIntake:
@@ -114,7 +111,7 @@ def approval_fields(
 
 def common(policy, commit: str, fields: dict, stage: int) -> dict:
     spec = workflow_stage.STAGES[stage]
-    return {
+    doc = {
         "state": "draft_only_approval_not_recorded",
         "commit": commit,
         "policy": policy.model_dump(mode="json"),
@@ -127,11 +124,10 @@ def common(policy, commit: str, fields: dict, stage: int) -> dict:
         "per_operation_deadline_seconds": CALL_SECONDS,
         "activation_expires_after_minutes": GRANT_MINUTES,
         "capture": spec["capture"],
-        "operator_stop": {
-            "idle_seconds": 120,
-            "settled_usd": workflow_stage.SETTLED_STOP_USD,
-        },
     }
+    if stage == 2:  # the settled stop is enforced by the stage-2 adapter only
+        doc["operator_stop"] = {"settled_usd": workflow_stage.SETTLED_STOP_USD}
+    return doc
 
 
 def stage_one_document(commit: str, preflight: bytes) -> dict:

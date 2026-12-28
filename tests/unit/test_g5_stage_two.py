@@ -9,12 +9,10 @@ import pytest
 
 from navora.contracts.model import ChargeBasis
 from navora.evals import workflow_stage as ws
+from navora.evals.evaluators import judge_passes
 
 ROOT = Path(__file__).resolve().parents[2]
-SMOKE = (
-    ROOT
-    / "specs/003-provider-integration/live-evaluation-candidate/structured-role-smoke/manifest.json"
-)
+STAGE_ONE_POLICY = ROOT / "tests/graph/fixtures/g5/policy_stage_one.json"
 
 
 class FakeLedger:
@@ -347,7 +345,7 @@ def test_mock_approval_passes_through_without_a_pending_approval():
 
 
 def test_checked_g5_refuses_the_wrong_policy_and_scope():
-    doc = json.loads(SMOKE.read_text())
+    doc = {"policy": json.loads(STAGE_ONE_POLICY.read_text())}
     with pytest.raises(SystemExit):
         ws.checked_g5(doc, b"", 2)  # the role-smoke policy is not the stage-2 policy
 
@@ -360,3 +358,78 @@ def test_stage_one_gate_refuses_a_missing_manifest(tmp_path, monkeypatch):
         )
         == "the stage-1 manifest is missing"
     )
+
+
+def stage_two_passes(monkeypatch):
+    def run_all(models, runs, doc, record, root):
+        record["workflows"] += [
+            {"case": name, "status": "COMPLETED", "passed": True}
+            for name in ("l1", "l3-integration-failure")
+        ]
+        return True
+
+    monkeypatch.setattr(ws, "run_workflows", run_all)
+
+
+def test_a_failure_while_ending_the_grant_is_a_failure_and_is_raised(
+    stubs, monkeypatch, tmp_path
+):
+    stage_two_passes(monkeypatch)
+
+    def boom(self, approval):
+        raise RuntimeError("store closed")
+
+    monkeypatch.setattr(FakeLedger, "end_evaluation", boom)
+    with pytest.raises(RuntimeError, match="store closed"):
+        ws.run_stage_two(
+            cases(), SimpleNamespace(), FakeApproval(), "key", b"", None, {}, tmp_path
+        )
+    evidence = json.loads((tmp_path / "evidence.json").read_text())
+    assert (
+        evidence["local_checks_passed"] is False
+    )  # all workflows passed, but the grant did not end
+    assert evidence["failure"] == "RuntimeError"
+
+
+def test_a_runtime_that_cannot_be_built_after_the_claim_is_recorded_and_raised(
+    stubs, monkeypatch, tmp_path
+):
+    class Unbuildable:
+        def __init__(self, **kwargs):
+            raise OSError("revocations unreadable")
+
+    monkeypatch.setattr(ws, "Runtime", Unbuildable)
+    record = {"local_checks_passed": True}  # a stale pass must not survive
+    with pytest.raises(OSError):
+        ws.run_stage_two(
+            cases(),
+            SimpleNamespace(),
+            FakeApproval(),
+            "key",
+            b"",
+            None,
+            record,
+            tmp_path,
+        )
+    evidence = json.loads((tmp_path / "evidence.json").read_text())
+    assert evidence["failure"] == "OSError"
+    assert evidence["local_checks_passed"] is False
+
+
+@pytest.mark.parametrize(
+    ("score", "passed"),
+    [(0.80, True), (0.8000001, True), (0.7999999, False), (0.79, False)],
+)
+def test_the_judge_minimum_is_inclusive_at_0_80_on_each_required_dimension(
+    score, passed
+):
+    scores = [
+        {"key": "faithfulness", "score": 1.0},
+        {"key": "instruction_adherence", "score": score},
+    ]
+    assert judge_passes(scores, 0.80) is passed
+    swapped = [
+        {"key": "faithfulness", "score": score},
+        {"key": "instruction_adherence", "score": 1.0},
+    ]
+    assert judge_passes(swapped, 0.80) is passed

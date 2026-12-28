@@ -59,7 +59,7 @@ STAGES: dict[int, dict[str, Any]] = {
         "retries": (0, 0, 0),
         "limits": {"workflow": 0, "prompt": 20, "judge": 3},
         "counts": 23,
-        "capture": "structural_metadata_only",
+        "capture": "structural_metadata_and_judge_reasons",
     },
     2: {
         "directory": DIRECTORY.parent / "g5-stage-2",
@@ -306,8 +306,10 @@ def _checked_g5(doc: dict, preflight: bytes, stage: int):
         and doc["sdk_read_backstop_seconds"] == READ_BACKSTOP
         and doc["per_operation_deadline_seconds"] == CALL_SECONDS
         and doc["activation_expires_after_minutes"] == GRANT_MINUTES
-        and doc["capture"] == spec["capture"],
-        f"Stage {stage} provider, SDK or deadline fields differ from the approved scope.",
+        and doc["capture"] == spec["capture"]
+        and doc.get("operator_stop")
+        == ({"settled_usd": SETTLED_STOP_USD} if stage == 2 else None),
+        f"Stage {stage} provider, SDK, deadline, capture or operator stop fields differ from the approved scope.",
     )
     if stage == 2:
         require(
@@ -535,28 +537,38 @@ def run_workflows(models, runs, doc, record, root) -> bool:
 def run_stage_two(
     doc, policy, approval, key, preflight, revocations, record, root
 ) -> bool:
-    """The live stage-2 body, after the claim. Its finally always ends the grant and records what ran."""
+    """The live stage-2 body, after the claim. Its finally always ends the grant and records what ran.
+
+    A failure anywhere after the claim is recorded as a failure with local checks not passed, and is
+    re-raised so the caller exits non-zero. A failure while ending the grant is re-raised too.
+    """
     fields = doc["grant_fields"]
+    record["local_checks_passed"] = False
     runs = []
-    for index, case in enumerate(doc["workflows"]):
-        repository = root / f"synthetic-repository-{index}"
-        repository.mkdir()
-        world = MockWorld(**case["mock_backend"])
-        transport = MockTelegram()
-        runtime = Runtime(
-            database=root / "navora.db",
-            repository=repository,
-            workspaces=root / f"workspaces-{index}",
-            policy=policy,
-            model=MockModel(world),
-            backend=world,
-            transport=transport,
-            repository_ref=fields["repository_ref"],
-            revocations=revocations,
-        )
-        world.bind(runtime.ledger)
-        runs.append((runtime, transport))
-    ledger = runs[0][0].ledger
+    try:
+        for index, case in enumerate(doc["workflows"]):
+            repository = root / f"synthetic-repository-{index}"
+            repository.mkdir()
+            world = MockWorld(**case["mock_backend"])
+            transport = MockTelegram()
+            runtime = Runtime(
+                database=root / "navora.db",
+                repository=repository,
+                workspaces=root / f"workspaces-{index}",
+                policy=policy,
+                model=MockModel(world),
+                backend=world,
+                transport=transport,
+                repository_ref=fields["repository_ref"],
+                revocations=revocations,
+            )
+            world.bind(runtime.ledger)
+            runs.append((runtime, transport))
+        ledger = runs[0][0].ledger
+    except BaseException as error:
+        record["failure"] = type(error).__name__
+        write_evidence(root, record)
+        raise
     approval = approval.model_copy(
         update={"expires_at": ledger.clock() + timedelta(minutes=GRANT_MINUTES)}
     )
@@ -603,6 +615,10 @@ def run_stage_two(
                 and not record["not_run"]
                 and all(item.get("passed") is True for item in record["workflows"])
             )
+        except BaseException as error:
+            record["failure"] = type(error).__name__
+            record["local_checks_passed"] = False
+            raise
         finally:
             write_evidence(root, record)
     return record["local_checks_passed"]

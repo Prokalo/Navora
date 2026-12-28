@@ -23,17 +23,14 @@ from navora.ledger.store import Ledger
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests/graph/fixtures"
-SMOKE = (
-    ROOT
-    / "specs/003-provider-integration/live-evaluation-candidate/structured-role-smoke/manifest.json"
-)
+G5_FIXTURES = FIXTURES / "g5"
 CALIBRATION = ["faithful_and_adherent", "contradiction", "ignores_format"]
 COMMIT = "a" * 40
 MANIFEST_SHA = "b" * 64
 
 
 def grant():
-    fields = json.loads(SMOKE.read_text())["grant_fields"]
+    fields = json.loads((G5_FIXTURES / "grant_fields_stage_one.json").read_text())
     return EvaluationApproval.model_validate(
         fields | {"expires_at": "2026-12-28T18:00:00+00:00"}
     )

@@ -91,6 +91,7 @@ STAGE_ONE_CHANGES = {
     "backstop": (("sdk_read_backstop_seconds",), 1),
     "deadline": (("per_operation_deadline_seconds",), 600),
     "capture": (("capture",), "trajectory_outputs_and_judge_reasons"),
+    "operator_stop": (("operator_stop",), {"settled_usd": 0.5}),
 }
 
 STAGE_TWO_CHANGES = {
@@ -124,6 +125,7 @@ STAGE_TWO_CHANGES = {
     "api_version": (("api_version",), "2000-01-01"),
     "deadline": (("per_operation_deadline_seconds",), 600),
     "capture": (("capture",), "structural_metadata_only"),
+    "operator_stop_settled": (("operator_stop", "settled_usd"), 1.0),
     "stage1_keys": (("stage1",), {"manifest_sha256": "1" * 64}),
 }
 

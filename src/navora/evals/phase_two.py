@@ -728,6 +728,12 @@ def main() -> int:
                     strict=True,
                 )
             )
+        except (
+            BaseException
+        ) as error:  # a grant that did not end is a failure, never a pass
+            record["failure"] = type(error).__name__
+            record["local_checks_passed"] = False
+            raise
         finally:
             write_evidence(root, record)
     # A refused variant is data: the count probe exits 0 once it has run to the end.

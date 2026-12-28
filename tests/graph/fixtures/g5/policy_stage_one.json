@@ -1,0 +1,188 @@
+{
+  "factory": {
+    "retries": {
+      "runtime": 0,
+      "model_correction": 0,
+      "specification": 0,
+      "diagnostic_rounds": 1
+    },
+    "execution_defaults": {
+      "max_steps": 10,
+      "max_tool_calls": 30,
+      "inactivity_timeout_seconds": 900.0,
+      "absolute_timeout_seconds": 3600.0
+    },
+    "concurrency": {
+      "global_max_active_agents": 3,
+      "per_run_max_active_agents": 3
+    },
+    "budgets": {
+      "max_spec_tokens": 190000,
+      "max_spec_cost_usd": 0.8,
+      "max_run_cost_usd": 1.5
+    },
+    "persistence": {
+      "database": "navora.db",
+      "startup_reconciliation": true
+    },
+    "tests": {
+      "unit": [
+        "tests/unit/a",
+        "tests/unit/b"
+      ],
+      "integration": [
+        "tests/interface"
+      ],
+      "parent": [
+        "tests/acceptance",
+        "tests/unit/a"
+      ]
+    },
+    "prices": {
+      "anthropic/claude-haiku-4-5-20251001": {
+        "input_per_mtok": 1.0,
+        "output_per_mtok": 5.0
+      }
+    }
+  },
+  "context": {
+    "warning_threshold": 0.35,
+    "quality_threshold": 0.4,
+    "compaction_target": 0.25,
+    "enforce_quality_threshold": false,
+    "compaction_mode": "deterministic",
+    "semantic_summarization": false,
+    "automatic_rollover": false
+  },
+  "notifications": {
+    "channel": "telegram",
+    "transport": "mock",
+    "inactivity_warning_ratio": 0.75,
+    "absolute_warning_ratio": 0.75,
+    "context_thresholds": [
+      0.35,
+      0.4
+    ],
+    "deduplicate": true,
+    "emit_progress_events": true,
+    "emit_context_alerts": true
+  },
+  "security": {
+    "authorization": {
+      "default_policy": "deny",
+      "allow_unrestricted_shell": false,
+      "allow_agent_policy_changes": false
+    },
+    "isolation": {
+      "workspace_scoped": true,
+      "sandbox_required_for_untrusted_execution": true,
+      "network_default": "deny",
+      "allowed_destinations": []
+    },
+    "secrets": {
+      "expose_to_model": false,
+      "redact_from_logs": true
+    },
+    "human_approval": {
+      "channel": "telegram",
+      "expiration_seconds": 86400,
+      "single_use": true,
+      "bind_to_commit": true,
+      "revalidate_required_checks": true,
+      "allowed_actors": [
+        "owner"
+      ],
+      "allowed_chats": [
+        "chat"
+      ]
+    },
+    "audit": {
+      "enabled": true,
+      "append_only": true,
+      "fail_closed": true
+    }
+  },
+  "tools": {
+    "timeouts": {
+      "read_only": {
+        "inactivity_seconds": 30.0,
+        "absolute_seconds": 120.0
+      },
+      "model_inference": {
+        "inactivity_seconds": 180.0,
+        "absolute_seconds": 600.0
+      },
+      "tests": {
+        "inactivity_seconds": 300.0,
+        "absolute_seconds": 1800.0
+      }
+    }
+  },
+  "agents": {
+    "orchestrator": {
+      "agent": "orchestrator",
+      "execution": {
+        "max_steps": null,
+        "max_tool_calls": null,
+        "inactivity_timeout_seconds": null,
+        "absolute_timeout_seconds": null
+      },
+      "budgets": {
+        "max_total_tokens": 190000,
+        "max_cost_usd": 0.35
+      }
+    },
+    "researcher": {
+      "agent": "researcher",
+      "execution": {
+        "max_steps": null,
+        "max_tool_calls": null,
+        "inactivity_timeout_seconds": null,
+        "absolute_timeout_seconds": null
+      },
+      "budgets": {
+        "max_total_tokens": 190000,
+        "max_cost_usd": 0.35
+      }
+    },
+    "planner": {
+      "agent": "planner",
+      "execution": {
+        "max_steps": null,
+        "max_tool_calls": null,
+        "inactivity_timeout_seconds": null,
+        "absolute_timeout_seconds": null
+      },
+      "budgets": {
+        "max_total_tokens": 190000,
+        "max_cost_usd": 0.35
+      }
+    },
+    "builder": {
+      "agent": "builder",
+      "execution": {
+        "max_steps": null,
+        "max_tool_calls": null,
+        "inactivity_timeout_seconds": null,
+        "absolute_timeout_seconds": null
+      },
+      "budgets": {
+        "max_total_tokens": 190000,
+        "max_cost_usd": 0.35
+      }
+    },
+    "reviewer": {
+      "agent": "reviewer",
+      "execution": {
+        "max_steps": null,
+        "max_tool_calls": null,
+        "inactivity_timeout_seconds": null,
+        "absolute_timeout_seconds": null
+      },
+      "budgets": {
+        "max_total_tokens": 190000,
+        "max_cost_usd": 0.35
+      }
+    }
+  }
+}

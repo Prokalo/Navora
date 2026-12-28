@@ -34,10 +34,6 @@ from navora.sandbox import provider_egress
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "tests/graph/fixtures"
-STAGED_05 = (
-    REPO
-    / "specs/003-provider-integration/live-evaluation-candidate/staged-05/manifest.json"
-)
 REPOSITORY_REF = "repository:spec-003.6-synthetic"
 REVOCATIONS = REPO / "config/revocations.yaml"
 FIXTURE_FILES = {
