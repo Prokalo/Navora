@@ -117,6 +117,7 @@ def responder(relay_log: list):
         assert body["output_config"]["format"] == output_format(role, MODEL)
         relay_log.append(role.value)
         fault = PENDING.get("fault")
+        STATE["sent"].append((role.value, fault))
         if fault == "transient":
             return provider_error(529, "overloaded_error")
         text = (
@@ -146,7 +147,7 @@ def stage_two(tmp_path, monkeypatch, relay_operations):  # noqa: F811
     monkeypatch.setattr(activation, "relay_pipes", recording)
     monkeypatch.setattr(workflow_stage, "Runtime", Routed)
     STATE.clear()
-    STATE.update(calls=[], counts=[], before_count=None, seen={}, faults={})
+    STATE.update(calls=[], counts=[], sent=[], before_count=None, seen={}, faults={})
     doc = stage_two_document(
         "0" * 40, PREFLIGHT, {"manifest_sha256": "1" * 64, "approval_id": str(uuid4())}
     )
@@ -380,3 +381,111 @@ def test_a_workflow_whose_start_raises_is_recorded_as_interrupted(
         "l3-integration-failure"
     ]  # only the never-started workflow is not run
     assert record["failure"] == "RuntimeError"
+
+
+# One task is its routed calls, in order: each role's calls follow this pattern in turn.
+CORRECTION_ONLY = (
+    "invalid",
+    None,
+)  # a correction, then the valid reply: two completions per task
+EVERY_RETRY = (
+    "transient",
+    "invalid",
+    "transient",
+    None,
+)  # a runtime retry, a correction, a runtime retry, valid
+ROLES = ("orchestrator", "researcher", "planner", "builder", "reviewer")
+
+
+def scripted(pattern, *rejected):
+    """Each role takes `pattern` per task; the reviewer calls named in `rejected` reject their proposal."""
+    faults = {
+        (role, call): pattern[(call - 1) % len(pattern)]
+        for role in ROLES
+        for call in range(1, 81)
+    }
+    faults.update({("reviewer", call): "disapprove" for call in rejected})
+    return faults
+
+
+def raised(approval, limit):
+    """A test-only copy of the approval with every allowance raised, so the retry maximum is not capped."""
+    per_call = approval.price.cost(
+        approval.max_input_tokens, approval.max_output_tokens
+    )
+    return approval.model_copy(
+        update={
+            "max_counts": limit,
+            "max_completions": limit,
+            "completion_limits": {**approval.completion_limits, "workflow": limit},
+            "admission_usd": round(limit * per_call, 9),
+            "spend_usd": round(limit * per_call, 9),
+        }
+    )
+
+
+def test_every_correction_and_rework_reaches_the_frozen_workflow_limit(stage_two):
+    env = stage_two
+    STATE["faults"] = scripted(
+        CORRECTION_ONLY, 2
+    )  # L1's first reviewer rejects, so its specification is reworked
+    result, record = run(env)
+    assert result is False
+    sent = STATE["sent"]
+    # L1: 1 orchestrator + 2 builder + 2 reviewer tasks, one correction each: 10 completions.
+    assert record["workflows"][0]["status"] == "COMPLETED"
+    assert sum(1 for _, fault in sent[:10] if fault == "invalid") == 5
+    # L3 takes the remaining 25; the 36th workflow claim is refused before it is sent.
+    assert record["workflows"][1]["status"] != "COMPLETED"
+    assert len(sent) == 35 == len(env["relayed"])
+    assert (
+        sum(1 for item in record["dispatches"] if item["purpose"] == "workflow") == 35
+    )
+    assert sum(1 for item in record["dispatches"] if item["purpose"] == "judge") == 1
+    assert record["request_totals"] == {
+        "counts": 37,
+        "completions": 36,
+    }  # the refused call took a count
+    assert not Ledger(env["root"] / "navora.db").evaluation_active(
+        EvaluationApproval.model_validate(
+            json.loads((env["root"] / "evidence.json").read_text())["grant"]
+        )
+    )
+
+
+def test_every_permitted_retry_measured_without_the_stage_caps(stage_two, monkeypatch):
+    env = stage_two
+    env["approval"] = raised(env["approval"], 200)
+    monkeypatch.setattr(
+        workflow_stage, "SETTLED_STOP_USD", 100.0
+    )  # test-only: the $0.50 stop is not the subject
+    STATE["faults"] = scripted(
+        EVERY_RETRY, 4, 12
+    )  # one rejection in each workflow: L1 reviewer #1, L3 reviewer #1
+    result, record = run(env)
+    assert result is True, record.get("failure")
+    assert [item["status"] for item in record["workflows"]] == [
+        "COMPLETED",
+        "COMPLETED",
+    ]
+    sent = STATE["sent"]
+    tasks = sum(1 for _, fault in sent if fault == "invalid")  # one correction per task
+    assert (
+        tasks == 5 + 15
+    )  # L1: 1 orchestrator + 2 builder + 2 reviewer; L3: 13 first pass + 2 rework
+    assert (
+        sum(1 for _, fault in sent if fault == "transient") == 2 * tasks
+    )  # one runtime retry per operation
+    calls = workflow_calls(
+        env
+    )  # routed calls including retries: the reworked reviewers show as extra tasks
+    assert (
+        calls["l1"]["reviewer"] == 8
+        and calls["l3-integration-failure"]["reviewer"] == 20
+    )
+    assert len(sent) == 4 * tasks  # every task used exactly four completions
+    assert len(sent[:20]) == 20 and sum(1 for _, f in sent[:20] if f == "invalid") == 5
+    assert record["request_totals"] == {
+        "counts": 82,
+        "completions": 82,
+    }  # 80 workflow + 2 judge
