@@ -730,3 +730,81 @@ Local verification at `d0a0957` (code; the commit that records this result chang
 - `make all` exit 0: black, ruff and ty clean (`.ty-baseline.json`, `--error-on-warning`). pytest 4167 passed, with one LangSmith beta warning. Coverage total 95% (15,027 statements, 590 missed; 5,244 branches, 389 partial).
 - PR #39 at `d0a0957`: all 29 check runs report success on the head commit.
 
+
+## G5 two-stage evaluation (offline preparation)
+
+Status: code and offline tests only. Nothing has run: no manifest is written or approved, no
+live call is made, no key is read, nothing is activated and nothing is merged. Measured
+workflow counts for the happy path and the worst case are not yet recorded.
+
+- **Stage 1** (`phase_two --g5-stage-1`, directory `live-evaluation-candidate/g5-stage-1`):
+  the 20 prompt cases in `prompt_cases()` order, then the three calibrations. 23 counts and 23
+  completions; completion limits prompt 20, judge 3, workflow 0; admission and spend \$0.713
+  (23 x \$0.031). Retries and corrections are 0. `structured_outputs` pins all five roles; judge
+  requests stay unpinned. Pass rule unchanged: every case and calibration must pass. A rejected
+  reply is recorded and later cases still run. A provider, timeout or count failure stops the stage.
+- **Stage 2** (`phase_two --g5-stage-2`, directory `live-evaluation-candidate/g5-stage-2`): the
+  L1 workflow, then the L3 workflow, through the Runtime and the workflow adapter. One judge
+  verdict per completed workflow. 37 counts and 37 completions; limits workflow 35, judge 2,
+  prompt 0; admission and spend \$1.147. The policy has one runtime retry, one model correction
+  and one specification retry, as in staged-05. Fixtures, expected trajectories and mock backends
+  are pinned by digest in `navora.evals.workflow_stage`; the L1 and L3 fixtures match staged-05
+  except for an appended requirement sentence each. A workflow that does not complete, or scores
+  below 0.80 on either judge dimension, fails, and L3 is then not run.
+- **Stop rules.** Every call is bounded to 180 s in `WorkflowStageAdapter`: the Runtime passes up
+  to the policy's 600 s model absolute, so the bound is enforced in the adapter. Settled spend of
+  \$0.50 ends the grant before the next dispatch. A safety, denied-execution, ledger or unsettled
+  or uncharged-charge failure stops everything. The staged-05 external supervisor is not ported;
+  its 120 s idle stop, shorter than the 180 s deadline, interrupted a billed call. Parts that did
+  not run are recorded as `not_run`.
+- **Gate.** Before any key read or claim, stage 2 refuses unless stage 1 really passed: the
+  stage-1 manifest matches its pinned SHA-256; its consumed claim has the same manifest SHA-256
+  and commit; its evidence has the same manifest and commit, `local_checks_passed` true, no
+  failure, and exactly the 23 expected cases passed; and its ledger, opened read-only, holds 23
+  counts, 23 completions, and 23 dispatches settled on reported usage. `--verify-only` on stage 2
+  exits 0 before stage 1 has run and prints that the gate is not yet satisfied. The live path
+  does not have that leniency.
+
+## Known limitation: five historical runs
+
+The runs are retry-02, run-245dbacf, staged-03, staged-04 and staged-05. The owner reports that
+current code cannot load them. That was not reproduced. Copies of each `navora.db` (never the
+originals) open with the ledger, replay, trajectory and safety checks; the evaluation grant
+totals match the evidence (retry-02 6, run-245dbacf 3, staged-03 32, staged-04 30, staged-05 40
+completions); the Runtime builds; and an offline resume completes. The same holds at `77628b0`,
+so the limitation is not from this work. The exact cause of the owner's observed failure is
+unidentified: the failing command and its traceback are needed. Not affected: `evidence.json`,
+`CLOSEOUT.md` and `REVIEW.md` in each run directory remain readable. Not changed by this work.
+
+## Known limitation: machine-local replay protection
+
+The one-time claim is a file in the per-account store
+`~/Library/Application Support/navora/consumed-grants`. The store is per user and per machine,
+and whoever deletes it can replay a grant. Commits before `741976a` lack the guard. Required
+mitigation before any further live run: rotate the Anthropic key, revoke the old key, and store
+the new key under a different Keychain entry name.
+
+## Before merge (owner)
+
+- [ ] Anthropic API key rotation: **NOT done**. The old key is not revoked.
+- [ ] Provider billing reconciliation (AC10): **NOT done**.
+- [ ] Owner approval of the stage-1 and stage-2 manifests: none written or approved.
+
+Locally settled charges since the last owner-confirmed workspace total (through staged-05), from
+copies of each later run's `navora.db`. Count-only runs settle nothing.
+
+| Run | Input tokens | Output tokens | Settled USD |
+| --- | ---: | ---: | ---: |
+| phase-02 | 6,198 | 1,507 | 0.013733 |
+| baml-diagnostic | 1,511 | 209 | 0.002556 |
+| phase-02-remediation | 6,268 | 1,351 | 0.013023 |
+| researcher-tool-diagnostic | 757 | 73 | 0.001122 |
+| structured-output-smoke (2026-12-25) | 2,055 | 36 | 0.002235 |
+| structured-output-smoke (2026-12-23, count refused) | 0 | 0 | 0 |
+| structured-count-probe | 0 | 0 | 0 |
+| structured-role-smoke | 7,403 | 144 | 0.008123 |
+| **Since staged-05** | **24,192** | **3,320** | **0.040792** |
+| Owner-confirmed through staged-05 | 73,463 | 57,429 | 0.360608 |
+| **Expected cumulative workspace total** | **97,655** | **60,749** | **0.401400** |
+
+The owner compares the expected total with the provider's usage and cost reports before merge.
