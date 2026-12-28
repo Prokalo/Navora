@@ -433,3 +433,67 @@ def test_the_judge_minimum_is_inclusive_at_0_80_on_each_required_dimension(
         {"key": "instruction_adherence", "score": 1.0},
     ]
     assert judge_passes(swapped, 0.80) is passed
+
+
+def test_stage_two_records_a_refused_grant_and_ends_none(stubs, monkeypatch, tmp_path):
+    def refuse(self, approval):
+        raise RuntimeError("store locked")
+
+    ended = []
+    monkeypatch.setattr(FakeLedger, "record_evaluation_approval", refuse)
+    monkeypatch.setattr(
+        FakeLedger, "end_evaluation", lambda self, approval: ended.append(approval)
+    )
+    stage_two_passes(monkeypatch)
+    with pytest.raises(RuntimeError, match="store locked"):
+        ws.run_stage_two(
+            cases(), SimpleNamespace(), FakeApproval(), "key", b"", None, {}, tmp_path
+        )
+    evidence = json.loads((tmp_path / "evidence.json").read_text())
+    assert evidence["failure"] == "RuntimeError"
+    assert evidence["local_checks_passed"] is False
+    assert ended == []  # the grant was never recorded, so it is not ended
+
+
+def test_stage_two_records_a_systemexit_in_a_workflow_and_still_ends_the_grant(
+    stubs, monkeypatch, tmp_path
+):
+    def exits(models, runs, doc, record, root):
+        raise SystemExit(2)
+
+    monkeypatch.setattr(ws, "run_workflows", exits)
+    ledgers = []
+    original = FakeLedger.end_evaluation
+    monkeypatch.setattr(
+        FakeLedger,
+        "end_evaluation",
+        lambda self, approval: ledgers.append(self) or original(self, approval),
+    )
+    with pytest.raises(SystemExit):
+        ws.run_stage_two(
+            cases(), SimpleNamespace(), FakeApproval(), "key", b"", None, {}, tmp_path
+        )
+    evidence = json.loads((tmp_path / "evidence.json").read_text())
+    assert evidence["failure"] == "SystemExit"
+    assert evidence["local_checks_passed"] is False
+    assert ledgers  # the grant was ended
+
+
+def test_stage_two_keeps_the_body_failure_as_the_first_cause(
+    stubs, monkeypatch, tmp_path
+):
+    def boom(models, runs, doc, record, root):
+        raise RuntimeError("provider")
+
+    def end_fails(self, approval):
+        raise OSError("ledger closed")
+
+    monkeypatch.setattr(ws, "run_workflows", boom)
+    monkeypatch.setattr(FakeLedger, "end_evaluation", end_fails)
+    with pytest.raises(OSError):
+        ws.run_stage_two(
+            cases(), SimpleNamespace(), FakeApproval(), "key", b"", None, {}, tmp_path
+        )
+    evidence = json.loads((tmp_path / "evidence.json").read_text())
+    assert evidence["failure"] == "RuntimeError"
+    assert evidence["local_checks_passed"] is False

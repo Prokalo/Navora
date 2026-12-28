@@ -643,35 +643,41 @@ def main() -> int:
         "local_checks_passed": False,
         "cases": [],
     }
-    write_evidence(root, record)
-    if stage == 2:
-        return int(
-            not workflow_stage.run_stage_two(
-                doc, policy, approval, key, preflight, revocations, record, root
+    write_evidence(root, record)  # if this first write fails, no evidence file exists
+    try:  # no grant is recorded before this block ends, so a failure here ends none
+        if stage == 2:
+            return int(
+                not workflow_stage.run_stage_two(
+                    doc, policy, approval, key, preflight, revocations, record, root
+                )
             )
+        repository = root / "synthetic-repository"
+        repository.mkdir()
+        world = MockWorld()
+        runtime = Runtime(
+            database=root / "navora.db",
+            repository=repository,
+            workspaces=root / "workspaces",
+            policy=policy,
+            model=MockModel(world),
+            backend=world,
+            transport=MockTelegram(),
+            repository_ref=intake.repository_ref,
+            revocations=revocations,
         )
-    repository = root / "synthetic-repository"
-    repository.mkdir()
-    world = MockWorld()
-    runtime = Runtime(
-        database=root / "navora.db",
-        repository=repository,
-        workspaces=root / "workspaces",
-        policy=policy,
-        model=MockModel(world),
-        backend=world,
-        transport=MockTelegram(),
-        repository_ref=intake.repository_ref,
-        revocations=revocations,
-    )
-    runtime.create(intake)
-    ledger = runtime.ledger
-    approval = approval.model_copy(
-        update={"expires_at": ledger.clock() + timedelta(minutes=GRANT_MINUTES)}
-    )
-    record["grant"] = approval.model_dump(mode="json")
-    write_evidence(root, record)
-    ledger.record_evaluation_approval(approval)
+        runtime.create(intake)
+        ledger = runtime.ledger
+        approval = approval.model_copy(
+            update={"expires_at": ledger.clock() + timedelta(minutes=GRANT_MINUTES)}
+        )
+        record["grant"] = approval.model_dump(mode="json")
+        write_evidence(root, record)
+        ledger.record_evaluation_approval(approval)
+    except BaseException as error:
+        record.setdefault("failure", type(error).__name__)
+        record["local_checks_passed"] = False
+        write_evidence(root, record)
+        raise
     try:
         if count_probe:
             run_count_probe(
@@ -711,11 +717,11 @@ def main() -> int:
                 diagnostic=diagnostic,
                 researcher=researcher,
             )
-    except (
-        Exception,  # noqa: BLE001 - persist only a bounded class name
-        KeyboardInterrupt,
-    ) as error:
-        record["failure"] = type(error).__name__
+    except BaseException as error:  # first cause kept; non-errors re-raised
+        record.setdefault("failure", type(error).__name__)
+        record["local_checks_passed"] = False
+        if not isinstance(error, (Exception, KeyboardInterrupt)):
+            raise
         print(f"Phase 2 stopped ({type(error).__name__}).")
     finally:
         try:
@@ -731,7 +737,7 @@ def main() -> int:
         except (
             BaseException
         ) as error:  # a grant that did not end is a failure, never a pass
-            record["failure"] = type(error).__name__
+            record.setdefault("failure", type(error).__name__)
             record["local_checks_passed"] = False
             raise
         finally:

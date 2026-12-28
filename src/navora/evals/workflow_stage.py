@@ -565,17 +565,19 @@ def run_stage_two(
             world.bind(runtime.ledger)
             runs.append((runtime, transport))
         ledger = runs[0][0].ledger
+        # no grant is recorded before this block ends, so a failure here ends none
+        approval = approval.model_copy(
+            update={"expires_at": ledger.clock() + timedelta(minutes=GRANT_MINUTES)}
+        )
+        record["grant"] = approval.model_dump(mode="json")
+        record["workflows"] = []
+        write_evidence(root, record)
+        ledger.record_evaluation_approval(approval)
     except BaseException as error:
-        record["failure"] = type(error).__name__
+        record.setdefault("failure", type(error).__name__)
+        record["local_checks_passed"] = False
         write_evidence(root, record)
         raise
-    approval = approval.model_copy(
-        update={"expires_at": ledger.clock() + timedelta(minutes=GRANT_MINUTES)}
-    )
-    record["grant"] = approval.model_dump(mode="json")
-    record["workflows"] = []
-    write_evidence(root, record)
-    ledger.record_evaluation_approval(approval)
     try:
         models = {
             purpose: WorkflowStageAdapter(
@@ -589,11 +591,11 @@ def run_stage_two(
             for purpose in ("workflow", "judge")
         }
         record["local_checks_passed"] = run_workflows(models, runs, doc, record, root)
-    except (
-        Exception,  # noqa: BLE001 - persist only a bounded class name
-        KeyboardInterrupt,
-    ) as error:
-        record["failure"] = type(error).__name__
+    except BaseException as error:  # first cause kept; non-errors re-raised
+        record.setdefault("failure", type(error).__name__)
+        record["local_checks_passed"] = False
+        if not isinstance(error, (Exception, KeyboardInterrupt)):
+            raise
         print(f"Phase 2 stage 2 stopped ({type(error).__name__}).")
     finally:
         try:
@@ -615,8 +617,8 @@ def run_stage_two(
                 and not record["not_run"]
                 and all(item.get("passed") is True for item in record["workflows"])
             )
-        except BaseException as error:
-            record["failure"] = type(error).__name__
+        except BaseException as error:  # a body failure stays the first cause
+            record.setdefault("failure", type(error).__name__)
             record["local_checks_passed"] = False
             raise
         finally:

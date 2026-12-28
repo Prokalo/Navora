@@ -372,3 +372,8 @@ def test_the_stage_one_directory_is_byte_identical_after_the_gate(
     assert ws.stage_one_gate(gate, COMMIT) is None
     assert snapshot() == before
     assert not any(name.endswith(("-wal", "-shm", "-journal")) for name in before)
+
+
+def test_the_capture_literals_are_pinned():
+    assert ws.STAGES[1]["capture"] == "structural_metadata_and_judge_reasons"
+    assert ws.STAGES[2]["capture"] == "trajectory_outputs_and_judge_reasons"
