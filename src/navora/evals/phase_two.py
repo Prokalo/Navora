@@ -494,6 +494,8 @@ def main() -> int:
     diagnostic_mode.add_argument("--structured-smoke", action="store_true")
     diagnostic_mode.add_argument("--structured-count-probe", action="store_true")
     diagnostic_mode.add_argument("--structured-roles", action="store_true")
+    diagnostic_mode.add_argument("--g5-stage-1", action="store_true")
+    diagnostic_mode.add_argument("--g5-stage-2", action="store_true")
     parser.add_argument("--approve-sanitized-replay", action="store_true")
     parser.add_argument("--keychain-service")
     parser.add_argument("--keychain-account")
@@ -520,8 +522,15 @@ def main() -> int:
     count_probe = args.structured_count_probe
     roles = args.structured_roles
     diagnostic = args.baml_diagnostic or researcher
+    from navora.evals import (
+        workflow_stage,  # imported here: that module imports this one
+    )
+
+    stage = 1 if args.g5_stage_1 else 2 if args.g5_stage_2 else 0
     directory = REMEDIATION_DIRECTORY
-    if researcher:
+    if stage:
+        directory = workflow_stage.STAGES[stage]["directory"]
+    elif researcher:
         directory = RESEARCHER_DIRECTORY
     elif structured:
         directory = STRUCTURED_DIRECTORY
@@ -551,15 +560,18 @@ def main() -> int:
     )
     inputs_present(path.parent, "preflight.txt")
     preflight = path.with_name("preflight.txt").read_bytes()
-    policy, intake, approval = checked_inputs(
-        doc,
-        preflight,
-        diagnostic=diagnostic,
-        researcher=researcher,
-        structured=structured,
-        count_probe=count_probe,
-        roles=roles,
-    )
+    if stage:
+        policy, intake, approval, _ = workflow_stage.checked_g5(doc, preflight, stage)
+    else:
+        policy, intake, approval = checked_inputs(
+            doc,
+            preflight,
+            diagnostic=diagnostic,
+            researcher=researcher,
+            structured=structured,
+            count_probe=count_probe,
+            roles=roles,
+        )
     revocations = Path("config/revocations.yaml").resolve()
     require(
         load_revocations(revocations) is not None, "Revocation policy cannot be read."
@@ -570,6 +582,15 @@ def main() -> int:
         claimed = _store(grant_store.consumed, approval_id)
         require(claimed is None, f"This approval is already consumed: {claimed}.")
         print(f"Verified offline: {manifest_sha}")
+        if (
+            stage == 2
+        ):  # verify-only never claims; the live path refuses until this is satisfied
+            reason = workflow_stage.stage_one_gate(doc["stage1"], head)
+            print(
+                f"Stage-1 gate not yet satisfied: {reason}"
+                if reason
+                else "Stage-1 gate satisfied."
+            )
         return 0
 
     require(
@@ -584,6 +605,9 @@ def main() -> int:
     _store(
         grant_store.ready, approval_id
     )  # a bad store or a claim refuses before any key read
+    if stage == 2:  # refuses before any key read or claim
+        reason = workflow_stage.stage_one_gate(doc["stage1"], head)
+        require(reason is None, f"Stage 2 refuses until stage 1 passes: {reason}.")
     try:
         key = subprocess.check_output(
             [
@@ -620,6 +644,12 @@ def main() -> int:
         "cases": [],
     }
     write_evidence(root, record)
+    if stage == 2:
+        return int(
+            not workflow_stage.run_stage_two(
+                doc, policy, approval, key, preflight, revocations, record, root
+            )
+        )
     repository = root / "synthetic-repository"
     repository.mkdir()
     world = MockWorld()

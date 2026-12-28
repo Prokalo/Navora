@@ -92,6 +92,27 @@ def consumed(approval_id: str) -> str | None:
     return None if directory is None else _existing(directory, approval_id)
 
 
+def claim_record(approval_id: str) -> dict | None:
+    """Read-only: the claim's record, or None when the grant is unclaimed. Refuses a claim it cannot read."""
+    directory = _directory(create=False)
+    if directory is None:
+        return None
+    path = _path(directory, approval_id)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise GrantStoreError("A claim in the grant store is not a private file.")
+    try:
+        record = json.loads(path.read_bytes())
+    except (OSError, ValueError) as error:
+        raise GrantStoreError("A claim in the grant store is unreadable.") from error
+    if not isinstance(record, dict):
+        raise GrantStoreError("A claim in the grant store is unreadable.")
+    return record
+
+
 def ready(approval_id: str) -> None:
     """Before any key read: the store is usable and holds no claim for this grant."""
     directory = _claim_directory()
