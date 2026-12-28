@@ -10,6 +10,7 @@ import sqlite3
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 from navora.clock import utc_now
 from navora.contracts.evaluation import MODEL, PRICE, EvaluationApproval
@@ -49,7 +50,7 @@ from navora.sandbox.provider_egress import API_VERSION
 UNIT_USD = 0.031  # one completion at 16,000 input and 3,000 output tokens
 SETTLED_STOP_USD = 0.50
 FIXTURE_KEYS = ("spec_name", "objective", "requirements", "acceptance_criteria")
-STAGES = {
+STAGES: dict[int, dict[str, Any]] = {
     1: {
         "directory": DIRECTORY.parent / "g5-stage-1",
         "policy_version": "cfg-8d1d4e50e4aa8a3718698130",  # the structured-role-smoke policy: no retries
@@ -135,7 +136,7 @@ L3_MOCK = {
     },
 }
 # Pinned digests of the reviewed inputs. A manifest that differs from any of them is refused.
-WORKFLOWS = (
+WORKFLOWS: tuple[dict[str, Any], ...] = (
     {
         "name": "l1",
         "fixture_sha": "486f48564eaad8b3236b00230879a861c580f836cbfa0759cc7ef18c5cf8eebb",
@@ -399,11 +400,12 @@ def mock_approval(runtime, transport, outcome):
 
 
 def evidence_for(ledger: Ledger, run_id) -> dict:
-    observations = []
+    observations: list[dict[str, Any]] = []
     alerts = {"context.warning": 0, "context.quality_exceeded": 0}
     for event in ledger.events(run_id):
         if event.type == "context.built":
-            manifest = event.data["manifest"]
+            data: Any = event.data
+            manifest = data["manifest"]
             observations.append(
                 {
                     "key": event.key,
