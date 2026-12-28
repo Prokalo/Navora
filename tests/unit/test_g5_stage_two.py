@@ -33,6 +33,9 @@ class FakeLedger:
     def evaluation_dispatches(self, approval):
         return self.dispatches
 
+    def evaluation_request_totals(self, approval):
+        return len(self.dispatches), len(self.dispatches)
+
     def end_evaluation(self, approval):
         self.ended.append(approval)
 
@@ -47,7 +50,8 @@ class FakeApproval:
 
 def settled(cost, basis=ChargeBasis.REPORTED):
     return SimpleNamespace(
-        settlement=SimpleNamespace(usage=SimpleNamespace(cost_usd=cost), basis=basis)
+        settlement=SimpleNamespace(usage=SimpleNamespace(cost_usd=cost), basis=basis),
+        model_dump=lambda mode="json": {"settlement": {"usage": {"cost_usd": cost}}},
     )
 
 

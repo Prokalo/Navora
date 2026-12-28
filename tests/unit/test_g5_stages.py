@@ -287,6 +287,14 @@ DEPARTURES = {
         ),
         "unsettled",
     ),
+    "evidence_malformed": (
+        lambda gate, run: (run / "evidence.json").write_text("{"),
+        "malformed",
+    ),
+    "ledger_malformed": (
+        lambda gate, run: (run / "navora.db").write_bytes(b"not a database"),
+        "malformed",
+    ),
 }
 
 
@@ -318,3 +326,52 @@ def test_claim_record_reads_a_claim_and_creates_nothing(tmp_path, monkeypatch):
     claim.write_bytes(b"{")
     with pytest.raises(grant_store.GrantStoreError):
         grant_store.claim_record(approval_id)
+
+
+def test_stage_one_gate_refuses_a_head_that_is_not_the_manifest_commit(
+    tmp_path, monkeypatch
+):
+    gate, _, _ = stage_one_tree(tmp_path, monkeypatch)
+    assert (
+        ws.stage_one_gate(gate, "c" * 40)
+        == "the stage-1 commit differs from the stage-2 HEAD"
+    )
+
+
+def test_a_malformed_manifest_refuses_with_a_reason(tmp_path, monkeypatch):
+    gate, _, _run = stage_one_tree(tmp_path, monkeypatch)
+    manifest = tmp_path / "g5-stage-1" / "manifest.json"
+    manifest.write_text("{")
+    gate["manifest_sha256"] = sha256(manifest.read_bytes()).hexdigest()
+    assert ws.stage_one_gate(gate, COMMIT).startswith("the stage-1 record is malformed")
+
+
+def test_a_malformed_claim_refuses_with_a_reason(tmp_path, monkeypatch):
+    gate, _, _ = stage_one_tree(tmp_path, monkeypatch)
+    claim = (
+        tmp_path
+        / "home/Library/Application Support/navora/consumed-grants"
+        / gate["approval_id"]
+    )
+    claim.write_bytes(b"{")
+    reason = ws.stage_one_gate(gate, COMMIT)
+    assert reason is not None and ("malformed" in reason or "claim" in reason)
+
+
+def test_the_stage_one_directory_is_byte_identical_after_the_gate(
+    tmp_path, monkeypatch
+):
+    gate, _, _ = stage_one_tree(tmp_path, monkeypatch)
+    directory = tmp_path / "g5-stage-1"
+
+    def snapshot():
+        return {
+            path.relative_to(directory).as_posix(): path.read_bytes()
+            for path in sorted(directory.rglob("*"))
+            if path.is_file()
+        }
+
+    before = snapshot()
+    assert ws.stage_one_gate(gate, COMMIT) is None
+    assert snapshot() == before
+    assert not any(name.endswith(("-wal", "-shm", "-journal")) for name in before)

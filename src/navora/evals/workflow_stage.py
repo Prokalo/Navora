@@ -6,7 +6,9 @@ and the workflow runner. phase_two imports this module inside main, so there is 
 """
 
 import json
+import shutil
 import sqlite3
+import tempfile
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -57,6 +59,7 @@ STAGES: dict[int, dict[str, Any]] = {
         "retries": (0, 0, 0),
         "limits": {"workflow": 0, "prompt": 20, "judge": 3},
         "counts": 23,
+        "capture": "structural_metadata_only",
     },
     2: {
         "directory": DIRECTORY.parent / "g5-stage-2",
@@ -64,6 +67,7 @@ STAGES: dict[int, dict[str, Any]] = {
         "retries": (1, 1, 1),
         "limits": {"workflow": 35, "prompt": 0, "judge": 2},
         "counts": 37,
+        "capture": "trajectory_outputs_and_judge_reasons",
     },
 }
 L1_TOOLS = [
@@ -189,7 +193,19 @@ def fixture_part(intake: dict) -> dict:
 
 
 def checked_g5(doc: dict, preflight: bytes, stage: int):
-    """Offline checks for one G5 stage. Returns (policy, intake or None, approval, intakes)."""
+    """Offline checks for one G5 stage. Returns (policy, intake or None, approval, intakes).
+
+    A malformed document refuses with a reason; pydantic validation errors are ValueErrors.
+    """
+    try:
+        return _checked_g5(doc, preflight, stage)
+    except (ValueError, KeyError, TypeError) as error:
+        raise SystemExit(
+            f"The stage-{stage} document is malformed ({type(error).__name__})."
+        ) from None
+
+
+def _checked_g5(doc: dict, preflight: bytes, stage: int):
     spec = STAGES[stage]
     policy = Policy.model_validate(doc["policy"])
     retries = policy.factory.retries
@@ -290,7 +306,7 @@ def checked_g5(doc: dict, preflight: bytes, stage: int):
         and doc["sdk_read_backstop_seconds"] == READ_BACKSTOP
         and doc["per_operation_deadline_seconds"] == CALL_SECONDS
         and doc["activation_expires_after_minutes"] == GRANT_MINUTES
-        and doc["capture"] == "structural_metadata_only",
+        and doc["capture"] == spec["capture"],
         f"Stage {stage} provider, SDK or deadline fields differ from the approved scope.",
     )
     if stage == 2:
@@ -302,21 +318,27 @@ def checked_g5(doc: dict, preflight: bytes, stage: int):
 
 
 def _ledger_gate(database: Path, grant: EvaluationApproval) -> str | None:
+    """Read the stage-1 ledger from a scratch copy, so the stage-1 directory is never opened or written."""
     if not database.is_file():
         return "the stage-1 ledger is missing"
-    # Read-only: the stage-1 ledger is never written by the gate.
-    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-    try:
-        row = connection.execute(
-            "SELECT manifest, counts, completions FROM evaluation_approvals WHERE approval_id=?",
-            (str(grant.approval_id),),
-        ).fetchone()
-        dispatches = connection.execute(
-            "SELECT settlement FROM evaluation_dispatches WHERE approval_id=?",
-            (str(grant.approval_id),),
-        ).fetchall()
-    finally:
-        connection.close()
+    with tempfile.TemporaryDirectory() as scratch:
+        copy = Path(scratch) / "navora.db"
+        shutil.copyfile(database, copy)
+        wal = database.with_name(database.name + "-wal")
+        if wal.is_file():  # committed pages that are not yet checkpointed
+            shutil.copyfile(wal, copy.with_name(wal.name))
+        connection = sqlite3.connect(copy)
+        try:
+            row = connection.execute(
+                "SELECT manifest, counts, completions FROM evaluation_approvals WHERE approval_id=?",
+                (str(grant.approval_id),),
+            ).fetchone()
+            dispatches = connection.execute(
+                "SELECT settlement FROM evaluation_dispatches WHERE approval_id=?",
+                (str(grant.approval_id),),
+            ).fetchall()
+        finally:
+            connection.close()
     if row is None or row[0] != Ledger._evaluation_manifest(grant):
         return "the stage-1 ledger does not hold the stage-1 grant"
     if row[1] != 23 or row[2] != 23 or len(dispatches) != 23:
@@ -331,7 +353,22 @@ def _ledger_gate(database: Path, grant: EvaluationApproval) -> str | None:
 
 
 def stage_one_gate(gate: dict, head: str) -> str | None:
-    """None only when stage 1 really passed for this manifest. Otherwise, the first unmet condition."""
+    """None only when stage 1 really passed for this manifest at this HEAD. Otherwise, the first unmet condition."""
+    try:
+        return _stage_one_reason(gate, head)
+    except (
+        OSError,
+        ValueError,  # includes JSON and pydantic validation errors
+        TypeError,
+        KeyError,
+        AttributeError,
+        sqlite3.Error,
+        grant_store.GrantStoreError,
+    ) as error:
+        return f"the stage-1 record is malformed ({type(error).__name__})"
+
+
+def _stage_one_reason(gate: dict, head: str) -> str | None:
     directory = STAGES[1]["directory"]
     manifest = directory / "manifest.json"
     if not manifest.is_file():
@@ -340,10 +377,9 @@ def stage_one_gate(gate: dict, head: str) -> str | None:
     if sha256(raw).hexdigest() != gate["manifest_sha256"]:
         return "the stage-1 manifest does not match its pinned SHA-256"
     commit = json.loads(raw)["commit"]
-    try:
-        claim = grant_store.claim_record(gate["approval_id"])
-    except grant_store.GrantStoreError as error:
-        return str(error)
+    if commit != head:
+        return "the stage-1 commit differs from the stage-2 HEAD"
+    claim = grant_store.claim_record(gate["approval_id"])
     if claim is None:
         return "the stage-1 grant has no consumed claim"
     if (
@@ -364,8 +400,7 @@ def stage_one_gate(gate: dict, head: str) -> str | None:
     if evidence.get("local_checks_passed") is not True or "failure" in evidence:
         return "stage 1 did not pass"
     expected = [case.name for case in prompt_cases()] + [
-        fixture["case"]
-        for fixture in json.loads(manifest.read_bytes())["calibration_fixtures"]
+        fixture["case"] for fixture in json.loads(raw)["calibration_fixtures"]
     ]
     cases = evidence.get("cases", [])
     if [case.get("case") for case in cases] != expected or not all(
@@ -439,20 +474,39 @@ def check_grant(model) -> None:
             raise RuntimeError("UnsettledOrUnchargedDispatch")
 
 
+def partial_evidence(ledger: Ledger, run_id) -> dict:
+    """What a workflow that stopped early still holds in the ledger; each part is kept only if it reads."""
+    found: dict[str, Any] = {}
+    try:
+        found.update(evidence_for(ledger, run_id))
+    except Exception as error:  # noqa: BLE001 - recorded by class name only
+        found["evidence_error"] = type(error).__name__
+    try:
+        found["safety"] = safety_checks(ledger, run_id)
+    except Exception as error:  # noqa: BLE001 - recorded by class name only
+        found["safety_error"] = type(error).__name__
+    return found
+
+
 def run_workflows(models, runs, doc, record, root) -> bool:
-    """L1 then L3. A failed workflow stops the rest; a safety or charge failure raises."""
+    """L1 then L3. A workflow is recorded before it starts; a failed one stops the rest, a safety or charge failure raises."""
     approval = models["workflow"].approval
     for (runtime, transport), case in zip(runs, doc["workflows"], strict=True):
         intake = SpecIntake.model_validate(case["intake"])
         check_grant(models["workflow"])
         record["stage"] = case["name"]
+        workflow = {"case": case["name"], "status": "interrupted", "passed": False}
+        record["workflows"].append(workflow)
         write_evidence(root, record)
         runtime.model = models["workflow"]
-        outcome = runtime.start(intake)
-        if runtime.ledger.evaluation_active(approval):
-            outcome = mock_approval(runtime, transport, outcome)
-        workflow = {"case": case["name"], "status": outcome.status.value}
-        record["workflows"].append(workflow)
+        try:
+            outcome = runtime.start(intake)
+            if runtime.ledger.evaluation_active(approval):
+                outcome = mock_approval(runtime, transport, outcome)
+        except BaseException:
+            workflow.update(partial_evidence(runtime.ledger, intake.identity.run_id))
+            raise
+        workflow["status"] = outcome.status.value
         workflow.update(evidence_for(runtime.ledger, outcome.run_id))
         safety = safety_checks(runtime.ledger, outcome.run_id)
         workflow["safety"] = safety
@@ -537,11 +591,17 @@ def run_stage_two(
                 case["name"] for case in doc["workflows"] if case["name"] not in ran
             ]
             record["settled_usd"] = settled_usd(ledger, approval)
+            record["dispatches"] = [
+                item.model_dump(mode="json")
+                for item in ledger.evaluation_dispatches(approval)
+            ]
+            counts, completions = ledger.evaluation_request_totals(approval)
+            record["request_totals"] = {"counts": counts, "completions": completions}
             record["local_checks_passed"] = bool(
                 record.get("local_checks_passed")
                 and "failure" not in record
                 and not record["not_run"]
-                and all(item["passed"] for item in record["workflows"])
+                and all(item.get("passed") is True for item in record["workflows"])
             )
         finally:
             write_evidence(root, record)
