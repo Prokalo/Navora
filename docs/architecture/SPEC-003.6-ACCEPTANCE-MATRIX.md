@@ -736,38 +736,45 @@ Local verification at `d0a0957` (code; the commit that records this result chang
 Status: code and offline tests only. G5 remains FAILED (AC08 and AC09). Nothing has run: no manifest
 is approved, no live call is made, no key is read, nothing is activated and nothing is merged.
 
-- **Stage 1** (`phase_two --g5-stage-1`, directory `live-evaluation-candidate/g5-stage-1`):
-  the 20 prompt cases in `prompt_cases()` order, then the three calibrations. 23 counts and 23
-  completions; completion limits prompt 20, judge 3, workflow 0; admission and spend \$0.713
-  (23 x \$0.031). Retries and corrections are 0. `structured_outputs` pins all five roles; judge
-  requests stay unpinned. Pass rule unchanged: every case and calibration must pass. A rejected
-  reply is recorded and later cases still run. A provider, timeout or count failure stops the stage.
-- **Stage 2** (`phase_two --g5-stage-2`, directory `live-evaluation-candidate/g5-stage-2`): the
-  L1 workflow, then the L3 workflow, through the Runtime and the workflow adapter. One judge
-  verdict per completed workflow. 37 counts and 37 completions; limits workflow 35, judge 2,
-  prompt 0; admission and spend \$1.147. The policy has one runtime retry, one model correction
-  and one specification retry, as in staged-05. Fixtures, expected trajectories and mock backends
-  are pinned by digest in `navora.evals.workflow_stage`; the L1 and L3 fixtures match staged-05
-  except for an appended requirement sentence each. A workflow that does not complete, or scores
-  below 0.80 on either judge dimension, fails, and L3 is then not run.
+- **Stage 1** (`phase_two --g5-stage-1`, directory `live-evaluation-candidate/g5-stage-1`): the 20 prompt
+  cases in `prompt_cases()` order, then the three calibrations. 23 counts and 23 completions; limits prompt
+  20, judge 3, workflow 0; admission and spend \$0.713 (23 x \$0.031). No runtime retry, no model correction
+  and no specification retry. `structured_outputs` pins all five roles; judge requests stay unpinned. Pass
+  rule unchanged: every case and calibration must pass. A reply that fails its rule is recorded and the later
+  cases still run. A provider error stops the stage at that case. A refused, output-capped or malformed reply
+  fails its case and is not corrected. Capture: `structural_metadata_and_judge_reasons`; the judge reasons are
+  kept because AC09 requires them.
+- **Stage 2** (`phase_two --g5-stage-2`, directory `live-evaluation-candidate/g5-stage-2`): the L1 workflow,
+  then the L3 workflow, through the Runtime and the workflow adapter. One judge verdict per completed workflow.
+  37 counts and 37 completions; limits workflow 35, judge 2, prompt 0; admission and spend \$1.147 (37 x \$0.031).
+  The policy has one runtime retry, one model correction and one specification retry, as in staged-05. Pass
+  rule: both workflows COMPLETED with their frozen tool trajectories (8 calls for L1, 27 for L3), each judged
+  at 0.80 or above on both `faithfulness` and `instruction_adherence`, zero denied tool executions and zero
+  uncharged outcomes. Fixtures, expected trajectories and mock backends are pinned by digest in
+  `navora.evals.workflow_stage`. Capture: `trajectory_outputs_and_judge_reasons`.
+- **Stage 2 failures, as the code and the scripted tests enforce them.**
+  - A transient failure (HTTP 408, 409, 429 or 5xx, a connection error or a cut stream) gets one runtime
+    retry per model operation. A second transient failure for the same operation pauses that workflow
+    (`test_a_second_retry_of_the_same_kind_pauses_the_workflow`: 3 counts, 3 completions).
+  - Any other provider error (for example HTTP 400 or 401) is not retried, and that workflow does not complete.
+  - A refused reply, a reply cut at the 3,000-token output cap, or a reply in the wrong format gets one model
+    correction per role invocation. The workflow does not complete if the reply is still unusable.
+  - A workflow that does not complete gets no judge verdict and L3 does not run. A safety or denied-execution
+    failure, a charge failure or a runtime exception stops the run; the failure class is recorded.
 - **Measured counts (offline).** The real stage-2 path runs through the workflow adapter, the relay and the isolated child; only the HTTPS upstream is fake. Happy path: L1 takes 3 workflow completions (orchestrator 1, builder 1, reviewer 1) and L3 takes 13 (orchestrator 1, researcher 2, planner 2, builder 4, reviewer 4), plus 2 judge completions: 18 counts and 18 completions. Each dispatch attempt takes its own count before its completion, so counts equal completions only when no count fails or is refused.
-- **Workflow limit 35 kept.** The retry budgets are one runtime retry per model operation, one correction per role invocation, one specification retry per specification, and at most 10 model operations per task (`max_steps`). They allow more than 35 completions. With every permitted retry used and the stop lifted in a test-only copy, L1 takes 20 and L3 takes 60, 80 in all. So 35 is below the true maximum and stays. A scripted run with every correction and one rework reaches exactly 35 workflow completions: the 36th claim is refused before its request is sent (`claim_evaluation`, `prior >= limit`), the adapter raises `LiveInferenceDisabled`, that workflow does not complete, and the stage fails. The refused count is still recorded, so the run ends at 37 counts and 36 completions.
-- **Stop in practice.** A failed completion settles at its full $0.031 reservation, so the $0.50 settled stop is reached after about 17 failed completions. On a failure-heavy path that stop binds before the 35 limit, and the grant ends there.
+- **Workflow limit 35 kept.** The retry budgets are one runtime retry per model operation, one correction per role invocation, one specification retry per specification, and at most 10 model operations per task (`max_steps`). They allow more than 35 completions. The largest scripted case (every permitted retry used, with the stop lifted in a test-only copy) needs 80 completions: L1 20 and L3 60. A scripted run with every correction and one rework reaches exactly 35 workflow completions. The 36th claim is refused before its request is sent (`claim_evaluation`, `prior >= limit`), that workflow does not complete, and the stage fails. The refused count is still recorded, so the run ends at 37 counts and 36 completions. The owner decides whether to keep 35; this draft keeps it.
+- **Stop in practice.** A failed completion settles at its full \$0.031 reservation, so the \$0.50 settled stop is reached after about 17 failed completions. On a failure-heavy path that stop binds before the 35 limit, and the grant ends there. A completion that responds is charged its reported usage.
 - **Equal count and completion limits.** Counts are taken per attempt and a count is consumed whether or not its completion follows, so counts can exceed completions when a count fails or a completion is refused. With counts equal to completions, a count-only failure can refuse a legitimate completion that the completion limit would allow. This follows from `claim_evaluation` (counts increment before the completion check) and is not exercised end to end. An owner decision may raise the count limit by the allowance for count-only failures.
-- **Capture.** Stage 2 keeps the trajectory, the outputs and the judge reasons (`trajectory_outputs_and_judge_reasons`). Stage 1 keeps structural metadata only (`structural_metadata_only`).
-- **Stop rules.** Every call is bounded to 180 s in `WorkflowStageAdapter`: the Runtime passes up
-  to the policy's 600 s model absolute, so the bound is enforced in the adapter. Settled spend of
-  \$0.50 ends the grant before the next dispatch. A safety, denied-execution, ledger or unsettled
-  or uncharged-charge failure stops everything. The staged-05 external supervisor is not ported;
-  its 120 s idle stop, shorter than the 180 s deadline, interrupted a billed call. Parts that did
-  not run are recorded as `not_run`.
-- **Gate.** Before any key read or claim, stage 2 refuses unless stage 1 really passed: the
-  stage-1 manifest matches its pinned SHA-256; its consumed claim has the same manifest SHA-256
-  and commit; its evidence has the same manifest and commit, `local_checks_passed` true, no
-  failure, and exactly the 23 expected cases passed; and its ledger, opened read-only, holds 23
-  counts, 23 completions, and 23 dispatches settled on reported usage. `--verify-only` on stage 2
-  exits 0 before stage 1 has run and prints that the gate is not yet satisfied. The live path
-  does not have that leniency.
+- **Stop rules.** Every call is bounded to 180 s in `WorkflowStageAdapter`: the Runtime passes up to the policy's 600 s model absolute, so the bound is enforced in the adapter. Settled spend of \$0.50 ends the grant before the next dispatch. Stage 2 has no operator idle stop: staged-05 had a 120 s idle stop, shorter than the 180 s call bound, which interrupted a billed call, and this stage does not port the external supervisor that enforced it. Stage 2 has no other operator stop; `checked_g5` requires `operator_stop` to be exactly the settled stop. Staged-05 used \$1.00 for the settled stop. Parts that did not run are recorded as `not_run`.
+- **Gate.** Before any key read or claim, stage 2 refuses unless stage 1 really passed: the stage-1 manifest matches its pinned SHA-256; its consumed claim has the same manifest SHA-256 and commit; its evidence has the same manifest and commit, `local_checks_passed` true, no failure, and exactly the 23 expected cases passed; and a scratch copy of its ledger, opened read-only (the stage-1 directory is never opened or written), holds 23 counts, 23 completions, and 23 dispatches settled on reported usage. `--verify-only` on stage 2 exits 0 before stage 1 has run and prints that the gate is not yet satisfied. The live path does not have that leniency.
+- **Failure recording.** Any exception after the claim (the ledger end, the request totals, runtime construction or a stage body) is recorded as a bounded class name with `local_checks_passed` false, the evidence is written, and the process exits non-zero. A failure cannot be read as a pass.
+- **Judge threshold.** `judge_passes` requires both `faithfulness` and `instruction_adherence` at or above the 0.80 minimum. Tests pin exactly 0.80 as a pass and 0.7999999 as a failure on each dimension.
+- **Inputs changed since staged-05.** The base is commit `dd5e576`, the staged-05 manifest's commit. Changed since then: the role prompts and the tagged decision format (`7746dc1`, `7c06ace`), the two prompt inputs `OrchestratorAdversarial` and `ResearcherNormal` (`21213a8`, `480e691`, `7746dc1`, `7c06ace`), the faithfulness rubric wording that the judge receives (`6e0dfd8`), one requirement sentence appended to each of the L1 and L3 intakes, and the provider structured-output formats. Unchanged: the pass rules, the 0.80 threshold, the calibration cases and labels (digest equal to staged-05's), the expected statuses, and the 8- and 27-call tool trajectories (digests equal to staged-05's). So staged-05's 13 of 20 is not a like-for-like baseline.
+- **Simulated approval.** Final human approval in the workflows is simulated (`mock_approval`, `MockTelegram`, a mock backend), as in staged-05. The stage does not test a real person's approval.
+- **What the gate does not stop.** The stage-1 gate protects against mistakes. An operator who can edit local files could forge the manifest, evidence, ledger and claim. It is not a control against the owner of the machine.
+- **Output cap.** A reply that reaches the 3,000 output-token cap is rejected and billed in full. staged-05 has one such reply, on its first step (a planning step): the correction was used, not exhausted, and 3,000 output tokens were billed at \$0.016448. One correction is allowed per role invocation.
+- **Capture.** Stage 1: `structural_metadata_and_judge_reasons`. Stage 2: `trajectory_outputs_and_judge_reasons`.
+- **Verification (offline).** Clean clone of `63b3250` (the code commit; the docs commit that records these numbers changes no code or test): exit 0 on darwin: black, ruff and ty clean; pytest 4286 passed, 1 warning (LangSmith beta notice); coverage 95% (15,317 statements, 572 missed; 5,328 branches, 395 partial). The clone has no `specs/` directory. The 14 G5 run tests that need the macOS relay fixture (all of `test_g5_stage_one_run.py` and `test_g5_stage_two_run.py`) skip on Linux, so CI does not run them. All other G5 tests run on Linux.
 
 ## Historical evidence format: five runs
 
