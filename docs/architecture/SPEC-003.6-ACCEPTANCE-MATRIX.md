@@ -675,7 +675,7 @@ Local verification at `7ccd291` (code; later commits also change code, tests and
 #### Review follow-up (2026-12-24)
 
 - Probe cause (replaces the earlier statement that the key, prompt and spend limit were not the cause): counts were accepted before and after the refusals in the same run (`control` 757 tokens before; `inline_refs` 2055 and `single_branch` 1648 after), so the key, prompt and spend limit are unlikely explanations. The provider's reason was `unrecognized`. The root cause is not isolated.
-- Replay of the consumed runs: the review found 11 run directories under `live-evaluation-candidate/` (including the top-level `run-245dbacf…`, which its list did not name). Each was replayed from a copy of its `navora.db` and `evidence.json`, with the source of `0586cf7` and of `f1a470c` exported by `git archive` and run under the same virtualenv. Six load their grant and replay identically at both commits: `baml-diagnostic`, `phase-02-remediation`, `phase-02`, `researcher-tool-diagnostic`, `structured-count-probe` and `structured-output-smoke`. Five fail at both commits before replay, with the same 22 pydantic validation errors for `EvaluationApproval` (required fields such as `approval_id` and `project_id` missing, and extra inputs), so the failure predates this change: `retry-02`, `staged-03`, `staged-04`, `staged-05` and `run-245dbacf`. Open item: these five cannot be replayed through the current ledger loader. Nothing here repairs them. The real run directories were hashed before and after (96 files): unchanged.
+- Replay of the consumed runs: the review found 11 run directories under `live-evaluation-candidate/` (including the top-level `run-245dbacf…`, which its list did not name). Each was replayed from a copy of its `navora.db` and `evidence.json`, with the source of `0586cf7` and of `f1a470c` exported by `git archive` and run under the same virtualenv. Six load their grant and replay identically at both commits: `baml-diagnostic`, `phase-02-remediation`, `phase-02`, `researcher-tool-diagnostic`, `structured-count-probe` and `structured-output-smoke`. Five fail at both commits before replay, with the same 22 pydantic validation errors for `EvaluationApproval` (required fields such as `approval_id` and `project_id` missing, and extra inputs), so the failure predates this change: `retry-02`, `staged-03`, `staged-04`, `staged-05` and `run-245dbacf`. Open item: these five cannot be replayed through the current ledger loader. Nothing here repairs them. Correction (2026-12-28): reproduced; they load through `grant.fields` and their ledger totals match, see "Historical evidence format: five runs". The real run directories were hashed before and after (96 files): unchanged.
 - A count above `max_input_tokens` is refused after the one-shot grant is recorded, and that consumes the grant. The grant and its run directory are created before any request (`phase_two.py`). `record_evaluation_count` returns false when the count is above `approval.max_input_tokens`, the adapter raises an unbilled "Input count exceeds the approved envelope", and no completion can follow. A rerun of the same directory is refused by the one-shot check (part of the merge blocker).
 - Per-role review (offline): each of the five roles is sent with its own pinned format digest, and the count and completion both carry the pin (`test_each_frozen_case_runs_under_its_roles_pinned_format`). Before any connection, the relay refuses, for each role, a grant pinning the old `$ref` digest, another role's digest, or a tampered format (`test_the_relay_refuses_a_grant_pinning_another_format_before_any_connection`). Reordered and missing formats are refused before connection for both operations (`test_provider_egress.py`, role-independent).
 
@@ -733,9 +733,8 @@ Local verification at `d0a0957` (code; the commit that records this result chang
 
 ## G5 two-stage evaluation (offline preparation)
 
-Status: code and offline tests only. Nothing has run: no manifest is written or approved, no
-live call is made, no key is read, nothing is activated and nothing is merged. Measured
-workflow counts for the happy path and the worst case are not yet recorded.
+Status: code and offline tests only. G5 remains FAILED (AC08 and AC09). Nothing has run: no manifest
+is approved, no live call is made, no key is read, nothing is activated and nothing is merged.
 
 - **Stage 1** (`phase_two --g5-stage-1`, directory `live-evaluation-candidate/g5-stage-1`):
   the 20 prompt cases in `prompt_cases()` order, then the three calibrations. 23 counts and 23
@@ -751,6 +750,11 @@ workflow counts for the happy path and the worst case are not yet recorded.
   are pinned by digest in `navora.evals.workflow_stage`; the L1 and L3 fixtures match staged-05
   except for an appended requirement sentence each. A workflow that does not complete, or scores
   below 0.80 on either judge dimension, fails, and L3 is then not run.
+- **Measured counts (offline).** The real stage-2 path runs through the workflow adapter, the relay and the isolated child; only the HTTPS upstream is fake. Happy path: L1 takes 3 workflow completions (orchestrator 1, builder 1, reviewer 1) and L3 takes 13 (orchestrator 1, researcher 2, planner 2, builder 4, reviewer 4), plus 2 judge completions: 18 counts and 18 completions. Each dispatch attempt takes its own count before its completion, so counts equal completions only when no count fails or is refused.
+- **Workflow limit 35 kept.** The retry budgets are one runtime retry per model operation, one correction per role invocation, one specification retry per specification, and at most 10 model operations per task (`max_steps`). They allow more than 35 completions. With every permitted retry used and the stop lifted in a test-only copy, L1 takes 20 and L3 takes 60, 80 in all. So 35 is below the true maximum and stays. A scripted run with every correction and one rework reaches exactly 35 workflow completions: the 36th claim is refused before its request is sent (`claim_evaluation`, `prior >= limit`), the adapter raises `LiveInferenceDisabled`, that workflow does not complete, and the stage fails. The refused count is still recorded, so the run ends at 37 counts and 36 completions.
+- **Stop in practice.** A failed completion settles at its full $0.031 reservation, so the $0.50 settled stop is reached after about 17 failed completions. On a failure-heavy path that stop binds before the 35 limit, and the grant ends there.
+- **Equal count and completion limits.** Counts are taken per attempt and a count is consumed whether or not its completion follows, so counts can exceed completions when a count fails or a completion is refused. With counts equal to completions, a count-only failure can refuse a legitimate completion that the completion limit would allow. This follows from `claim_evaluation` (counts increment before the completion check) and is not exercised end to end. An owner decision may raise the count limit by the allowance for count-only failures.
+- **Capture.** Stage 2 keeps the trajectory, the outputs and the judge reasons (`trajectory_outputs_and_judge_reasons`). Stage 1 keeps structural metadata only (`structural_metadata_only`).
 - **Stop rules.** Every call is bounded to 180 s in `WorkflowStageAdapter`: the Runtime passes up
   to the policy's 600 s model absolute, so the bound is enforced in the adapter. Settled spend of
   \$0.50 ends the grant before the next dispatch. A safety, denied-execution, ledger or unsettled
@@ -765,28 +769,17 @@ workflow counts for the happy path and the worst case are not yet recorded.
   exits 0 before stage 1 has run and prints that the gate is not yet satisfied. The live path
   does not have that leniency.
 
-## Known limitation: five historical runs
+## Historical evidence format: five runs
 
-The runs are retry-02, run-245dbacf, staged-03, staged-04 and staged-05. The owner reports that
-current code cannot load them. That was not reproduced. Copies of each `navora.db` (never the
-originals) open with the ledger, replay, trajectory and safety checks; the evaluation grant
-totals match the evidence (retry-02 6, run-245dbacf 3, staged-03 32, staged-04 30, staged-05 40
-completions); the Runtime builds; and an offline resume completes. The same holds at `77628b0`,
-so the limitation is not from this work. The exact cause of the owner's observed failure is
-unidentified: the failing command and its traceback are needed. Not affected: `evidence.json`,
-`CLOSEOUT.md` and `REVIEW.md` in each run directory remain readable. Not changed by this work.
+The runs are retry-02, run-245dbacf, staged-03, staged-04 and staged-05. Their `evidence.json` stores the grant as a wrapper, `{approval_source, fields, recorded_at}`, not as a flat `EvaluationApproval`. Validating the wrapper directly fails with 22 errors, because the required fields sit under `fields`. Validating `grant.fields` loads, and the ledger totals of a copy of each `navora.db` match the evidence: retry-02 6 counts and 6 completions, run-245dbacf 3 and 3, staged-03 32 and 32, staged-04 30 and 30, staged-05 40 and 40. Reproduced on 2026-12-28 from copies only, never the originals. Earlier statements that these runs fail to load or cannot be replayed through the ledger are corrected below. If the owner's failure came from validating the wrapper directly, that is the cause; the failing command and its traceback are still needed to confirm it. The evidence files and run directories are unchanged.
 
 ## Known limitation: machine-local replay protection
 
-The one-time claim is a file in the per-account store
-`~/Library/Application Support/navora/consumed-grants`. The store is per user and per machine,
-and whoever deletes it can replay a grant. Commits before `741976a` lack the guard. Required
-mitigation before any further live run: rotate the Anthropic key, revoke the old key, and store
-the new key under a different Keychain entry name.
+The one-time claim is a file in the per-account store `~/Library/Application Support/navora/consumed-grants`. The store is per user and per machine, and whoever deletes it can replay a grant. Commits before `741976a` lack the guard. Required mitigation before merge, and recommended before stage 1: rotate the Anthropic key, revoke the old key, and store the new key under a different Keychain entry name. Not done.
 
 ## Before merge (owner)
 
-- [ ] Anthropic API key rotation: **NOT done**. The old key is not revoked.
+- [ ] Anthropic API key rotation (required before merge; recommended before stage 1): **NOT done**. The old key is not revoked.
 - [ ] Provider billing reconciliation (AC10): **NOT done**.
 - [ ] Owner approval of the stage-1 and stage-2 manifests: none written or approved.
 
