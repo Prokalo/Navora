@@ -1,9 +1,13 @@
+import fcntl
 import json
+import pickle
 import sqlite3
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
+from copyreg import dispatch_table
+from functools import lru_cache
 from itertools import pairwise
 from threading import Event
 from uuid import uuid4
@@ -13,12 +17,12 @@ from factory import INTEGRATION, THREE, Factory
 from helpers import archived_event
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Interrupt
 
 from navora.contracts.execution import ToolStatus
 from navora.contracts.state import Action, Status
 from navora.graph.master import MasterGraph
+from navora.graph.mocks import Scripts
 from navora.graph.models import ModelResponse
 from navora.graph.recovery import (
     ReconciliationBlocked,
@@ -27,6 +31,7 @@ from navora.graph.recovery import (
     run_lock,
 )
 from navora.human import DecisionRejected, HumanReply
+from navora.ledger import store
 from navora.ledger.locks import maintenance_lock
 from navora.ledger.store import IntegrityFailure, Ledger, PersistenceFailure
 from navora.tools.contracts import Actor, ToolCall, ToolContext
@@ -131,6 +136,10 @@ def copy_world(world):
     return deepcopy(world, {id(world.ledger): None, id(world.scripts): scripts})
 
 
+def pickle_scripts(scripts):
+    return Scripts, (dict(scripts),)
+
+
 def capture_recovery_baseline(tmp_path, scenario):
     counter = CrashAt(0)
     factory = Factory(tmp_path, **SCENARIOS[scenario])
@@ -139,12 +148,12 @@ def capture_recovery_baseline(tmp_path, scenario):
     database = runtime.ledger.path
     snapshots = {}
     original_node = MasterGraph._node
-    invoke = CompiledStateGraph.invoke
 
     def capture_node(graph, name):
         node = original_node(graph, name)
 
         def capture(state):
+            # Runtime uses synchronous LangGraph durability between nodes.
             start = len(counter.seen)
             snapshot = tmp_path / f"checkpoint-{start}.db"
             backup(database, snapshot)
@@ -154,15 +163,8 @@ def capture_recovery_baseline(tmp_path, scenario):
 
         return capture
 
-    def invoke_for_snapshot(graph, *args, **kwargs):
-        # The preceding checkpoint must be committed before the next node takes a copy.
-        if graph.checkpointer:
-            kwargs["durability"] = "sync"
-        return invoke(graph, *args, **kwargs)
-
     with closing(runtime.checkpointer.conn), pytest.MonkeyPatch.context() as capture:
         capture.setattr(MasterGraph, "_node", capture_node)
-        capture.setattr(CompiledStateGraph, "invoke", invoke_for_snapshot)
         done = drive(factory, factory.start())
     expected = summary(factory, done)
     assert expected["status"] == Status.COMPLETED
@@ -186,12 +188,36 @@ def capture_recovery_baseline(tmp_path, scenario):
     assert kinds == required
     assert max(expected["effects"].values()) >= 1
 
-    return factory, done, expected, snapshots, counter.seen
+    return done.run_id, expected, snapshots, counter.seen
 
 
 @pytest.fixture(scope="module")
-def recovery_baselines():
-    return {}
+def recovery_baselines(tmp_path_factory, worker_id):
+    base = tmp_path_factory.getbasetemp()
+    shared = base if worker_id == "master" else base.parent
+    baselines = {}
+
+    def load(scenario):
+        if scenario not in baselines:
+            directory = shared / f"recovery-{scenario}"
+            directory.mkdir(exist_ok=True)
+            manifest = directory / "baseline.pickle"
+            with (directory / "capture.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not manifest.exists():
+                    baseline = capture_recovery_baseline(directory, scenario)
+                    with manifest.with_suffix(".tmp").open("wb") as stream:
+                        pickler = pickle.Pickler(stream)
+                        pickler.dispatch_table = dispatch_table | {
+                            Scripts: pickle_scripts
+                        }
+                        pickler.dump(baseline)
+                    manifest.with_suffix(".tmp").replace(manifest)
+                with manifest.open("rb") as stream:
+                    baselines[scenario] = directory, pickle.load(stream)
+        return baselines[scenario]
+
+    return load
 
 
 @pytest.mark.parametrize(
@@ -203,17 +229,28 @@ def recovery_baselines():
     ],
 )
 def test_crashing_at_every_boundary_changes_nothing(
-    tmp_path_factory, recovery_baselines, scenario, slice_index
+    tmp_path, monkeypatch, recovery_baselines, scenario, slice_index
 ):
-    if scenario not in recovery_baselines:
-        recovery_baselines[scenario] = capture_recovery_baseline(
-            tmp_path_factory.mktemp(scenario), scenario
-        )
-    factory, done, expected, snapshots, seen = recovery_baselines[scenario]
+    directory, (run_id, expected, snapshots, seen) = recovery_baselines(scenario)
+    # Ledger scans repeatedly validate identical serialized events during a run.
+    decode = lru_cache(maxsize=4096)(store.decode_ledger_event)
+    monkeypatch.setattr(store, "decode_ledger_event", decode)
+    factory = Factory(tmp_path)
     database = factory.runtime.ledger.path
+    factory.runtime.checkpointer.conn.close()
+
+    def restart(**options):
+        decode.cache_clear()
+        runtime = factory.restart(**options)
+        # Recorded agent inputs and tool bindings use the baseline's paths.
+        runtime.repository = directory / "repo"
+        runtime.workspaces = directory / "workspaces"
+        return runtime
+
     starts = [*snapshots, len(seen)]
     assert starts[0] == 0
     slice_count = SLICE_COUNTS[scenario]
+    assert len(seen) >= slice_count
     for start, end in pairwise(starts):
         snapshot, world, transport = snapshots[start]
         points = seen[start:end]
@@ -221,21 +258,21 @@ def test_crashing_at_every_boundary_changes_nothing(
             # Spread early boundaries, which have more work left to resume.
             if (start + offset - 1) % slice_count != slice_index:
                 continue
-            # Reuse the paths and IDs bound into the saved operations.
             backup(snapshot, database)
             factory.world, factory.transport = copy_world(world), deepcopy(transport)
             crash = CrashAt(offset)
-            runtime = factory.restart(crash=crash)
+            runtime = restart(crash=crash)
             with closing(runtime.checkpointer.conn):
-                with pytest.raises(Crash) as caught, run_lock(database, done.run_id):
-                    runtime._drive(done.run_id, None)
+                with pytest.raises(Crash) as caught, run_lock(database, run_id):
+                    runtime._drive(run_id, None)
                 assert caught.value.args == (point,)
                 assert crash.seen == points[:offset]
-            runtime = factory.restart()
+            runtime = restart()
             with closing(runtime.checkpointer.conn):
-                outcome = drive(factory, runtime.resume(done.run_id))
+                outcome = drive(factory, runtime.resume(run_id))
                 actual = summary(factory, outcome)
                 assert actual == expected, f"crash {start + offset} at {point}"
+                decode.cache_clear()
                 runtime.ledger.replay(outcome.run_id)
 
 
