@@ -27,7 +27,7 @@ what 003.6 must still prove is in [Entry to SPEC-003.6](#entry-to-spec-0036).
 |---|---|---|
 | D1 | The Claude Messages API is the first provider | approved |
 | D2 | Live spend ceiling and model | deferred until activation (G6) |
-| D3 | Starting eval thresholds: every deterministic trajectory check matches; no denied tool executes; no model outcome goes uncharged; the judge scores faithfulness and instruction adherence on every case (`not_scored` blocks) | **provisional**: the owner reviews them before activation (G5) |
+| D3 | Starting eval thresholds: every deterministic trajectory check matches (stage 2: amended, see last column); no denied tool executes; no model outcome goes uncharged; the judge scores faithfulness and instruction adherence on every case (`not_scored` blocks) | **provisional**: the owner reviews them before activation (G5). Owner spot-checks of judge verdicts are required and none is recorded. Amended 2026-12-29 for stage 2 only: agent read-only calls are judged by authority, controller calls still match exactly ([003.6 matrix](SPEC-003.6-ACCEPTANCE-MATRIX.md)). Live L3 validation is deferred to SPEC-005 (owner, 2026-12-29) and is a mandatory criterion before general activation |
 | D4 | `anthropic` becomes a runtime dependency in 003.3, as an optional extra | approved |
 | D5 | The Claude Agent SDK and Codex are not evaluated for now | approved |
 
