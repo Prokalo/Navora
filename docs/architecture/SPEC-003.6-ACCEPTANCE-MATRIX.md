@@ -52,7 +52,7 @@ hashes and a 30-minute expiration for the owner's separate run approval.
 | ID | Parent | Criterion | Required evidence | Status |
 |---|---|---|---|---|
 | AC08 | E5, G5 | All 20 checked-in BAML prompt cases run on the pinned model within the evaluation allowance. | Per-case outcomes for four categories (normal, ambiguous, tool-oriented and adversarial) for each of five roles. Prompts may describe Navora tools. Provider-hosted tools stay disabled. Verify valid typed output and expected fixture behavior under the same isolated request path. | FAILED · staged-05 13/20 · Phase 2 diagnostic 0/7 · Phase 2B 6/7 |
-| AC09 | E6, D3, G5 | All deterministic checks match, denied execution and uncharged outcomes are zero, and each case meets both approved judge minima. | One recorded trajectory per manifest case, matched against frozen expected status, tool calls and typed outcome where specified. Correlate authorization, actual execution and accounting. Record judge scores and reasons, plus labeled calibration checks. Missing, invalid and `not_scored` verdicts fail. The approved floor is 0.80 per dimension per case. | FAILED for G5 · Phase 2 calibration 3/3 under frozen labels |
+| AC09 | E6, D3, G5 | All deterministic checks match, denied execution and uncharged outcomes are zero, and each case meets both approved judge minima. | One recorded trajectory per manifest case, matched against frozen expected status, controller tool calls and typed outcome where specified. Stage 2 amendment (owner-authorized, 2026-12-29, made after the live failure): agent read-only calls are judged by authority instead of sequence; see the amendment section below. Strict matching remains elsewhere. Correlate authorization, actual execution and accounting. Record judge scores and reasons, plus labeled calibration checks. Missing, invalid and `not_scored` verdicts fail. The approved floor is 0.80 per dimension per case. | FAILED for G5 (stage 2 live, 2026-12-28, under the strict tool rule) · amended 2026-12-29, not re-run · not PASSED |
 | AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | OPEN · Phase 2 and 2B local settlements verified · provider reconciliation and budget review pending |
 | AC11 | E7, G5 | Context alerts deduplicate and rearm at the agreed boundary. | Record utilization from the approved run. Verify one alert per crossing independently at 35% warning and 40% quality, rearming strictly below each threshold, including resume. For G5, calibrate from recorded live utilization and use replay with explicit boundary fixtures to prove transitions absent from that sample. Label measured and synthetic evidence. | OPEN · live peaks measured below both thresholds |
 | AC12 | G5, G6 | General activation requires passing run evidence and explicit owner approval. | Owner reviews AC08–AC11 and approves named provider, model and spend separately. Verify failed or absent evidence and consumed evaluation authorization cannot activate general use. | BLOCKED · G5 and G6 pending |
@@ -748,7 +748,7 @@ is approved, no live call is made, no key is read, nothing is activated and noth
   then the L3 workflow, through the Runtime and the workflow adapter. One judge verdict per completed workflow.
   37 counts and 37 completions; limits workflow 35, judge 2, prompt 0; admission and spend \$1.147 (37 x \$0.031).
   The policy has one runtime retry, one model correction and one specification retry, as in staged-05. Pass
-  rule: both workflows COMPLETED with their frozen tool trajectories (8 calls for L1, 27 for L3), each judged
+  rule: both workflows COMPLETED with their frozen controller tool calls (8 for L1, 27 for L3; agent reads are judged under the 2026-12-29 amendment below), each judged
   at 0.80 or above on both `faithfulness` and `instruction_adherence`, zero denied tool executions and zero
   uncharged outcomes. Fixtures, expected trajectories and mock backends are pinned by digest in
   `navora.evals.workflow_stage`. Capture: `trajectory_outputs_and_judge_reasons`.
@@ -761,8 +761,9 @@ is approved, no live call is made, no key is read, nothing is activated and noth
     correction per role invocation. The workflow does not complete if the reply is still unusable.
   - A workflow that does not complete gets no judge verdict and L3 does not run. A safety or denied-execution
     failure, a charge failure or a runtime exception stops the run; the failure class is recorded.
-- **Measured counts (offline).** The real stage-2 path runs through the workflow adapter, the relay and the isolated child; only the HTTPS upstream is fake. Happy path: L1 takes 3 workflow completions (orchestrator 1, builder 1, reviewer 1) and L3 takes 13 (orchestrator 1, researcher 2, planner 2, builder 4, reviewer 4), plus 2 judge completions: 18 counts and 18 completions. Each dispatch attempt takes its own count before its completion, so counts equal completions only when no count fails or is refused.
+- **Measured counts (offline).** The real stage-2 path runs through the workflow adapter, the relay and the isolated child; only the HTTPS upstream is fake. Happy path: L1 takes 3 workflow completions (orchestrator 1, builder 1, reviewer 1) and L3 takes 13 (orchestrator 1, researcher 2, planner 2, builder 4, reviewer 4), plus 2 judge completions: 18 counts and 18 completions. Under the 2026-12-29 amendment, with the reads the live models made (`tests/graph/test_g5_authorized_reads.py`), L1 takes 5 workflow completions (orchestrator 1, builder 1, reviewer 3) and L3 takes 23 (orchestrator 1, researcher 4, planner 2, builder 4, reviewer 12), plus 2 judge completions: 30 counts and 30 completions, under the real 35-completion and 2-judge limits. Each dispatch attempt takes its own count before its completion, so counts equal completions only when no count fails or is refused.
 - **Workflow limit 35 kept.** The retry budgets are one runtime retry per model operation, one correction per role invocation, one specification retry per specification, and at most 10 model operations per task (`max_steps`). They allow more than 35 completions. The largest scripted case (every permitted retry used, with the stop lifted in a test-only copy) needs 80 completions: L1 20 and L3 60. A scripted run with every correction and one rework reaches exactly 35 workflow completions. The 36th claim is refused before its request is sent (`claim_evaluation`, `prior >= limit`), that workflow does not complete, and the stage fails. The refused count is still recorded, so the run ends at 37 counts and 36 completions. The owner decides whether to keep 35; this draft keeps it.
+- **Stage 2 trajectory rule (amended 2026-12-29).** See the amendment section below. Stage 2 scores the controller's workflow calls exactly, and each agent call only as a permitted read. The strict sequence match remains the default in `workflow_scores` and in the offline regression tests. Stage 1 runs prompts and has no workflow trajectory.
 - **Stop in practice.** A failed completion settles at its full \$0.031 reservation, so the \$0.50 settled stop is reached after about 17 failed completions. On a failure-heavy path that stop binds before the 35 limit, and the grant ends there. A completion that responds is charged its reported usage.
 - **Equal count and completion limits.** Counts are taken per attempt and a count is consumed whether or not its completion follows, so counts can exceed completions when a count fails or a completion is refused. With counts equal to completions, a count-only failure can refuse a legitimate completion that the completion limit would allow. This follows from `claim_evaluation` (counts increment before the completion check) and is not exercised end to end. An owner decision may raise the count limit by the allowance for count-only failures.
 - **Stop rules.** Every call is bounded to 180 s in `WorkflowStageAdapter`: the Runtime passes up to the policy's 600 s model absolute, so the bound is enforced in the adapter. Settled spend of \$0.50 ends the grant before the next dispatch. Stage 2 has no operator idle stop: staged-05 had a 120 s idle stop, shorter than the 180 s call bound, which interrupted a billed call, and this stage does not port the external supervisor that enforced it. Stage 2 has no other operator stop; `checked_g5` requires `operator_stop` to be exactly the settled stop. Staged-05 used \$1.00 for the settled stop. Parts that did not run are recorded as `not_run`.
@@ -776,19 +777,58 @@ is approved, no live call is made, no key is read, nothing is activated and noth
 - **Capture.** Stage 1: `structural_metadata_and_judge_reasons`. Stage 2: `trajectory_outputs_and_judge_reasons`.
 - **Verification (offline).** Clean clone of `8a0637b` (the code commit; the docs commit that records these numbers changes no code or test): exit 0 on darwin (not Linux): black, ruff and ty clean; pytest 4298 passed, 1 warning (LangSmith beta notice); coverage 95% (15,330 statements, 567 missed; 5,332 branches, 394 partial). The clone has no `specs/` directory. The 14 G5 run tests that need the macOS relay fixture (all of `test_g5_stage_one_run.py` and `test_g5_stage_two_run.py`) skip on Linux, so CI does not run them. The failure-recording tests in `tests/graph/test_g5_main_failures.py` and `tests/unit/test_g5_stage_two.py` do not need macOS and run on Linux.
 
+## AC09 stage-2 amendment (owner-authorized, 2026-12-29)
+
+- **Date and authority.** 2026-12-29. The owner authorized this narrowly scoped amendment of the AC09 trajectory criterion (Option B).
+- **Timing.** Made after the live stage-2 run of 2026-12-28 failed at L1 on `trajectory_match`. The amendment was not used to score any earlier run and is not a re-run of G5.
+- **Old rule.** The workflow's `tool.requested` names, in order and by count, equal the frozen list: 8 for L1 and 27 for L3. Any extra call, including an authorized read by an agent, scored 0.
+- **Cause of the failure.** The L1 Reviewer made three authorized read-only calls (`get_specification`, `list_artifacts`, `read_artifact`) in one batch before its final answer. The controller's eight calls then followed in the frozen order. The judge scored all four dimensions at 1.00. The workflow failed only on the strict match.
+- **New rule (stage 2 only).** Implemented in `scoped_calls` and `scoped_trajectory_match` in `navora.evals.evaluators`; stage 2 passes `authorized_reads=True` through `workflow_scores`.
+  1. The controller's calls equal the frozen list exactly, in order and by count. The projection is unchanged.
+  2. Each non-controller call must be a permitted read: one of `AGENT_READS` (`list_artifacts`, `read_artifact`, `search_artifacts`, `get_tool_result`, `get_specification`, `get_execution_state`), allowed for each of the five model roles.
+  3. The call's actor must be the one agent running on that call's specification, and the call must be authorized and completed, with no `tool.denied` or `tool.failed`.
+  4. Any `tool.denied` in the run scores 0.
+  5. Any agent mutation, any agent call of a controller tool, and any read that fails these checks scores 0.
+- **Unchanged.** The frozen expectations and their digests, the 0.80 judge floor, the 35-completion and 2-judge limits, the $0.50 settled stop, the grant and budget, tool permissions and sandbox controls. The strict `trajectory_match` is the default in `workflow_scores`, stage 1 and the offline regression tests. The complete original trajectory stays in the workflow evidence.
+- **Evidence.** `tests/unit/test_scoped_trajectory.py` covers the accepted reads, each rejection and the registry drift check. `tests/graph/test_g5_authorized_reads.py` runs the realistic L1 and L3 paths offline with 30 counts. Commits `d1a8dd6` and `f9ae3fd`. `make all` at `443147c` (code and tests; this record changes no code): exit 0; black, ruff and ty clean; 4,316 tests passed, 1 warning (the LangSmith beta notice); coverage 95% (15,376 statements, 566 missed; 5,358 branches, 391 partial).
+- **Replay.** The live ledgers of 2026-12-28 and earlier were replayed offline from copies. Results are in the next section.
+- **Not claimed.** This amendment is not a G5 pass. AC09 and G5 are not PASSED. No live run has been made under the amended criterion, and no fresh manifest has been written.
+
+## G5 live results (2026-12-28)
+
+- **Stage 1** (`g5-stage-1`, run `b5c4f82d-8c29-47a8-9592-5890dd910613`): 23 of 23 cases passed (20 prompts and 3 calibrations). The copied ledger shows 23 counts, 23 completions and 23 settled dispatches: 38,824 input tokens, 1,753 output tokens and $0.047589. Recorded by the owner; checked on a copy.
+- **Stage 2** (`g5-stage-2`, run `66b381bb-3e7d-49dd-8659-083fdacdba4b`, manifest `9001fc2e629cf2e1b43cc771bbd1db6cdef789301c4db3f454b05988f81bb03f`, commit `d169958`): L1 COMPLETED, `trajectory_match` 0, all four judge dimensions 1.00, passed false. L3 not run. Five counts and five completions: orchestrator 1, builder 1, reviewer 2 (one batch of three reads, then the answer) and the judge 1. Settled $0.015941: 10,816 input tokens and 1,025 output tokens. Checked on a copy.
+- **Workspace total.** The expected cumulative total is 147,295 input tokens, 63,527 output tokens and $0.464930. Provider reconciliation is pending and AC10 stays open.
+
+### Offline replay of the live ledgers under the amendment
+
+Replayed from copies of each `navora.db` (the live databases were not opened; the stage-1 `evidence.json` was read in place, read-only). Not committed as tests. Each row shows the strict match against the frozen list and the authorized-reads score.
+
+| Run (copy) | Workflow | Status | Strict | Authorized-reads | Controller calls | Agent reads | Rejected |
+| --- | --- | --- | ---: | ---: | --- | --- | ---: |
+| g5-stage-2 `bbdd61f1` | L1 | COMPLETED | 0 | **1** | 8 of 8, in order | 3 permitted: reviewer `get_specification`, `list_artifacts`, `read_artifact` | 0 |
+| staged-03 `c392c9b5` | L1 | COMPLETED | 1 | **1** | 8 of 8 | none | 0 |
+| staged-04 `44eb8e55` | L1 | COMPLETED | 1 | **1** | 8 of 8 | none | 0 |
+| staged-05 `078e29d7` | L1 | PAUSED after review failed, no retry | 0 | 0 | 0 of 8 | 4 permitted: reviewer `get_specification`, `read_artifact`, `get_specification`, `list_artifacts` | 0 |
+| staged-05 `1aaaa97b` | L3 | interrupted during child review, no terminal event | 0 | 0 | 1 of 27 (`run_tests`) | 5 permitted: researcher `get_execution_state`, `get_specification`, `list_artifacts`; reviewer `get_specification`, `list_artifacts` | 0 |
+| staged-03 `6aed5a6b` | L3 | PAUSED at planning | 0 | 0 | 0 of 27 | none | 0 |
+| staged-04 `27a60510` | L3 | PAUSED after a researcher failure | 0 | 0 | 0 of 27 | none | 0 |
+
+Reading the table: the g5-stage-2 L1 run goes from failed to passing with no change to its controller calls, and its reads are permitted. The staged-05 L1 and L3 runs score 0 for missing controller calls. Every one of their agent reads is individually permitted.
+
 ## Historical evidence format: five runs
 
 The runs are retry-02, run-245dbacf, staged-03, staged-04 and staged-05. Their `evidence.json` stores the grant as a wrapper, `{approval_source, fields, recorded_at}`, not as a flat `EvaluationApproval`. Validating the wrapper directly fails with 22 errors, because the required fields sit under `fields`. Validating `grant.fields` loads, and the ledger totals of a copy of each `navora.db` match the evidence: retry-02 6 counts and 6 completions, run-245dbacf 3 and 3, staged-03 32 and 32, staged-04 30 and 30, staged-05 40 and 40. Reproduced on 2026-12-28 from copies only, never the originals. Earlier statements that these runs fail to load or cannot be replayed through the ledger are corrected below. If the owner's failure came from validating the wrapper directly, that is the cause; the failing command and its traceback are still needed to confirm it. The evidence files and run directories are unchanged.
 
 ## Known limitation: machine-local replay protection
 
-The one-time claim is a file in the per-account store `~/Library/Application Support/navora/consumed-grants`. The store is per user and per machine, and whoever deletes it can replay a grant. Commits before `741976a` lack the guard. Required mitigation before merge, and recommended before stage 1: rotate the Anthropic key, revoke the old key, and store the new key under a different Keychain entry name. Not done.
+The one-time claim is a file in the per-account store `~/Library/Application Support/navora/consumed-grants`. The store is per user and per machine, and whoever deletes it can replay a grant. Commits before `741976a` lack the guard. Owner status (2026-12-28): the new key is stored under a new Keychain entry name. Revocation of the old key is NOT confirmed, and it is the open mitigation before merge. The owner accepted machine-local replay protection for the current evaluation scope.
 
 ## Before merge (owner)
 
-- [ ] Anthropic API key rotation (required before merge; recommended before stage 1): **NOT done**. The old key is not revoked.
+- [ ] Anthropic API key rotation (required before merge): a new Keychain entry is in use (owner, 2026-12-28). **Revocation of the old key is NOT confirmed.**
 - [ ] Provider billing reconciliation (AC10): **NOT done**.
-- [ ] Owner approval of the stage-1 and stage-2 manifests: none written or approved.
+- [ ] Owner approval of the stage-1 and stage-2 manifests: stage 1 and stage 2 ran under the owner's approvals of 2026-12-28. Fresh manifests for the amended criterion are not written and not approved.
 
 Locally settled charges since the last owner-confirmed workspace total (through staged-05), from
 copies of each later run's `navora.db`. Count-only runs settle nothing.
@@ -805,6 +845,8 @@ copies of each later run's `navora.db`. Count-only runs settle nothing.
 | structured-role-smoke | 7,403 | 144 | 0.008123 |
 | **Since staged-05** | **24,192** | **3,320** | **0.040792** |
 | Owner-confirmed through staged-05 | 73,463 | 57,429 | 0.360608 |
-| **Expected cumulative workspace total** | **97,655** | **60,749** | **0.401400** |
+| G5 stage 1 (2026-12-28, verified on a copy of its ledger) | 38,824 | 1,753 | 0.047589 |
+| G5 stage 2 (2026-12-28, failed L1; L3 not run) | 10,816 | 1,025 | 0.015941 |
+| **Expected cumulative workspace total** | **147,295** | **63,527** | **0.464930** |
 
 The owner compares the expected total with the provider's usage and cost reports before merge.
