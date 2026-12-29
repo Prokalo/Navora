@@ -50,6 +50,7 @@ from navora.graph.mocks import MockModel, MockWorld
 from navora.graph.models import ModelResponse, Usage
 from navora.graph.retry import RetryEngine
 from navora.graph.services import Services
+from navora.human import Notifier
 from navora.identifiers import derive
 from navora.ledger.store import LedgerConflict, PersistenceFailure
 from navora.ledger.wire import decode_ledger_event
@@ -766,6 +767,78 @@ def test_context_alerts_rearm_independently_after_utilization_drops(world, monke
         for event in world.events("context.quality_exceeded")
     ] == ["1", "4", "6"]
     assert len({notice["dedup_key"] for notice in notices}) == len(notices) == 5
+
+
+def test_context_alerts_are_not_repeated_or_lost_across_a_resume(world, monkeypatch):
+    """AC11: the previous step's flags come from the ledger, so a restart neither repeats nor drops a delivered alert."""
+    build = ContextBuilder.build
+    peaks = (
+        0.40,
+        0.45,
+        0.34,
+        0.36,
+        0.42,
+    )  # indexed by the tool results a step already holds
+
+    class Recording:
+        def __init__(self):
+            self.sent = []
+
+        def send(self, notification):
+            self.sent.append(notification.dedup_key)
+            return True
+
+    transport = Recording()
+
+    def with_peak(self, items, *args, **kwargs):
+        built = build(self, items, *args, **kwargs)
+        peak = peaks[sum(item.kind == "tool_result" for item in items)]
+        manifest = built.manifest.model_copy(
+            update={
+                "tokens_before": round(peak * built.manifest.capacity),
+                "warning": peak >= 0.35,
+                "quality_alert": peak >= 0.40,
+            }
+        )
+        return built.model_copy(update={"manifest": manifest})
+
+    record, requested = world.ledger.record, []
+
+    def interrupt_third_request(run_id, event_type, *args, **kwargs):
+        if event_type == "model.requested":
+            requested.append(event_type)
+            if len(requested) == 3:
+                raise PersistenceFailure("Interrupted before the third model call")
+        return record(run_id, event_type, *args, **kwargs)
+
+    notify = Notifier(world.ledger, transport)
+    monkeypatch.setattr(ContextBuilder, "build", with_peak)
+    monkeypatch.setattr(world.ledger, "record", interrupt_third_request)
+    request = world.request()
+    first = Script(
+        *(tools("get_specification", prefix=f"{p}-") for p in "abc"),
+        tools("get_specification", prefix="d-"),
+        final(),
+    )
+    interrupted = world.run(first, call=request, alert=notify)
+    assert interrupted.error.code == "evidence_write_failed"
+    monkeypatch.setattr(world.ledger, "record", record)
+    second = Script(
+        tools("get_specification", prefix="c-"),
+        tools("get_specification", prefix="d-"),
+        final(),
+    )
+    assert world.run(second, call=request, alert=notify).status == Status.COMPLETED
+    steps = {
+        kind: [event.key.rsplit(":", 1)[1] for event in world.events(kind)]
+        for kind in ("context.warning", "context.quality_exceeded")
+    }
+    assert steps == {
+        "context.warning": ["1", "4"],
+        "context.quality_exceeded": ["1", "5"],
+    }
+    assert len(transport.sent) == len(set(transport.sent)) == 4
+    assert len(second.requests) == 3  # steps 1 and 2 were not asked again
 
 
 def test_ac14_only_authorized_tool_schemas_reach_the_prompt(world, tmp_path):

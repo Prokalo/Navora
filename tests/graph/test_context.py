@@ -31,6 +31,15 @@ def test_thresholds_alert_without_stopping(size, warning, alert):
     assert manifest.tokens_after == size  # protected content is never compacted away
 
 
+@pytest.mark.parametrize(
+    ("size", "warning", "alert"),
+    [(349, False, False), (350, True, False), (399, True, False), (400, True, True)],
+)
+def test_thresholds_are_inclusive_at_the_exact_boundary(size, warning, alert):
+    manifest = build(item("spec", size, Kind.SPECIFICATION)).manifest
+    assert (manifest.warning, manifest.quality_alert) == (warning, alert)
+
+
 def test_deterministic_pruning_keeps_protected_and_offloads_retrievably():
     items = (
         item("spec", 100, Kind.SPECIFICATION),
