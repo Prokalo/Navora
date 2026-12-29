@@ -1,6 +1,6 @@
 # SPEC-003 closeout: provider integration (G5 partial, G6 blocked)
 
-Scope: sub-specs 003.1 to 003.R, merged to `main` at `1ac6a45` (2026-12-21), and 003.6 on PR #39 (branch `spec/navora-003.6`, draft, **not merged: the owner approves the merge**).
+Scope: sub-specs 003.1 to 003.R, merged to `main` at `1ac6a45` (2026-12-21), and 003.6 on PR #39 (branch `spec/navora-003.6`, open, not draft, **not merged: the owner approves the merge**).
 
 Status: **G5 is partially validated under an owner-approved deferral and is NOT passed. G6 is blocked and has not been requested. General provider activation is disabled.** Live L3 validation is deferred to SPEC-005 and is a mandatory acceptance criterion before any general activation.
 
@@ -29,7 +29,7 @@ Matrix: [SPEC-003 acceptance matrix](SPEC-003-ACCEPTANCE-MATRIX.md). Evidence an
 
 ## Owner decisions
 
-D1 (Claude Messages API first) approved. D2 (model and spend) deferred until activation (G6); the Phase 2 run approvals are recorded in the 003.6 matrix. D3 (thresholds) provisional until the activation review. D4 (optional extra) approved. D5 (no Agent SDK or Codex) approved.
+D1 (Claude Messages API first) approved. D2 (model and spend) deferred until activation (G6); the Phase 2 run approvals are recorded in the 003.6 matrix. D3 (thresholds) provisional until the activation review. The stage-2 trajectory rule is amended for the 25917f5 run (owner, 2026-12-29; see the 003.6 matrix). Owner review of judge verdicts is required before activation and none is recorded. D4 (optional extra) approved. D5 (no Agent SDK or Codex) approved.
 
 ## Deferral and waiver
 
@@ -65,6 +65,15 @@ Context
 - The live sample covers only the 35% crossing. The 40% alert, rearm and resume are verified with synthetic fixtures.
 - In the resume test the alert hook is called for already-recorded crossings. Delivery stays single because the notifier deduplicates by key. The hook-level count is not asserted.
 
+Found in the 2026-12-29 fact-check
+- Old commits and keys: the git-ignored `specs/003-provider-integration/live-evaluation-candidate/run_evaluation.py` also records a grant and takes no claim. It refuses unless HEAD is `9efe51b`, an ancestor of `741976a`. Its mitigation is owner action: revoke the old key and store the new key under a different Keychain entry name. Not done. The script was not edited.
+- Invoice variance: the E9 acceptance covered one run only. G5 has four runs, so that acceptance no longer covers them. Whether to require a verified hard invoice cap before live is an open owner decision (matrix E9).
+- Billed rejected reply: the planner's reply at dispatch 13 failed UUID version 4 validation and was billed $0.014285 (3,840 input, 2,089 output). It is inside the stage-2 settled total of $0.103213, and a correction was used.
+- No operator idle stop in stage 2: staged-05 had a 120 s idle stop, shorter than the 180 s call bound, and it interrupted a billed call. Stage 2 has only the 180 s adapter bound and the $0.50 settled stop.
+- Unisolated HTTP 400: the 2026-12-23 structured count was refused with HTTP 400 `invalid_request_error`. The cause is unproven. The leading candidate (the root `anyOf` of bare `$ref`s) is not isolated.
+- Judge review: D3 requires the owner to review judge verdicts (spot-checks) before activation. None is recorded.
+- AC06: an independent read-only review of this spec and matrix is not recorded. The replay-guard review at `b18b124` covers code, not this spec.
+
 Carried forward
 - SPEC-003.2: the adapter declares its own `mock` flag; `count_input` has no hard timeout; without a count, the reservation uses an estimate and a margin.
 - SPEC-003.3: a daemon worker can outlive a stopped call until its socket returns; hard termination is SPEC-003.4 (SB05).
@@ -83,6 +92,11 @@ Carried forward
 - [ ] Provider billing reconciliation (AC10) against 252,722 input, 72,608 output and $0.615762 (unreconciled). **Not done.**
 - [ ] Budget review (AC10). **Not done.**
 - [ ] Confirm the deferral record and the SPEC-005 entry criterion.
+- [ ] Rotate the evaluation key after the tests, revoke the old key, and store the new key under a different Keychain entry name (`run_evaluation.py`, old-commit residual). **Not done.**
+- [ ] Decide whether to require a verified hard invoice cap before live (E9; the one-run acceptance no longer covers G5).
+- [ ] Spot-check judge verdicts before activation (D3). **None recorded.**
+- [ ] Decide whether stage 2 needs an operator idle stop, or accepts the 180 s bound alone.
+- [ ] Decide on AC06: an independent read-only review of this spec and matrix, or record the gap as accepted.
 - [ ] Give explicit merge approval. **Not given.**
 
 ## Checks
