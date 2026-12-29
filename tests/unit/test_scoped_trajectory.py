@@ -12,6 +12,7 @@ from navora.evals.evaluators import (
     AGENT_READS,
     PERMITTED_READS,
     scoped_calls,
+    scoped_trajectory_match,
     trajectory_match,
 )
 from navora.ledger.store import Ledger
@@ -217,3 +218,20 @@ def test_every_permitted_read_is_a_registered_t0_read_only_tool(tmp_path):
         for name in names:
             assert registered[name].risk == Risk.T0
             assert registered[name].side_effect == SideEffect.READ_ONLY
+
+
+def test_the_scored_comment_names_the_controller_calls_and_the_rejections():
+    class Ledger:
+        def events(self, run_id):
+            return [
+                *reviewer_window(
+                    *READS, *call(SPEC, "reviewer", "push_branch", "op-6")
+                ),
+                *CONTROLLER_RUN,
+            ]
+
+    match = scoped_trajectory_match(Ledger(), "run", EXPECTED)
+    assert (match["key"], match["score"]) == ("trajectory_match", 0)
+    assert "controller called ['run_tests']" in match["comment"]
+    assert "expected ['run_tests', 'push_branch']" in match["comment"]
+    assert "rejected reviewer push_branch: not a permitted read" in match["comment"]
