@@ -5,6 +5,7 @@ The events are minimal stand-ins for ledger events; they carry only the fields s
 
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -38,14 +39,9 @@ def start(spec, role, execution):
     ]
 
 
-def finish(spec, execution):
+def finish(spec, execution, kind="agent.completed"):
     return [
-        Event(
-            "agent.completed",
-            spec,
-            None,
-            {"result": {"identity": {"execution_id": execution}}},
-        )
+        Event(kind, spec, None, {"result": {"identity": {"execution_id": execution}}})
     ]
 
 
@@ -202,6 +198,61 @@ def test_an_unauthorized_or_misplaced_read_scores_zero(events, reason):
     assert judged["rejected"], reason
 
 
+# Mutation guards: each test below fails when one check in scoped_calls is removed.
+
+
+def test_a_failed_agent_no_longer_holds_its_specification():
+    """Mutation guard: the agent window closes on agent.failed as well as agent.completed."""
+    events = [
+        *start(SPEC, "reviewer", "rev-1"),
+        *finish(SPEC, "rev-1", kind="agent.failed"),
+        *call(SPEC, "reviewer", "list_artifacts", "op-1"),
+    ]
+    judged = scoped_calls([*events, *CONTROLLER_RUN, *CONTROLLER_PUSH], EXPECTED)
+    assert judged["score"] == 0
+    assert any("list_artifacts" in item for item in judged["rejected"])
+
+
+def test_a_denied_controller_call_fails_the_run():
+    """Mutation guard: tool.denied anywhere in the run rejects it, even on a controller call."""
+    denied_run = call(
+        SPEC, "controller", "run_tests", "op-4", ("tool.authorized", "tool.denied")
+    )
+    judged = scoped_calls(
+        [*reviewer_window(*READS), *denied_run, *CONTROLLER_PUSH], EXPECTED
+    )
+    assert judged["controller"] == EXPECTED
+    assert judged["score"] == 0
+    assert "denied operation op-4" in judged["rejected"]
+
+
+def test_a_read_that_completed_and_also_failed_scores_zero():
+    """Mutation guard: a failed read is rejected even when it also completed."""
+    failed_after_completion = call(
+        SPEC,
+        "reviewer",
+        "read_artifact",
+        "op-1",
+        ("tool.authorized", "tool.completed", "tool.failed"),
+    )
+    judged = scoped_calls(
+        [*reviewer_window(*failed_after_completion), *CONTROLLER_RUN, *CONTROLLER_PUSH],
+        EXPECTED,
+    )
+    assert judged["score"] == 0
+    assert any("not authorized and completed" in item for item in judged["rejected"])
+
+
+def test_a_read_that_completed_without_authorization_scores_zero():
+    """Mutation guard: a read must be authorized, not only completed."""
+    unauthorized = call(SPEC, "reviewer", "read_artifact", "op-1", ("tool.completed",))
+    judged = scoped_calls(
+        [*reviewer_window(*unauthorized), *CONTROLLER_RUN, *CONTROLLER_PUSH], EXPECTED
+    )
+    assert judged["score"] == 0
+    assert any("not authorized and completed" in item for item in judged["rejected"])
+
+
 def test_every_permitted_read_is_a_registered_t0_read_only_tool(tmp_path):
     registered = {
         tool.name: tool for tool in retrieval_tools(Ledger(tmp_path / "navora.db"))
@@ -230,7 +281,7 @@ def test_the_scored_comment_names_the_controller_calls_and_the_rejections():
                 *CONTROLLER_RUN,
             ]
 
-    match = scoped_trajectory_match(Ledger(), "run", EXPECTED)
+    match = scoped_trajectory_match(Ledger(), uuid4(), EXPECTED)
     assert (match["key"], match["score"]) == ("trajectory_match", 0)
     assert "controller called ['run_tests']" in match["comment"]
     assert "expected ['run_tests', 'push_branch']" in match["comment"]
