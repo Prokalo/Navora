@@ -114,7 +114,7 @@ Found in the 2026-12-29 fact-check
 
 - [ ] Confirm revocation of the old Anthropic API key. **Not confirmed.**
 - [ ] Provider billing reconciliation (AC10). Compare with the expected cumulative workspace total of 252,722 input, 72,608 output and $0.615762 (unreconciled). **Not done.**
-- [ ] Budget review (AC10): reservations $2.232 against settlements $0.214362 across the G5 runs. Decide the margins and whether the 35-completion limit stays. **Not done.**
+- [ ] Budget review (AC10): reservations $2.232 against settlements $0.214362 across the G5 runs. The 35-completion limit is kept for this evaluation (owner, 2026-12-29). The margin decision is **not done.**
 - [ ] Confirm the deferral record and the SPEC-005 entry criterion.
 - [ ] Confirm that general activation stays disabled until SPEC-005 passes live L3 and G6 is requested.
 - [ ] Rotate the evaluation key after the tests, revoke the old key, and store the new key under a different Keychain entry name (`run_evaluation.py`, old-commit residual). **Not done.**

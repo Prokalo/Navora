@@ -928,7 +928,7 @@ The one-time claim is a file in the per-account store `~/Library/Application Sup
 
 - [ ] Anthropic API key rotation: a new Keychain entry is in use (owner, 2026-12-28). **Revocation of the old key is NOT confirmed.**
 - [ ] Provider billing reconciliation (AC10): **NOT done**. Compare the expected cumulative workspace total below with the provider's usage and cost reports.
-- [ ] Budget review (AC10): reservations were \$2.232 and settlements \$0.214362 across the G5 runs. Decide the reservation margin and whether the 35 workflow-completion limit stays. **NOT done.**
+- [ ] Budget review (AC10): reservations were \$2.232 and settlements \$0.214362 across the G5 runs. The 35 workflow-completion limit is kept for this evaluation (owner, 2026-12-29). The reservation margin decision is **NOT done.**
 - [ ] Live L3 validation deferred to SPEC-005 (owner, 2026-12-29). Recorded here; the owner confirms it in the merge approval.
 - [ ] Merge approval: **not given**. Nothing in SPEC-003.6 is merged or activated.
 
