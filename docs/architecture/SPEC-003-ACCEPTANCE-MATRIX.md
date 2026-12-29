@@ -91,8 +91,8 @@ mocks and non-mock fake adapters; no provider was called.
 | G2 | SB01 to SB06 | PASS offline, 2026-12-21. SB05 holds only for the isolated child, which has no network; a live call needs E2 and E3 |
 | G3 | Contract suite passes for the activated adapter | PASS offline for `AnthropicModelAdapter` over a fake transport; seven cases that script a callable transport do not run for it and have equivalents in its own tests ([closeout](SPEC-003.3-CLOSEOUT.md#contract-tests-that-skip-the-real-adapter)) |
 | G4 | Finite token and cost budgets | PLANNED, 003.6: the values. The shipped ceilings are `null`; the agent refuses real inference without a role token budget and specification and run cost budgets (`test_agent_acceptance.py::test_ac10_unenforceable_sampling_*` fails if that check is removed) |
-| G5 | Owner has reviewed the D3 thresholds, and they are met on a recorded isolated run | PLANNED, 003.6 |
-| G6 | Owner approves provider, model, spend ceiling (D2) | BLOCKED, deferred until activation |
+| G5 | Owner has reviewed the D3 thresholds, and they are met on a recorded isolated run | **PARTIAL, NOT PASSED** (owner-approved deferral, 2026-12-29). At 25917f5: stage 1 23 of 23 (AC08 passed); stage 2 L1 passed every check under the AC09 amendment, L3 paused at `needs_input` and was not judged. Live L3 deferred to SPEC-005 and mandatory before general activation. [003.6 status](SPEC-003.6-ACCEPTANCE-MATRIX.md#g5-status-at-25917f5-2026-12-29) |
+| G6 | Owner approves provider, model, spend ceiling (D2) | **BLOCKED, not requested.** General activation stays disabled until G5 is passed, including live L3 on SPEC-005 |
 
 One exception, or G5 could never be met: after G1 to G4, the owner may approve a single bounded eval run
 (provider, model, spend ceiling, isolated project). Only that run is live before G5 passes.
@@ -121,11 +121,11 @@ O-40 and O-41 were required in SPEC-003 and are closed by 003.R.
 | O-35 no cancel token on model adapters | 003.2: closed |
 | O-37 revoked tool results stay readable | 003.5: closed (SEC01, SEC02) |
 | O-38 production tracing configuration | 003.5: closed (SEC06) |
-| O-39 no judge provider | 003.6: open (E6) |
+| O-39 no judge provider | 003.6: wired and used in G5 (stage 1 calibrations, stage 2 L1); calibration limited to three labelled fixtures; L3 not judged |
 | L2 a `revocations.yaml` elsewhere is ignored | 003.5: closed (SEC03) |
-| BAML prompt tests never executed | 003.6: open (E5) |
+| BAML prompt tests never executed | 003.6: executed live at 25917f5, 23 of 23 |
 | Temperature and reasoning not enforced; provider message mapping; production adapter without `offline_transport` (02.5) | 003.3: closed (P04, P05) |
-| Provider token accounting and calibration; `null` budgets; context alert rearm and dedup (02.5) | 003.2: accounting closed. 003.6: open (E1, E7) |
+| Provider token accounting and calibration; `null` budgets; context alert rearm and dedup (02.5) | 003.2: accounting closed. 003.6: settlements verified locally, provider reconciliation and budget review open (AC10, E1, E7); alert rearm verified offline (AC11) |
 | No positive proof that BAML tracing is off (02.5) | 003.5: closed (SEC07) |
 | SDK sandbox coverage of native tools, MCP, hooks, shell, tests (SPEC-002 parent) | 003.4: closed (S13); no such path exists |
 | Evaluate the Claude Agent SDK or Codex as adapters (SPEC-002 parent, SPEC-000) | not evaluated, owner decision D5 |
@@ -181,9 +181,9 @@ The same ledger recovered normally at its recorded path.
 | E2 | A sandbox policy that lets the isolated child reach the provider host and nothing else, with denials observed by the probe | The profile denies all network, so a live call cannot run in the child. Real TLS, DNS, proxy and rate-limit behaviour is unproven until the approved run | yes |
 | E3 | An explicit activation path, off by default: owner-chosen provider, model and credentials, always through `IsolatedModelAdapter`, with a check that the adapter is `mock=False` | `activated=True` is set only in tests; nothing in `src` builds a live or isolated adapter | yes |
 | E4 | Owner decisions: model and spend ceiling (D2), review of the evaluation thresholds (D3), price table entry | D2 deferred, D3 provisional, no price configured | yes |
-| E5 | The BAML prompt tests run against the chosen model | Never executed; they are live calls and need the E4 approval | no, part of the approved run |
-| E6 | Evaluation checks for "denied tool executed" and "uncharged model outcome", and a judge with a minimum score (O-39, D3) | Missing; a judge score of 0.0 would pass | the two checks: yes; judge results: G5 |
-| E7 | Calibrated reservations and budgets; context-alert rearm and deduplication | Needs real usage data | no, from the recorded run |
+| E5 | The BAML prompt tests run against the chosen model | Executed live at d169958 and at 25917f5 (stage 1, 23 of 23 each, within the approved allowance) | no, part of the approved run |
+| E6 | Evaluation checks for "denied tool executed" and "uncharged model outcome", and a judge with a minimum score (O-39, D3) | Checks and judge ran live in G5. Judge calibration rests on three labelled fixtures. L3 was not judged | the two checks: yes; judge results: G5 |
+| E7 | Calibrated reservations and budgets; context-alert rearm and deduplication | Settlements verified on ledger copies. Provider reconciliation and budget review not done (AC10). Alerts verified offline (AC11); the live sample covers only the 35% crossing | no, from the recorded run |
 | E8 | A 003.6 specification and acceptance matrix, approved by the owner | Not written | yes |
 | E9 | Owner decision on the known charging limits: a failed evidence write after a good reply can cause a second billed call ([sandbox limits](SPEC-003.4-SANDBOX.md), item 6), and a ceiling can be overshot when a report exceeds its reservation ([003.2 section 8](SPEC-003.2-PROVIDER-INTERFACE.md#8-limitations-of-this-sub-spec), item 11) | Documented, not fixed | yes |
 

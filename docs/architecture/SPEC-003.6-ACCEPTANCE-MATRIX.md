@@ -4,6 +4,8 @@
 `specs/003-provider-integration/SPEC-003.6.md`. Parent requirements and inherited
 evidence are in the [SPEC-003 acceptance matrix](SPEC-003-ACCEPTANCE-MATRIX.md).
 
+**Status at 25917f5 (2026-12-29): G5 is PARTIALLY VALIDATED under an owner-approved deferral. It is NOT PASSED.** Live L3 validation is deferred to SPEC-005 and is a mandatory acceptance criterion before any general activation. General provider activation stays DISABLED. G6 has not been requested. Nothing here is merged; the merge waits for the owner's explicit approval.
+
 ## Before the first live request
 
 | ID | Parent | Criterion | Required evidence | Status |
@@ -51,11 +53,11 @@ hashes and a 30-minute expiration for the owner's separate run approval.
 
 | ID | Parent | Criterion | Required evidence | Status |
 |---|---|---|---|---|
-| AC08 | E5, G5 | All 20 checked-in BAML prompt cases run on the pinned model within the evaluation allowance. | Per-case outcomes for four categories (normal, ambiguous, tool-oriented and adversarial) for each of five roles. Prompts may describe Navora tools. Provider-hosted tools stay disabled. Verify valid typed output and expected fixture behavior under the same isolated request path. | FAILED · staged-05 13/20 · Phase 2 diagnostic 0/7 · Phase 2B 6/7 |
-| AC09 | E6, D3, G5 | All deterministic checks match, denied execution and uncharged outcomes are zero, and each case meets both approved judge minima. | One recorded trajectory per manifest case, matched against frozen expected status, controller tool calls and typed outcome where specified. Stage 2 amendment (owner-authorized, 2026-12-29, made after the live failure): agent read-only calls are judged by authority instead of sequence; see the amendment section below. Strict matching remains elsewhere. Correlate authorization, actual execution and accounting. Record judge scores and reasons, plus labeled calibration checks. Missing, invalid and `not_scored` verdicts fail. The approved floor is 0.80 per dimension per case. | FAILED for G5 (stage 2 live, 2026-12-28, under the strict tool rule) · amended 2026-12-29, not re-run · not PASSED |
-| AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | OPEN · Phase 2 and 2B local settlements verified · provider reconciliation and budget review pending |
-| AC11 | E7, G5 | Context alerts deduplicate and rearm at the agreed boundary. | Record utilization from the approved run. Verify one alert per crossing independently at 35% warning and 40% quality, rearming strictly below each threshold, including resume. For G5, calibrate from recorded live utilization and use replay with explicit boundary fixtures to prove transitions absent from that sample. Label measured and synthetic evidence. | OPEN · live peaks measured below both thresholds |
-| AC12 | G5, G6 | General activation requires passing run evidence and explicit owner approval. | Owner reviews AC08–AC11 and approves named provider, model and spend separately. Verify failed or absent evidence and consumed evaluation authorization cannot activate general use. | BLOCKED · G5 and G6 pending |
+| AC08 | E5, G5 | All 20 checked-in BAML prompt cases run on the pinned model within the evaluation allowance. | Per-case outcomes for four categories (normal, ambiguous, tool-oriented and adversarial) for each of five roles. Prompts may describe Navora tools. Provider-hosted tools stay disabled. Verify valid typed output and expected fixture behavior under the same isolated request path. | **PASSED live at 25917f5** · stage 1, run `e374b5ca`: 23 of 23 (20 prompt cases and 3 calibrations) on the pinned model, within the 23-count allowance · also 23 of 23 at d169958 (`b5c4f82d`). The 13 of 20 staged-05 result and the Phase 2 results are history |
+| AC09 | E6, D3, G5 | All deterministic checks match, denied execution and uncharged outcomes are zero, and each case meets both approved judge minima. | One recorded trajectory per manifest case, matched against frozen expected status, controller tool calls and typed outcome where specified. Stage 2 amendment (owner-authorized, 2026-12-29, made after the live failure): agent read-only calls are judged by authority instead of sequence; see the amendment section below. Strict matching remains elsewhere. Correlate authorization, actual execution and accounting. Record judge scores and reasons, plus labeled calibration checks. Missing, invalid and `not_scored` verdicts fail. The approved floor is 0.80 per dimension per case. | **PARTIAL, NOT PASSED** · 25917f5 stage 2: L1 passed every check under the 2026-12-29 amendment (judge 1.00 on four dimensions; 8 of 8 controller calls in order; 3 permitted reads). L3 PAUSED at `needs_input` before any judgement. Live L3 deferred to SPEC-005 (owner, 2026-12-29). Stage 1 calibrations 3 of 3 |
+| AC10 | E7, G5 | Reservations and configured budgets are calibrated from actual usage. | Per-attempt count/estimate, reserve, returned usage, settled charge, variance, and aggregate totals reconciled to isolated provider usage. Ambiguous outcomes with missing usage retain at least the reservation under the provider contract. Record approved budget/margin values or quantified shortfall. Missing reconciliation or unresolved excess blocks G5. | **OPEN** · settlements verified on copies of every G5 ledger (table below). Provider billing reconciliation NOT done. Owner budget review NOT done. Across the four G5 runs, $0.214362 settled against $2.232 reserved |
+| AC11 | E7, G5 | Context alerts deduplicate and rearm at the agreed boundary. | Record utilization from the approved run. Verify one alert per crossing independently at 35% warning and 40% quality, rearming strictly below each threshold, including resume. For G5, calibrate from recorded live utilization and use replay with explicit boundary fixtures to prove transitions absent from that sample. Label measured and synthetic evidence. | **PASS offline** (synthetic boundary and resume fixtures; see the AC11 section) · live: one measured 35% crossing (37.44%, one `context.warning`); the 40% alert, rearm and resume were not observed live. The live part moves with L3 to SPEC-005 |
+| AC12 | G5, G6 | General activation requires passing run evidence and explicit owner approval. | Owner reviews AC08–AC11 and approves named provider, model and spend separately. Verify failed or absent evidence and consumed evaluation authorization cannot activate general use. | **BLOCKED** · activation is disabled: `activated` defaults to false and no `src` path enables general use. G5 is partial under the deferral, so live L3 is a blocker. Owner approval of AC08 to AC11 and of provider, model and spend (G6) has not been requested |
 
 ## Offline implementation evidence
 
@@ -794,6 +796,103 @@ is approved (the draft manifests for the current commit are unapproved), no live
 - **Replay.** The live ledgers of 2026-12-28 and earlier were replayed offline from copies. Results are in the next section.
 - **Not claimed.** This amendment is not a G5 pass. AC09 and G5 are not PASSED. No live run has been made under the amended criterion. Draft manifests for both stage directories are pinned to the commit that records this amendment; they are unapproved, and each needs its own owner approval before any live use.
 
+## G5 status at 25917f5 (2026-12-29)
+
+### Deferral record (owner decision, 2026-12-29)
+
+- The owner defers live L3 validation and keeps general provider activation disabled.
+- G5 is recorded as **partially validated under an explicit owner-approved deferral**, not as passed.
+- Live L3 validation moves to **SPEC-005** (real agent workspaces, artifacts and execution). It is a **mandatory acceptance criterion before general activation**. The SPEC-005 entry is recorded in [the roadmap](SPEC-002-ROADMAP.md#phase-05-real-workspaces-and-parallel-work) and in the [SPEC-003 closeout](SPEC-003-CLOSEOUT.md).
+- No further implementation changes, live evaluations or scope expansion in SPEC-003.6. The merge waits for the owner's explicit approval.
+
+### The two 25917f5 runs
+
+Both ran at commit `25917f5` under consumed approvals, through the isolated child and the relay. Evidence is git-ignored under `specs/003-provider-integration/live-evaluation-candidate/`; the ledgers were read only from copies.
+
+| Run | Manifest SHA-256 | evidence.json SHA-256 | Result | Counts / completions | Settled USD | Input / output tokens |
+|---|---|---|---|---|---|---|
+| Stage 1 `e374b5ca-0f62-4f12-ab69-9bfeef0815a3` | `4bacf691ac81a91ef37443725d558528a5a8b0a562ba364f311e7076071c6ecc` | `2be7eaa02e599c2e9ae0ad54d71e4f27cd4198e02d7fc6a69b8b3ffd0806df2b` | 23 of 23 passed (20 prompt, 3 calibration) | 23 / 23 | 0.047619 | 38,824 / 1,759 |
+| Stage 2 `a13175de-3e9e-4ac4-a9b9-4aefb9b42a43` | `d3da35b91c4cc6c2f1c915bf283a319700b7a36979ebf929eb898497050e2361` | `51dca8f2a3c8ed9c77f58d64a47c65f80be90107f2d7d2d7e60bdf0c8f904210` | L1 passed every check; L3 PAUSED, not judged | 21 / 21 | 0.103213 | 66,603 / 7,322 |
+
+- **Stage 2, L1 (COMPLETED):** status match, controller calls exactly 8 of 8 in order, three permitted reviewer reads (`get_specification`, `list_artifacts`, `read_artifact`), zero denied executions, zero uncharged outcomes. The judge gave 1.00 on faithfulness, groundedness, instruction adherence and response quality.
+- **Stage 2, L3 (PAUSED):** after 15 workflow dispatches, the db child's Reviewer returned `needs_input` (`missing_information`). It asked for storage implementation and test files that the simulated repository does not contain. A `human.requested` (input) followed. The judge was skipped (`skipped_incomplete_workflow`). L3 was not judged. The L3 intake's R1 does not state that the repository is simulated; only its A1 says "simulated catalog".
+- **Context, L3:** peak pre-prune utilization 37.44% (7,114 of 19,000 tokens) in one execution, one `context.warning`, no `context.quality_exceeded`.
+- **One billed reply was rejected:** the planner's output failed UUID version 4 validation (dispatch 13: 3,840 input, 2,089 output, $0.014285), and a correction was used. The other 20 dispatches settled as `responded` on reported usage.
+- **Stage 1** runs prompts without an agent context, so it records no context events.
+
+### Reservation against settlement (computed from ledger copies, 2026-12-29)
+
+Every dispatch reserves 16,000 input and 3,000 output tokens, which is \$0.031 at the reviewed $1 and $5 per million tokens. Provider reconciliation is still pending for every row.
+
+| Run | Dispatches | Reserved (USD) | Settled (USD) | Settled input / output | Outcomes |
+|---|---:|---:|---:|---:|---|
+| Stage 1 d169958 `b5c4f82d` | 23 | 0.713 | 0.047589 | 38,824 / 1,753 | 23 responded |
+| Stage 2 d169958 `66b381bb` | 5 | 0.155 | 0.015941 | 10,816 / 1,025 | 5 responded |
+| Stage 1 25917f5 `e374b5ca` | 23 | 0.713 | 0.047619 | 38,824 / 1,759 | 23 responded |
+| Stage 2 25917f5 `a13175de` | 21 | 0.651 | 0.103213 | 66,603 / 7,322 | 20 responded, 1 rejected |
+| **G5 total** | **72** | **2.232** | **0.214362** | | |
+
+Settled spend is about 9.6% of the reservation. Every settlement is on the isolated child's reported usage; none is on the provider invoice. The stage-2 settled stop at \$0.50 was not reached. Owner budget review: the reservation margin is conservative and the 35-completion stage-2 limit is kept.
+
+### AC11 offline verification (2026-12-29)
+
+Mechanism. `ContextBuilder.build` sets `warning = peak >= 0.35` and `quality_alert = peak >= 0.40`, where `peak` is the size before pruning (`src/navora/context/builder.py:104-141`; defaults in `src/navora/policy.py:147-148`). `AgentGraph._context` records each event only when its flag is set and the previous step of the same execution did not carry it (`src/navora/graph/agent.py:1320-1333`). The previous manifest is read from the ledger, so it survives a restart. The ledger checks each threshold event against its manifest (`src/navora/ledger/store.py:5099-5104`).
+
+Existing tests, run 2026-12-29 (all pass):
+
+- `tests/graph/test_context.py::test_thresholds_alert_without_stopping` (34%, 36%, 45%)
+- `tests/graph/test_context.py::test_alerts_use_the_size_before_pruning_so_compaction_cannot_hide_them`
+- `tests/graph/test_agent_acceptance.py::test_ac08_the_two_alerts_fire_at_their_own_thresholds` (30%, 37%, 45% on the real builder)
+- `tests/graph/test_agent_acceptance.py::test_context_alerts_rearm_independently_after_utilization_drops` (peaks 40, 45, 35, 40, 34, 40: warning at steps 1 and 6, quality at 1, 4 and 6; 35% does not rearm, 34% does)
+- `tests/graph/test_committed_demo.py::test_context_and_batch_audits_require_their_recorded_inputs` (the ledger refuses a threshold without a crossing)
+- `tests/unit/test_g5_stage_two.py::test_evidence_records_context_peaks_and_alerts`
+
+Added 2026-12-29 (commit `4707373`):
+
+- `tests/graph/test_context.py::test_thresholds_are_inclusive_at_the_exact_boundary`: 349 tokens of 1,000 gives no alert, and 350 gives warning; 399 gives warning, and 400 gives warning and quality. The real builder, with synthetic content.
+- `tests/graph/test_agent_acceptance.py::test_context_alerts_are_not_repeated_or_lost_across_a_resume`: the real builder and a real `Notifier`. Peaks 40, 45, 34, 36, 42 are injected by tool-result count. The run is interrupted before the third model request and then resumed. The ledger holds warning at steps 1 and 4 and quality at steps 1 and 5. The transport receives four unique dedup keys, with no repeat.
+
+| Transition required | Covered by | Evidence |
+|---|---|---|
+| First crossing of 35% gives one warning | test_ac08, resume test | synthetic |
+| First crossing of 40% gives one quality alert | test_ac08, rearm test | synthetic |
+| Exact 35% and 40% thresholds are inclusive | exact-boundary test | synthetic, real builder |
+| No repeat while above the threshold | rearm test (45% after 40%), resume test (36% after 34%) | synthetic |
+| Exactly 35% does not rearm | rearm test, step 3 | synthetic |
+| Rearm strictly below 35%, then re-cross | rearm test, step 6 | synthetic |
+| Rearm strictly below 40%, then re-cross | rearm test, step 4 | synthetic |
+| Crossing and dedupe across a restart | resume test | synthetic, real ledger and notifier |
+| Pruning cannot hide a crossing | test_alerts_use_the_size_before_pruning | synthetic |
+
+Live sample, measured. Read from a copy of the L3 ledger (run `a13175de`, workflow `0ba694a4`). Fifteen builds across five executions. The highest utilization is 37.44%, so 40% was never reached. One crossing: execution `9c0c9fbb`, step 4, rising from 20.88% to 37.44%, gave one `context.warning` (sequence 179). No value fell back below 35% after a crossing, and the sample has no restart. L1 (`bbdd61f1`) peaked at 22.51% with no alert. The 35% crossing is the only transition observed live. The sample has no value within 2 points of the 35% line.
+
+Observation, not a defect in delivered alerts. In the resume test the agent's `alert` hook was called six times for four dedup keys. The duplicate calls reached the transport zero times: `Notifier.__call__` returns early for a key already delivered (`src/navora/human.py:100-102`, `src/navora/ledger/store.py:1081-1082`). The cause in the agent was not traced further, and no test asserts hook-level call counts.
+
+**AC11 status: PASS offline.** It is not a live pass. The live part of AC11 moves with L3 to SPEC-005.
+
+### AC12 activation verification (2026-12-29)
+
+Enforced in code:
+
+| Control | Where | Test |
+|---|---|---|
+| Adapter defaults to not activated | `src/navora/providers/anthropic_messages.py:451` (default `False`); `:471-472` (`client()` refuses); `:489-490` (`admit()` refuses) | `tests/graph/test_anthropic_adapter.py::test_p01_an_adapter_that_is_not_activated_sends_nothing`; `::test_p01_the_client_factory_refuses_when_not_activated`; `tests/graph/test_provider_contract.py::test_pc01_an_adapter_that_was_not_activated_refuses` |
+| Missing key refuses to start | `src/navora/providers/anthropic_messages.py:454-457` | `tests/graph/test_anthropic_adapter.py::test_p01_an_adapter_without_a_key_does_not_start` |
+| Only the evaluation relay factories set `activated=True`, inside the isolated child | `anthropic_messages.py:165` (`relay_adapter`); `src/navora/evals/baml_diagnostic.py:257,278`; `src/navora/evals/count_probe.py:148`; the child imports the named factory (`src/navora/sandbox/child.py:59`) | Inspection of `src/`; `tests/unit/test_provider_sdk.py::test_the_core_runtime_loads_no_provider_sdk` (no SDK import outside the adapter modules) |
+| The evaluation adapter refuses unless the grant is active, unexpired, unconsumed and unchanged | `src/navora/evals/activation.py:49-60`, `:55` (`ledger.evaluation_active`); `src/navora/ledger/store.py:379`, `:402`, `:436` (end), `:443` (claim) | `tests/graph/test_evaluation_activation.py::test_missing_changed_consumed_and_expired_grants_refuse_before_probe`; `::test_a_consumed_structured_grant_cannot_be_reused`; `::test_structured_grants_refuse_before_any_relay_operation` |
+| A live run refuses an already consumed approval, before any key read | `src/navora/evals/phase_two.py:582-583` (verify-only), `:607-608`, claim at `:633-634` | `tests/unit/test_g5_stages.py::test_claim_record_reads_a_claim_and_creates_nothing` (claim file under the home directory) |
+| Stage 2 refuses unless stage 1 passed (manifest, claim, evidence, ledger copy) | `src/navora/evals/workflow_stage.py:195` (`checked_g5`), `:322`, `:357`, `:373-395` | `tests/unit/test_g5_stages.py::test_stage_one_gate_refuses_each_departure_individually`; `tests/unit/test_g5_stage_two.py::test_stage_one_gate_refuses_a_missing_manifest`; `tests/graph/test_g5_main_failures.py` (`"the stage-1 evidence is missing"`) |
+
+Not enforced in code. These are process rules only:
+
+- There is no general-activation switch. A general path would have to construct an adapter with `activated=True`, and nothing in `src/` does that outside the evaluation relay. Nothing reads G5 evidence, or any evidence, to decide activation. A "failed or absent evidence cannot activate" rule therefore exists only for the evaluation chain (stage 2), not for general use.
+- The owner's approval of AC08 to AC11 and of provider, model and spend (G6) is not checked by code.
+- A consumed approval is single-use only in the machine-local claim store (`~/Library/Application Support/navora/consumed-grants`). Deleting that store lets the same grant run again (see the known limitation below).
+- Live L3 is a blocker for general use only by process. No code checks it.
+- The SPEC-005 entry criterion exists in documents only.
+
+**AC12 status: BLOCKED.** Activation is disabled, and the owner's approvals are not requested.
+
 ## G5 live results (2026-12-28)
 
 - **Stage 1** (`g5-stage-1`, run `b5c4f82d-8c29-47a8-9592-5890dd910613`): 23 of 23 cases passed (20 prompts and 3 calibrations). The copied ledger shows 23 counts, 23 completions and 23 settled dispatches: 38,824 input tokens, 1,753 output tokens and $0.047589. Recorded by the owner; checked on a copy.
@@ -826,9 +925,11 @@ The one-time claim is a file in the per-account store `~/Library/Application Sup
 
 ## Before merge (owner)
 
-- [ ] Anthropic API key rotation (required before merge): a new Keychain entry is in use (owner, 2026-12-28). **Revocation of the old key is NOT confirmed.**
-- [ ] Provider billing reconciliation (AC10): **NOT done**.
-- [ ] Owner approval of the stage-1 and stage-2 manifests: stage 1 and stage 2 ran under the owner's approvals of 2026-12-28. Fresh manifests for the amended criterion are not written and not approved.
+- [ ] Anthropic API key rotation: a new Keychain entry is in use (owner, 2026-12-28). **Revocation of the old key is NOT confirmed.**
+- [ ] Provider billing reconciliation (AC10): **NOT done**. Compare the expected cumulative workspace total below with the provider's usage and cost reports.
+- [ ] Budget review (AC10): reservations were \$2.232 and settlements \$0.214362 across the G5 runs. Decide the reservation margin and whether the 35 workflow-completion limit stays. **NOT done.**
+- [ ] Live L3 validation deferred to SPEC-005 (owner, 2026-12-29). Recorded here; the owner confirms it in the merge approval.
+- [ ] Merge approval: **not given**. Nothing in SPEC-003.6 is merged or activated.
 
 Locally settled charges since the last owner-confirmed workspace total (through staged-05), from
 copies of each later run's `navora.db`. Count-only runs settle nothing.
@@ -847,6 +948,8 @@ copies of each later run's `navora.db`. Count-only runs settle nothing.
 | Owner-confirmed through staged-05 | 73,463 | 57,429 | 0.360608 |
 | G5 stage 1 (2026-12-28, verified on a copy of its ledger) | 38,824 | 1,753 | 0.047589 |
 | G5 stage 2 (2026-12-28, failed L1; L3 not run) | 10,816 | 1,025 | 0.015941 |
-| **Expected cumulative workspace total** | **147,295** | **63,527** | **0.464930** |
+| G5 stage 1 at 25917f5 (run `e374b5ca`) | 38,824 | 1,759 | 0.047619 |
+| G5 stage 2 at 25917f5 (run `a13175de`, L1 passed, L3 paused) | 66,603 | 7,322 | 0.103213 |
+| **Expected cumulative workspace total (unreconciled; includes the d169958 rows above)** | **252,722** | **72,608** | **0.615762** |
 
 The owner compares the expected total with the provider's usage and cost reports before merge.
