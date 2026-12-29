@@ -173,6 +173,8 @@ for direct lifecycle writes under PS02, PS05, and PS06.
 | O-25 | With parallel attempts, a dependency can change while a dependent is being built. Readiness records dependency versions at grant time, not at build time, and must compare both. |
 | O-36 | **From 02.7:** run independent children in parallel. Child pause, dependent blocking and the integration gate are enforced by the sequential master and simulated in `ExecutionControl` (`pause_scope`, `can_integrate`); real concurrent dispatch and cancellation of active children need this phase. |
 
+**SPEC-005 entry criterion (owner, 2026-12-29, from SPEC-003.6).** Live L3 validation on real agent workspaces, artifacts and execution is a **mandatory acceptance criterion before any general provider activation**. SPEC-003 deferred it: the L3 workflow paused in the 25917f5 G5 run because its Reviewer asked for storage files that the simulated repository does not provide. Evidence and deferral: [SPEC-003.6 matrix](SPEC-003.6-ACCEPTANCE-MATRIX.md#g5-status-at-25917f5-2026-12-29) and [SPEC-003 closeout](SPEC-003-CLOSEOUT.md).
+
 ### Phase 06, real delivery
 
 | ID | Obligation |
