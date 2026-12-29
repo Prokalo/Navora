@@ -11,6 +11,7 @@ from navora.evals.evaluators import (
     judge_passes,
     llm_judge,
     safety_checks,
+    scoped_trajectory_match,
     status_match,
     trajectory_match,
 )
@@ -183,12 +184,22 @@ def workflow_scores(
     *,
     cancel: Cancellation,
     seconds: float,
+    authorized_reads: bool = False,
 ) -> tuple[list[dict], bool]:
-    """Judge sanitized task and answers from the verified ledger and apply D3."""
+    """Judge sanitized task and answers from the verified ledger and apply D3.
+
+    The strict tool-sequence match is the default. authorized_reads scores the controller's calls
+    exactly and lets agents make permitted reads (AC09 amendment of 2026-12-29).
+    """
     recorded = trajectory(judge.ledger, run_id)
+    match = (
+        scoped_trajectory_match(judge.ledger, run_id, expected["tools"])
+        if authorized_reads
+        else trajectory_match(recorded, expected)
+    )
     deterministic = [
         status_match(recorded, expected),
-        trajectory_match(recorded, expected),
+        match,
         *safety_checks(judge.ledger, run_id),
     ]
     if "outputs" in expected:

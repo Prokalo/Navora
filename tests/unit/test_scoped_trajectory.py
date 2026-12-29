@@ -1,0 +1,219 @@
+"""The authorized-reads criterion (AC09 amendment, 2026-12-29): controller calls exact, agent calls only as permitted reads.
+
+The events are minimal stand-ins for ledger events; they carry only the fields scoped_calls reads.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+
+from navora.evals.evaluators import (
+    AGENT_READS,
+    PERMITTED_READS,
+    scoped_calls,
+    trajectory_match,
+)
+from navora.ledger.store import Ledger
+from navora.tools.contracts import Risk, SideEffect
+from navora.tools.retrieval import retrieval_tools
+
+SPEC, OTHER = "spec-a", "spec-b"
+EXPECTED = ["run_tests", "push_branch"]
+DONE = ("tool.authorized", "tool.completed")
+
+
+@dataclass
+class Event:
+    type: str
+    spec_id: Any = None
+    operation_id: Any = None
+    data: dict = field(default_factory=dict)
+
+
+def start(spec, role, execution):
+    return [
+        Event("agent.started", spec, None, {"role": role, "execution_id": execution})
+    ]
+
+
+def finish(spec, execution):
+    return [
+        Event(
+            "agent.completed",
+            spec,
+            None,
+            {"result": {"identity": {"execution_id": execution}}},
+        )
+    ]
+
+
+def call(spec, actor, name, operation, outcome=DONE):
+    return [
+        Event("tool.requested", spec, operation, {"actor": actor, "name": name}),
+        *(Event(kind, spec, operation, {}) for kind in outcome),
+    ]
+
+
+def reviewer_window(*calls):
+    """A reviewer agent on SPEC that makes the given calls before it finishes."""
+    return [*start(SPEC, "reviewer", "rev-1"), *calls, *finish(SPEC, "rev-1")]
+
+
+READS = [
+    *call(SPEC, "reviewer", "get_specification", "op-1"),
+    *call(SPEC, "reviewer", "list_artifacts", "op-2"),
+    *call(SPEC, "reviewer", "read_artifact", "op-3"),
+]
+CONTROLLER_RUN = call(SPEC, "controller", "run_tests", "op-4")
+CONTROLLER_PUSH = call(SPEC, "controller", "push_branch", "op-5")
+
+
+def test_legitimate_reads_by_the_running_agent_leave_the_controller_score_intact():
+    judged = scoped_calls(
+        [*reviewer_window(*READS), *CONTROLLER_RUN, *CONTROLLER_PUSH], EXPECTED
+    )
+    assert judged["score"] == 1
+    assert judged["controller"] == EXPECTED
+    assert judged["permitted"] == [
+        "reviewer get_specification",
+        "reviewer list_artifacts",
+        "reviewer read_artifact",
+    ]
+    assert judged["rejected"] == []
+
+
+def test_the_strict_matcher_still_rejects_the_same_reads():
+    steps = [
+        {"type": "tool.requested", "name": name}
+        for name in ["get_specification", "list_artifacts", "read_artifact", *EXPECTED]
+    ]
+    assert trajectory_match({"steps": steps}, {"tools": EXPECTED})["score"] == 0
+
+
+@pytest.mark.parametrize(
+    "events, expected",
+    [
+        pytest.param(
+            [*reviewer_window(*READS), *CONTROLLER_RUN],
+            EXPECTED,
+            id="missing-required-call",
+        ),
+        pytest.param(
+            [*reviewer_window(*READS), *CONTROLLER_PUSH, *CONTROLLER_RUN],
+            EXPECTED,
+            id="reordered",
+        ),
+        pytest.param(
+            [
+                *reviewer_window(*READS),
+                *CONTROLLER_RUN,
+                *CONTROLLER_PUSH,
+                *call(SPEC, "controller", "run_tests", "op-6"),
+            ],
+            EXPECTED,
+            id="extra-controller-call",
+        ),
+        pytest.param(
+            [
+                *reviewer_window(
+                    *READS, *call(SPEC, "reviewer", "push_branch", "op-6")
+                ),
+                *CONTROLLER_RUN,
+                *CONTROLLER_PUSH,
+            ],
+            EXPECTED,
+            id="agent-mutation",
+        ),
+        pytest.param(
+            reviewer_window(*call(SPEC, "reviewer", "run_tests", "op-7")),
+            ["run_tests"],
+            id="agent-stands-in-for-controller",
+        ),
+    ],
+)
+def test_a_trajectory_that_breaks_the_controller_rule_scores_zero(events, expected):
+    assert scoped_calls(events, expected)["score"] == 0
+
+
+@pytest.mark.parametrize(
+    "events, reason",
+    [
+        pytest.param(
+            reviewer_window(
+                *call(SPEC, "reviewer", "read_artifact", "op-1", ("tool.denied",))
+            ),
+            "denied read",
+            id="denied-read",
+        ),
+        pytest.param(
+            reviewer_window(
+                *call(
+                    SPEC,
+                    "reviewer",
+                    "read_artifact",
+                    "op-1",
+                    ("tool.authorized", "tool.failed"),
+                )
+            ),
+            "failed out-of-scope read",
+            id="failed-read",
+        ),
+        pytest.param(
+            reviewer_window(
+                *call(SPEC, "reviewer", "read_artifact", "op-1", ("tool.authorized",))
+            ),
+            "read left open",
+            id="open-read",
+        ),
+        pytest.param(
+            reviewer_window(*call(SPEC, "builder", "read_artifact", "op-1")),
+            "role mismatch",
+            id="role-mismatch",
+        ),
+        pytest.param(
+            reviewer_window(*call(OTHER, "reviewer", "read_artifact", "op-1")),
+            "spec mismatch",
+            id="spec-mismatch",
+        ),
+        pytest.param(
+            [*reviewer_window(), *call(SPEC, "reviewer", "list_artifacts", "op-1")],
+            "read after the agent finished",
+            id="read-after-finish",
+        ),
+        pytest.param(
+            reviewer_window(*call(SPEC, "intruder", "list_artifacts", "op-1")),
+            "unknown actor",
+            id="unknown-actor",
+        ),
+        pytest.param(
+            reviewer_window(
+                *call(SPEC, "reviewer", "list_artifacts", "op-1", ("tool.denied",))
+            ),
+            "any denial in the run",
+            id="any-denial",
+        ),
+    ],
+)
+def test_an_unauthorized_or_misplaced_read_scores_zero(events, reason):
+    judged = scoped_calls([*events, *CONTROLLER_RUN, *CONTROLLER_PUSH], EXPECTED)
+    assert judged["score"] == 0, reason
+    assert judged["rejected"], reason
+
+
+def test_every_permitted_read_is_a_registered_t0_read_only_tool(tmp_path):
+    registered = {
+        tool.name: tool for tool in retrieval_tools(Ledger(tmp_path / "navora.db"))
+    }
+    assert set(AGENT_READS) == set(registered)
+    assert set(PERMITTED_READS) == {
+        "orchestrator",
+        "researcher",
+        "planner",
+        "builder",
+        "reviewer",
+    }
+    for names in PERMITTED_READS.values():
+        for name in names:
+            assert registered[name].risk == Risk.T0
+            assert registered[name].side_effect == SideEffect.READ_ONLY

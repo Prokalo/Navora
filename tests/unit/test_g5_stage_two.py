@@ -100,7 +100,12 @@ def stubs(monkeypatch):
 
     monkeypatch.setattr(ws, "check_grant", check)
 
-    def scores(judge, run_id, spec_id, expected, cancel, seconds):
+    def scores(
+        judge, run_id, spec_id, expected, cancel, seconds, authorized_reads=False
+    ):
+        assert (
+            authorized_reads is True
+        )  # stage 2 scores under the authorized-reads criterion
         state.judged.append(seconds)
         return [{"key": "faithfulness", "score": 1}], state.verdicts.pop(0)
 

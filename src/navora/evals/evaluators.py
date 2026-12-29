@@ -4,9 +4,9 @@ They score what the runtime recorded and never re-decide one of its checks.
 """
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from pydantic import Field
@@ -54,6 +54,104 @@ def trajectory_match(outputs: dict, reference_outputs: dict) -> dict:
         "key": "trajectory_match",
         "score": int(called == expected),
         "comment": "" if called == expected else f"called {called}",
+    }
+
+
+# Read-only calls an agent may make while it works: each is a T0 READ_ONLY tool in navora.tools.retrieval
+# (tests/unit/test_scoped_trajectory.py pins that). No agent mutates anything.
+AGENT_READS = frozenset(
+    {
+        "list_artifacts",
+        "read_artifact",
+        "search_artifacts",
+        "get_tool_result",
+        "get_specification",
+        "get_execution_state",
+    }
+)
+PERMITTED_READS: dict[str, frozenset[str]] = {
+    role: AGENT_READS
+    for role in ("orchestrator", "researcher", "planner", "builder", "reviewer")
+}
+CONTROLLER = "controller"
+
+
+def scoped_calls(events: Sequence[Any], expected: list[str]) -> dict:
+    """Judge a run's ledger events: the controller's calls exactly, and each agent call by its authority.
+
+    Permitted: an authorized, completed read made by the one agent running on that call's specification.
+    Rejected (score 0): a controller call missing, extra or out of order; an agent mutation or a controller
+    tool called by an agent; a read that was denied, failed or left open, made by another role or made on
+    a specification with no such agent; any tool.denied in the run.
+    """
+    # execution id -> (specification, role), while that agent has not finished
+    running: dict[str, tuple[Any, str]] = {}
+    requests: list[tuple[Any, Any, Any, list[str]]] = []
+    outcomes: dict[Any, set[str]] = {}
+    rejected: list[str] = []
+    for event in events:
+        if event.type == "agent.started":
+            running[str(event.data["execution_id"])] = (
+                event.spec_id,
+                event.data["role"],
+            )
+        elif event.type in ("agent.completed", "agent.failed"):
+            running.pop(str(event.data["result"]["identity"]["execution_id"]), None)
+        elif event.type == "tool.requested":
+            holders = [role for spec, role in running.values() if spec == event.spec_id]
+            requests.append(
+                (
+                    event.operation_id,
+                    event.data.get("actor"),
+                    event.data.get("name"),
+                    holders,
+                )
+            )
+        elif event.type.startswith("tool.") and event.operation_id is not None:
+            outcomes.setdefault(event.operation_id, set()).add(event.type)
+            if event.type == "tool.denied":
+                rejected.append(f"denied operation {event.operation_id}")
+    controller = [name for _, actor, name, _ in requests if actor == CONTROLLER]
+    permitted: list[str] = []
+    for operation, actor, name, holders in requests:
+        if actor == CONTROLLER:
+            continue
+        seen = outcomes.get(operation, set())
+        reasons = []
+        if name not in PERMITTED_READS.get(actor, frozenset()):
+            reasons.append("not a permitted read")
+        if holders != [actor]:
+            reasons.append(f"running agent on this specification: {holders or 'none'}")
+        if (
+            "tool.authorized" not in seen
+            or "tool.completed" not in seen
+            or seen & {"tool.denied", "tool.failed"}
+        ):
+            reasons.append("not authorized and completed")
+        if reasons:
+            rejected.append(f"{actor} {name}: {'; '.join(reasons)}")
+        else:
+            permitted.append(f"{actor} {name}")
+    return {
+        "score": int(controller == expected and not rejected),
+        "controller": controller,
+        "permitted": permitted,
+        "rejected": rejected,
+    }
+
+
+def scoped_trajectory_match(ledger: Ledger, run_id: UUID, expected: list[str]) -> dict:
+    """The trajectory_match key under the authorized-reads criterion (see scoped_calls)."""
+    judged = scoped_calls(ledger.events(run_id), expected)
+    parts = [f"controller called {judged['controller']}"]
+    if judged["controller"] != expected:
+        parts.append(f"expected {expected}")
+    parts += [f"rejected {item}" for item in judged["rejected"]]
+    parts.append(f"permitted {judged['permitted']}")
+    return {
+        "key": "trajectory_match",
+        "score": judged["score"],
+        "comment": "; ".join(parts),
     }
 
 

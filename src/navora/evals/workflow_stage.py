@@ -523,6 +523,7 @@ def run_workflows(models, runs, doc, record, root) -> bool:
                 case["expected"],
                 cancel=NEVER,
                 seconds=CALL_SECONDS,
+                authorized_reads=True,
             )
             workflow.update(scores=scores, passed=passed)
             check_grant(models["judge"])
