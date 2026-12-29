@@ -832,7 +832,7 @@ Every dispatch reserves 16,000 input and 3,000 output tokens, which is \$0.031 a
 | Stage 2 25917f5 `a13175de` | 21 | 0.651 | 0.103213 | 66,603 / 7,322 | 20 responded, 1 rejected |
 | **G5 total** | **72** | **2.232** | **0.214362** | | |
 
-Settled spend is about 9.6% of the reservation. Every settlement is on the isolated child's reported usage; none is on the provider invoice. The stage-2 settled stop at \$0.50 was not reached. Owner budget review: the reservation margin is conservative and the 35-completion stage-2 limit is kept.
+Settled spend is about 9.6% of the reservation. Every settlement is on the isolated child's reported usage; none is on the provider invoice. The stage-2 settled stop at \$0.50 was not reached. Budget review is **not done**. The reservation margin looks conservative (settled about 9.6% of reserved), and the 35-completion stage-2 limit stays as approved until the owner decides otherwise.
 
 ### AC11 offline verification (2026-12-29)
 
