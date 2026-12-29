@@ -72,7 +72,7 @@ Found in the 2026-12-29 fact-check
 - No operator idle stop in stage 2: staged-05 had a 120 s idle stop, shorter than the 180 s call bound, and it interrupted a billed call. Stage 2 has only the 180 s adapter bound and the $0.50 settled stop.
 - Unisolated HTTP 400: the 2026-12-23 structured count was refused with HTTP 400 `invalid_request_error`. The cause is unproven. The leading candidate (the root `anyOf` of bare `$ref`s) is not isolated.
 - Judge review: D3 requires the owner to review judge verdicts (spot-checks) before activation. None is recorded.
-- AC06 (003.6): independent read-only review done 2026-12-29; the matrix approval is not recorded ([details](SPEC-003.6-CLOSEOUT.md#ac06-independent-review-2026-12-29)).
+- AC06 (003.6): independent read-only review done 2026-12-29; the owner approved the matrix and accepted the findings on 2026-12-29 ([details](SPEC-003.6-CLOSEOUT.md#ac06-independent-review-2026-12-29)).
 
 Carried forward
 - SPEC-003.2: the adapter declares its own `mock` flag; `count_input` has no hard timeout; without a count, the reservation uses an estimate and a margin.
@@ -93,13 +93,13 @@ Carried forward
 - [ ] Confirm revocation of the old Anthropic API key. **Not confirmed.**
 - [ ] Provider billing reconciliation (AC10) against 252,722 input, 72,608 output and $0.615762 (unreconciled). **Not done.**
 - [ ] Budget review (AC10). **Not done.**
-- [ ] Confirm the deferral record and the SPEC-005 entry criterion.
+- [x] Confirm the deferral record and the SPEC-005 entry criterion (owner, 2026-12-29).
 - [ ] Rotate the evaluation key after the tests, revoke the old key, and store the new key under a different Keychain entry name (`run_evaluation.py`, old-commit residual). **Not done.**
 - [ ] Decide whether to require a verified hard invoice cap before live (E9; the one-run acceptance no longer covers G5).
 - [ ] Spot-check judge verdicts before activation (D3). **None recorded.**
 - [ ] Decide whether stage 2 needs an operator idle stop, or accepts the 180 s bound alone.
-- [ ] AC06: approve the 003.6 matrix, and accept or ask to fix the open review findings.
-- [ ] Give explicit merge approval. **Not given.**
+- [x] AC06: the 003.6 matrix is approved and the non-blocking findings are accepted (owner, 2026-12-29).
+- [ ] Merge: **not done**. Merge waits for the owner to confirm old-key revocation and billing reconciliation (owner, 2026-12-29).
 
 ## Checks
 

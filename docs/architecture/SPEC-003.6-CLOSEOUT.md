@@ -24,7 +24,7 @@ G6 has **not been requested**. Criteria and evidence: [SPEC-003.6 acceptance mat
 | AC03 | PASS offline on macOS | Isolated adapter; `mock=False`; canary checks |
 | AC04 | Approved for Phase 2; grant consumed | Matrix, D2 and D3 |
 | AC05 | PASS offline | Deterministic evaluator fixtures |
-| AC06 | OPEN | Spec approval for offline implementation is recorded. Independent read-only review done 2026-12-29 ([below](#ac06-independent-review-2026-12-29)). Matrix approval is not recorded. Gate evidence is identified by commit |
+| AC06 | PASS | Spec approval for offline implementation is recorded. Independent read-only review done 2026-12-29 ([below](#ac06-independent-review-2026-12-29)). The owner approved the matrix and accepted the non-blocking findings (2026-12-29). Gate evidence is identified by commit |
 | AC07 | PASS offline | Live path holds a lost reply (cancel only): `tests/graph/test_sb_supervision.py::test_an_evidence_write_that_fails_after_a_good_reply_fails_closed` (live hold). The non-live path retries once (SPEC-003.4 item 6) |
 | AC08 | **PASSED live at 25917f5** | Stage 1, run `e374b5ca`: 23 of 23 (20 prompt cases, 3 calibrations). Also 23 of 23 at d169958 |
 | AC09 | **PARTIAL, NOT PASSED** | 25917f5 stage 2: L1 passed every check; L3 paused (`needs_input`) and was not judged |
@@ -115,14 +115,14 @@ Found in the 2026-12-29 fact-check
 - [ ] Confirm revocation of the old Anthropic API key. **Not confirmed.**
 - [ ] Provider billing reconciliation (AC10). Compare with the expected cumulative workspace total of 252,722 input, 72,608 output and $0.615762 (unreconciled). **Not done.**
 - [ ] Budget review (AC10): reservations $2.232 against settlements $0.214362 across the G5 runs. The 35-completion limit is kept for this evaluation (owner, 2026-12-29). The margin decision is **not done.**
-- [ ] Confirm the deferral record and the SPEC-005 entry criterion.
-- [ ] Confirm that general activation stays disabled until SPEC-005 passes live L3 and G6 is requested.
+- [x] Confirm the deferral record and the SPEC-005 entry criterion (owner, 2026-12-29).
+- [x] Confirm that general activation stays disabled until SPEC-005 passes live L3 and G6 is requested.
 - [ ] Rotate the evaluation key after the tests, revoke the old key, and store the new key under a different Keychain entry name (`run_evaluation.py`, old-commit residual). **Not done.**
 - [ ] Decide whether to require a verified hard invoice cap before live (E9; the one-run acceptance no longer covers G5).
 - [ ] Spot-check judge verdicts before activation (D3). **None recorded.**
 - [ ] Decide whether stage 2 needs an operator idle stop, or accepts the 180 s bound alone.
-- [ ] AC06: approve the matrix, and accept or ask to fix the open review findings.
-- [ ] Give explicit merge approval. **Not given.** Nothing is merged or activated.
+- [x] AC06: the matrix is approved and the non-blocking findings are accepted (owner, 2026-12-29).
+- [ ] Merge: **not done**. Merge waits for the owner to confirm old-key revocation and billing reconciliation (owner, 2026-12-29). Nothing is merged or activated.
 
 ## Checks
 
@@ -142,7 +142,7 @@ One merge blocker, fixed: this closeout said `src/navora/graph/agent.py` was unc
 
 Addressed by the L3 gating text: activation is a constructor flag, and the SPEC-005 entry had no pass rule.
 
-Open, not merge blockers:
+Not merge blockers, accepted by the owner (2026-12-29):
 
 - AC02 lists denials (shared-IP hostnames, address changes, child DNS, external proxies) that no test isolates; they rest on the default-deny profile.
 - The [SPEC-003 matrix](SPEC-003-ACCEPTANCE-MATRIX.md) "Entry to SPEC-003.6" table is the 2026-12-21 state and reads as current.
