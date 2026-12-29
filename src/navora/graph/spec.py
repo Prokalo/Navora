@@ -48,6 +48,7 @@ from navora.contracts.handoffs import (
 from navora.contracts.identity import AttemptIdentity
 from navora.contracts.intake import SpecIntake
 from navora.contracts.lifecycle import Cause, validate_stage
+from navora.contracts.model import MODEL_OUTCOME_UNVERIFIED
 from navora.contracts.planning import NormalizedPlan, PlanError, normalize_plan
 from navora.contracts.state import (
     AcceptanceCriterion,
@@ -640,7 +641,11 @@ class SpecGraph:
         operation, which the engine reconciles), and a closed technical halt otherwise.
         """
         path, attempt_id = route(error), state["attempt_id"]
-        if model and error.code == "quarantined" and error.operation_id is not None:
+        if (
+            model
+            and error.code in ("quarantined", MODEL_OUTCOME_UNVERIFIED)
+            and error.operation_id is not None
+        ):
             return {
                 "outcome": SpecOutcome(
                     kind="halted", attempt_id=attempt_id, model_hold=error

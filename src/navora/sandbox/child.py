@@ -42,6 +42,7 @@ def describe(error: Exception) -> dict:
     """An adapter failure as data. An unclassified exception keeps only its type name: its text may hold secrets."""
     known = next((c for c in type(error).__mro__ if c.__name__ in FAILURES), None)
     usage, provider = getattr(error, "usage", None), getattr(error, "provider", None)
+    diagnostic = getattr(error, "diagnostic", None) if known else None
     return {
         "type": known.__name__ if known else "ProviderFailure",
         "message": str(error) if known else f"unclassified {type(error).__name__}",
@@ -49,6 +50,7 @@ def describe(error: Exception) -> dict:
         "provider": provider.model_dump(mode="json") if provider else None,
         "unbilled": bool(getattr(error, "unbilled", False)),
         "retry_after": getattr(error, "retry_after", None),
+        "diagnostic": diagnostic.model_dump(mode="json") if diagnostic else None,
     }
 
 

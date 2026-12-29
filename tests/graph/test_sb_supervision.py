@@ -1383,11 +1383,13 @@ def test_an_unconfirmed_kill_while_counting_input_holds_before_anything_is_reser
     assert calls(scratch) == [] and spy.requests == [] and reservations(rig) == []
 
 
-def test_an_evidence_write_that_fails_after_a_good_reply_fails_closed_and_a_restart_retries_once(
-    rig, sandbox, tmp_path, monkeypatch
+@pytest.mark.parametrize("live_hold", [False, True])
+def test_an_evidence_write_that_fails_after_a_good_reply_fails_closed(
+    rig, sandbox, tmp_path, monkeypatch, live_hold
 ):
     pol = policy(model=30, runtime=1)
     spy, scratch = isolated(sandbox, tmp_path, RESPOND, RESPOND)
+    spy.hold_ambiguous_dispatch = live_hold
     fail_once(
         monkeypatch,
         rig.ledger,
@@ -1412,6 +1414,19 @@ def test_an_evidence_write_that_fails_after_a_good_reply_fails_closed_and_a_rest
 
     result, _ = drive(rig, spy, pol)  # the restart
 
+    if live_hold:
+        assert (result.status, result.error.code) == (
+            Status.PAUSED,
+            "model_outcome_unverified",
+        )
+        assert rig.ledger.model_outcome_held(rig.run_id, rig.operation)
+        assert len(calls(scratch)) == len(reservations(rig)) == 1
+        (charge,) = settlements(rig)
+        assert charge.outcome == DispatchOutcome.ABANDONED
+        assert charge.usage == reservations(rig)[0].worst_case
+        assert rig.used(BudgetKind.RUNTIME, rig.operation) == 0
+        return
+
     assert result.status == Status.COMPLETED
     assert (
         len(calls(scratch)) == 2
@@ -1423,6 +1438,33 @@ def test_an_evidence_write_that_fails_after_a_good_reply_fails_closed_and_a_rest
     )
     assert [r.dispatch for r in reservations(rig)] == [1, 2]
     assert rig.used(BudgetKind.RUNTIME, rig.operation) == 1
+
+
+def test_live_reply_settled_before_a_failed_result_write_stays_cancel_only(
+    rig, sandbox, tmp_path, monkeypatch
+):
+    pol = policy(model=30, runtime=1)
+    spy, scratch = isolated(sandbox, tmp_path, RESPOND, RESPOND)
+    spy.hold_ambiguous_dispatch = True
+    fail_once(
+        monkeypatch,
+        rig.ledger,
+        "_record_model_outcome",
+        PersistenceFailure("the result write failed"),
+    )
+    result, _ = drive(rig, spy, pol)
+    assert result.error.code == "evidence_write_failed"
+    (charge,) = settlements(rig)
+    assert charge.outcome == DispatchOutcome.RESPONDED
+    for _ in range(2):
+        clear_controls()
+        result, _ = drive(rig, spy, pol)
+        assert result.status == Status.PAUSED
+        assert result.error.code == "model_outcome_unverified"
+        assert settlements(rig) == [charge]
+        assert rig.ledger.model_outcome_held(rig.run_id, rig.operation)
+    assert len(calls(scratch)) == len(reservations(rig)) == 1
+    assert rig.used(BudgetKind.RUNTIME, rig.operation) == 0
 
 
 def test_an_unconfirmed_kill_whose_evidence_write_fails_is_still_held_across_a_restart(

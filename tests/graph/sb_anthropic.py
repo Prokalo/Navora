@@ -19,20 +19,20 @@ SENDS = "/v1/messages"
 FINAL = {"artifacts": ["a"], "implementation_notes": ["n"], "self_check_passed": True}
 
 
-def reply(**decision):
-    return json.dumps({"tool_calls": [], "final": None, "needs_input": None} | decision)
+def reply(kind, **decision):
+    return json.dumps({"kind": kind, **decision})
 
 
 def item(step):
     """One scripted reply: {"do": "final"} or {"do": "call", "name": ..., "arguments": {...}}."""
     if step["do"] == "final":
-        return lambda http: stream(reply(final=FINAL))
+        return lambda http: stream(reply("FINAL", final=FINAL))
     call = {
         "call_id": "c1",
         "name": step["name"],
         "arguments_json": json.dumps(step["arguments"]),
     }
-    return lambda http: stream(reply(tool_calls=[call]))
+    return lambda http: stream(reply("TOOLS", tool_calls=[call]))
 
 
 class Logged(Transport):

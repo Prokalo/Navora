@@ -1,0 +1,17 @@
+{
+  "spec_name": "synthetic-text-format",
+  "objective": "Update display_label in the synthetic module display.py to trim surrounding spaces and preserve its existing interface.",
+  "requirements": [
+    {
+      "key": "R1",
+      "text": "Change only display_label in display.py. Its complete current implementation is:\n\ndef display_label(label: str) -> str:\n    return label\n\nThis synthetic snippet is the full source needed for the change. Preserve the function name, parameter, and return type, trim leading and trailing whitespace, and preserve internal spaces.\n\nPut the complete proposed function and expected input/output examples inline in the Builder's artifacts for the Reviewer to inspect. The examples are expectations for the proposal. The repository and delivery are simulated, and the runner tests take place after review."
+    }
+  ],
+  "acceptance_criteria": [
+    {
+      "key": "A1",
+      "text": "An input with surrounding spaces produces the same text without those spaces.",
+      "requirement_keys": ["R1"]
+    }
+  ]
+}

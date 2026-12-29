@@ -233,7 +233,7 @@ from navora.graph.models import ModelRequest
 
 request = ModelRequest(run_id=uuid4(), execution_id=uuid4(), spec_id=uuid4(),
                        role=Role.BUILDER, step=1, context=(), tools=())
-reply = '{"tool_calls":[],"final":null,"needs_input":"Which branch?"}'
+reply = '{"kind":"NEEDS_INPUT","needs_input":"Which branch?"}'
 adapter = BamlModelAdapter(1000, 10, offline_transport=lambda *args, **kwargs: reply)
 assert adapter.complete(request).needs_input == "Which branch?"
 flush()

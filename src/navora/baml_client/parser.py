@@ -25,33 +25,33 @@ class LlmResponseParser:
 
     def BuilderStep(
         self, llm_response: str, baml_options: BamlCallOptions = {},
-    ) -> types.BuilderDecision:
+    ) -> typing.Union["types.ToolDecision", "types.BuilderDecision", "types.QuestionDecision"]:
         __result__ = self.__options.merge_options(baml_options).parse_response(function_name="BuilderStep", llm_response=llm_response, mode="request")
-        return typing.cast(types.BuilderDecision, __result__)
+        return typing.cast(typing.Union["types.ToolDecision", "types.BuilderDecision", "types.QuestionDecision"], __result__)
 
     def OrchestratorStep(
         self, llm_response: str, baml_options: BamlCallOptions = {},
-    ) -> types.OrchestratorDecision:
+    ) -> typing.Union["types.ToolDecision", "types.OrchestratorDecision", "types.QuestionDecision"]:
         __result__ = self.__options.merge_options(baml_options).parse_response(function_name="OrchestratorStep", llm_response=llm_response, mode="request")
-        return typing.cast(types.OrchestratorDecision, __result__)
+        return typing.cast(typing.Union["types.ToolDecision", "types.OrchestratorDecision", "types.QuestionDecision"], __result__)
 
     def PlannerStep(
         self, llm_response: str, baml_options: BamlCallOptions = {},
-    ) -> types.PlannerDecision:
+    ) -> typing.Union["types.ToolDecision", "types.PlannerDecision", "types.QuestionDecision"]:
         __result__ = self.__options.merge_options(baml_options).parse_response(function_name="PlannerStep", llm_response=llm_response, mode="request")
-        return typing.cast(types.PlannerDecision, __result__)
+        return typing.cast(typing.Union["types.ToolDecision", "types.PlannerDecision", "types.QuestionDecision"], __result__)
 
     def ResearcherStep(
         self, llm_response: str, baml_options: BamlCallOptions = {},
-    ) -> types.ResearcherDecision:
+    ) -> typing.Union["types.ToolDecision", "types.ResearcherDecision", "types.QuestionDecision"]:
         __result__ = self.__options.merge_options(baml_options).parse_response(function_name="ResearcherStep", llm_response=llm_response, mode="request")
-        return typing.cast(types.ResearcherDecision, __result__)
+        return typing.cast(typing.Union["types.ToolDecision", "types.ResearcherDecision", "types.QuestionDecision"], __result__)
 
     def ReviewerStep(
         self, llm_response: str, baml_options: BamlCallOptions = {},
-    ) -> types.ReviewerDecision:
+    ) -> typing.Union["types.ToolDecision", "types.ReviewerDecision", "types.QuestionDecision"]:
         __result__ = self.__options.merge_options(baml_options).parse_response(function_name="ReviewerStep", llm_response=llm_response, mode="request")
-        return typing.cast(types.ReviewerDecision, __result__)
+        return typing.cast(typing.Union["types.ToolDecision", "types.ReviewerDecision", "types.QuestionDecision"], __result__)
 
     
 
@@ -63,32 +63,32 @@ class LlmStreamParser:
 
     def BuilderStep(
         self, llm_response: str, baml_options: BamlCallOptions = {},
-    ) -> stream_types.BuilderDecision:
+    ) -> typing.Union["stream_types.ToolDecision", "stream_types.BuilderDecision", "stream_types.QuestionDecision"]:
         __result__ = self.__options.merge_options(baml_options).parse_response(function_name="BuilderStep", llm_response=llm_response, mode="stream")
-        return typing.cast(stream_types.BuilderDecision, __result__)
+        return typing.cast(typing.Union["stream_types.ToolDecision", "stream_types.BuilderDecision", "stream_types.QuestionDecision"], __result__)
 
     def OrchestratorStep(
         self, llm_response: str, baml_options: BamlCallOptions = {},
-    ) -> stream_types.OrchestratorDecision:
+    ) -> typing.Union["stream_types.ToolDecision", "stream_types.OrchestratorDecision", "stream_types.QuestionDecision"]:
         __result__ = self.__options.merge_options(baml_options).parse_response(function_name="OrchestratorStep", llm_response=llm_response, mode="stream")
-        return typing.cast(stream_types.OrchestratorDecision, __result__)
+        return typing.cast(typing.Union["stream_types.ToolDecision", "stream_types.OrchestratorDecision", "stream_types.QuestionDecision"], __result__)
 
     def PlannerStep(
         self, llm_response: str, baml_options: BamlCallOptions = {},
-    ) -> stream_types.PlannerDecision:
+    ) -> typing.Union["stream_types.ToolDecision", "stream_types.PlannerDecision", "stream_types.QuestionDecision"]:
         __result__ = self.__options.merge_options(baml_options).parse_response(function_name="PlannerStep", llm_response=llm_response, mode="stream")
-        return typing.cast(stream_types.PlannerDecision, __result__)
+        return typing.cast(typing.Union["stream_types.ToolDecision", "stream_types.PlannerDecision", "stream_types.QuestionDecision"], __result__)
 
     def ResearcherStep(
         self, llm_response: str, baml_options: BamlCallOptions = {},
-    ) -> stream_types.ResearcherDecision:
+    ) -> typing.Union["stream_types.ToolDecision", "stream_types.ResearcherDecision", "stream_types.QuestionDecision"]:
         __result__ = self.__options.merge_options(baml_options).parse_response(function_name="ResearcherStep", llm_response=llm_response, mode="stream")
-        return typing.cast(stream_types.ResearcherDecision, __result__)
+        return typing.cast(typing.Union["stream_types.ToolDecision", "stream_types.ResearcherDecision", "stream_types.QuestionDecision"], __result__)
 
     def ReviewerStep(
         self, llm_response: str, baml_options: BamlCallOptions = {},
-    ) -> stream_types.ReviewerDecision:
+    ) -> typing.Union["stream_types.ToolDecision", "stream_types.ReviewerDecision", "stream_types.QuestionDecision"]:
         __result__ = self.__options.merge_options(baml_options).parse_response(function_name="ReviewerStep", llm_response=llm_response, mode="stream")
-        return typing.cast(stream_types.ReviewerDecision, __result__)
+        return typing.cast(typing.Union["stream_types.ToolDecision", "stream_types.ReviewerDecision", "stream_types.QuestionDecision"], __result__)
 
     

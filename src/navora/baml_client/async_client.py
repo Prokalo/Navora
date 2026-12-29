@@ -84,7 +84,7 @@ class BamlAsyncClient:
 
     async def BuilderStep(self, instructions: str,tools: str,trusted: typing.List["types.ContextTurn"],data: typing.List["types.ContextTurn"],
         baml_options: BamlCallOptions = {},
-    ) -> types.BuilderDecision:
+    ) -> typing.Union["types.ToolDecision", "types.BuilderDecision", "types.QuestionDecision"]:
         # Check if on_tick is provided
         if 'on_tick' in baml_options:
             # Use streaming internally when on_tick is provided
@@ -96,10 +96,10 @@ class BamlAsyncClient:
             __result__ = await self.__options.merge_options(baml_options).call_function_async(function_name="BuilderStep", args={
                 "instructions": instructions,"tools": tools,"trusted": trusted,"data": data,
             })
-            return typing.cast(types.BuilderDecision, __result__.cast_to(types, types, stream_types, False, __runtime__))
+            return typing.cast(typing.Union["types.ToolDecision", "types.BuilderDecision", "types.QuestionDecision"], __result__.cast_to(types, types, stream_types, False, __runtime__))
     async def OrchestratorStep(self, instructions: str,tools: str,trusted: typing.List["types.ContextTurn"],data: typing.List["types.ContextTurn"],
         baml_options: BamlCallOptions = {},
-    ) -> types.OrchestratorDecision:
+    ) -> typing.Union["types.ToolDecision", "types.OrchestratorDecision", "types.QuestionDecision"]:
         # Check if on_tick is provided
         if 'on_tick' in baml_options:
             # Use streaming internally when on_tick is provided
@@ -111,10 +111,10 @@ class BamlAsyncClient:
             __result__ = await self.__options.merge_options(baml_options).call_function_async(function_name="OrchestratorStep", args={
                 "instructions": instructions,"tools": tools,"trusted": trusted,"data": data,
             })
-            return typing.cast(types.OrchestratorDecision, __result__.cast_to(types, types, stream_types, False, __runtime__))
+            return typing.cast(typing.Union["types.ToolDecision", "types.OrchestratorDecision", "types.QuestionDecision"], __result__.cast_to(types, types, stream_types, False, __runtime__))
     async def PlannerStep(self, instructions: str,tools: str,trusted: typing.List["types.ContextTurn"],data: typing.List["types.ContextTurn"],
         baml_options: BamlCallOptions = {},
-    ) -> types.PlannerDecision:
+    ) -> typing.Union["types.ToolDecision", "types.PlannerDecision", "types.QuestionDecision"]:
         # Check if on_tick is provided
         if 'on_tick' in baml_options:
             # Use streaming internally when on_tick is provided
@@ -126,10 +126,10 @@ class BamlAsyncClient:
             __result__ = await self.__options.merge_options(baml_options).call_function_async(function_name="PlannerStep", args={
                 "instructions": instructions,"tools": tools,"trusted": trusted,"data": data,
             })
-            return typing.cast(types.PlannerDecision, __result__.cast_to(types, types, stream_types, False, __runtime__))
+            return typing.cast(typing.Union["types.ToolDecision", "types.PlannerDecision", "types.QuestionDecision"], __result__.cast_to(types, types, stream_types, False, __runtime__))
     async def ResearcherStep(self, instructions: str,tools: str,trusted: typing.List["types.ContextTurn"],data: typing.List["types.ContextTurn"],
         baml_options: BamlCallOptions = {},
-    ) -> types.ResearcherDecision:
+    ) -> typing.Union["types.ToolDecision", "types.ResearcherDecision", "types.QuestionDecision"]:
         # Check if on_tick is provided
         if 'on_tick' in baml_options:
             # Use streaming internally when on_tick is provided
@@ -141,10 +141,10 @@ class BamlAsyncClient:
             __result__ = await self.__options.merge_options(baml_options).call_function_async(function_name="ResearcherStep", args={
                 "instructions": instructions,"tools": tools,"trusted": trusted,"data": data,
             })
-            return typing.cast(types.ResearcherDecision, __result__.cast_to(types, types, stream_types, False, __runtime__))
+            return typing.cast(typing.Union["types.ToolDecision", "types.ResearcherDecision", "types.QuestionDecision"], __result__.cast_to(types, types, stream_types, False, __runtime__))
     async def ReviewerStep(self, instructions: str,tools: str,trusted: typing.List["types.ContextTurn"],data: typing.List["types.ContextTurn"],
         baml_options: BamlCallOptions = {},
-    ) -> types.ReviewerDecision:
+    ) -> typing.Union["types.ToolDecision", "types.ReviewerDecision", "types.QuestionDecision"]:
         # Check if on_tick is provided
         if 'on_tick' in baml_options:
             # Use streaming internally when on_tick is provided
@@ -156,7 +156,7 @@ class BamlAsyncClient:
             __result__ = await self.__options.merge_options(baml_options).call_function_async(function_name="ReviewerStep", args={
                 "instructions": instructions,"tools": tools,"trusted": trusted,"data": data,
             })
-            return typing.cast(types.ReviewerDecision, __result__.cast_to(types, types, stream_types, False, __runtime__))
+            return typing.cast(typing.Union["types.ToolDecision", "types.ReviewerDecision", "types.QuestionDecision"], __result__.cast_to(types, types, stream_types, False, __runtime__))
     
 
 
@@ -168,62 +168,62 @@ class BamlStreamClient:
 
     def BuilderStep(self, instructions: str,tools: str,trusted: typing.List["types.ContextTurn"],data: typing.List["types.ContextTurn"],
         baml_options: BamlCallOptions = {},
-    ) -> baml_py.BamlStream[stream_types.BuilderDecision, types.BuilderDecision]:
+    ) -> baml_py.BamlStream[typing.Union["stream_types.ToolDecision", "stream_types.BuilderDecision", "stream_types.QuestionDecision"], typing.Union["types.ToolDecision", "types.BuilderDecision", "types.QuestionDecision"]]:
         __ctx__, __result__ = self.__options.merge_options(baml_options).create_async_stream(function_name="BuilderStep", args={
             "instructions": instructions,"tools": tools,"trusted": trusted,"data": data,
         })
-        return baml_py.BamlStream[stream_types.BuilderDecision, types.BuilderDecision](
+        return baml_py.BamlStream[typing.Union["stream_types.ToolDecision", "stream_types.BuilderDecision", "stream_types.QuestionDecision"], typing.Union["types.ToolDecision", "types.BuilderDecision", "types.QuestionDecision"]](
           __result__,
-          lambda x: typing.cast(stream_types.BuilderDecision, x.cast_to(types, types, stream_types, True, __runtime__)),
-          lambda x: typing.cast(types.BuilderDecision, x.cast_to(types, types, stream_types, False, __runtime__)),
+          lambda x: typing.cast(typing.Union["stream_types.ToolDecision", "stream_types.BuilderDecision", "stream_types.QuestionDecision"], x.cast_to(types, types, stream_types, True, __runtime__)),
+          lambda x: typing.cast(typing.Union["types.ToolDecision", "types.BuilderDecision", "types.QuestionDecision"], x.cast_to(types, types, stream_types, False, __runtime__)),
           __ctx__,
         )
     def OrchestratorStep(self, instructions: str,tools: str,trusted: typing.List["types.ContextTurn"],data: typing.List["types.ContextTurn"],
         baml_options: BamlCallOptions = {},
-    ) -> baml_py.BamlStream[stream_types.OrchestratorDecision, types.OrchestratorDecision]:
+    ) -> baml_py.BamlStream[typing.Union["stream_types.ToolDecision", "stream_types.OrchestratorDecision", "stream_types.QuestionDecision"], typing.Union["types.ToolDecision", "types.OrchestratorDecision", "types.QuestionDecision"]]:
         __ctx__, __result__ = self.__options.merge_options(baml_options).create_async_stream(function_name="OrchestratorStep", args={
             "instructions": instructions,"tools": tools,"trusted": trusted,"data": data,
         })
-        return baml_py.BamlStream[stream_types.OrchestratorDecision, types.OrchestratorDecision](
+        return baml_py.BamlStream[typing.Union["stream_types.ToolDecision", "stream_types.OrchestratorDecision", "stream_types.QuestionDecision"], typing.Union["types.ToolDecision", "types.OrchestratorDecision", "types.QuestionDecision"]](
           __result__,
-          lambda x: typing.cast(stream_types.OrchestratorDecision, x.cast_to(types, types, stream_types, True, __runtime__)),
-          lambda x: typing.cast(types.OrchestratorDecision, x.cast_to(types, types, stream_types, False, __runtime__)),
+          lambda x: typing.cast(typing.Union["stream_types.ToolDecision", "stream_types.OrchestratorDecision", "stream_types.QuestionDecision"], x.cast_to(types, types, stream_types, True, __runtime__)),
+          lambda x: typing.cast(typing.Union["types.ToolDecision", "types.OrchestratorDecision", "types.QuestionDecision"], x.cast_to(types, types, stream_types, False, __runtime__)),
           __ctx__,
         )
     def PlannerStep(self, instructions: str,tools: str,trusted: typing.List["types.ContextTurn"],data: typing.List["types.ContextTurn"],
         baml_options: BamlCallOptions = {},
-    ) -> baml_py.BamlStream[stream_types.PlannerDecision, types.PlannerDecision]:
+    ) -> baml_py.BamlStream[typing.Union["stream_types.ToolDecision", "stream_types.PlannerDecision", "stream_types.QuestionDecision"], typing.Union["types.ToolDecision", "types.PlannerDecision", "types.QuestionDecision"]]:
         __ctx__, __result__ = self.__options.merge_options(baml_options).create_async_stream(function_name="PlannerStep", args={
             "instructions": instructions,"tools": tools,"trusted": trusted,"data": data,
         })
-        return baml_py.BamlStream[stream_types.PlannerDecision, types.PlannerDecision](
+        return baml_py.BamlStream[typing.Union["stream_types.ToolDecision", "stream_types.PlannerDecision", "stream_types.QuestionDecision"], typing.Union["types.ToolDecision", "types.PlannerDecision", "types.QuestionDecision"]](
           __result__,
-          lambda x: typing.cast(stream_types.PlannerDecision, x.cast_to(types, types, stream_types, True, __runtime__)),
-          lambda x: typing.cast(types.PlannerDecision, x.cast_to(types, types, stream_types, False, __runtime__)),
+          lambda x: typing.cast(typing.Union["stream_types.ToolDecision", "stream_types.PlannerDecision", "stream_types.QuestionDecision"], x.cast_to(types, types, stream_types, True, __runtime__)),
+          lambda x: typing.cast(typing.Union["types.ToolDecision", "types.PlannerDecision", "types.QuestionDecision"], x.cast_to(types, types, stream_types, False, __runtime__)),
           __ctx__,
         )
     def ResearcherStep(self, instructions: str,tools: str,trusted: typing.List["types.ContextTurn"],data: typing.List["types.ContextTurn"],
         baml_options: BamlCallOptions = {},
-    ) -> baml_py.BamlStream[stream_types.ResearcherDecision, types.ResearcherDecision]:
+    ) -> baml_py.BamlStream[typing.Union["stream_types.ToolDecision", "stream_types.ResearcherDecision", "stream_types.QuestionDecision"], typing.Union["types.ToolDecision", "types.ResearcherDecision", "types.QuestionDecision"]]:
         __ctx__, __result__ = self.__options.merge_options(baml_options).create_async_stream(function_name="ResearcherStep", args={
             "instructions": instructions,"tools": tools,"trusted": trusted,"data": data,
         })
-        return baml_py.BamlStream[stream_types.ResearcherDecision, types.ResearcherDecision](
+        return baml_py.BamlStream[typing.Union["stream_types.ToolDecision", "stream_types.ResearcherDecision", "stream_types.QuestionDecision"], typing.Union["types.ToolDecision", "types.ResearcherDecision", "types.QuestionDecision"]](
           __result__,
-          lambda x: typing.cast(stream_types.ResearcherDecision, x.cast_to(types, types, stream_types, True, __runtime__)),
-          lambda x: typing.cast(types.ResearcherDecision, x.cast_to(types, types, stream_types, False, __runtime__)),
+          lambda x: typing.cast(typing.Union["stream_types.ToolDecision", "stream_types.ResearcherDecision", "stream_types.QuestionDecision"], x.cast_to(types, types, stream_types, True, __runtime__)),
+          lambda x: typing.cast(typing.Union["types.ToolDecision", "types.ResearcherDecision", "types.QuestionDecision"], x.cast_to(types, types, stream_types, False, __runtime__)),
           __ctx__,
         )
     def ReviewerStep(self, instructions: str,tools: str,trusted: typing.List["types.ContextTurn"],data: typing.List["types.ContextTurn"],
         baml_options: BamlCallOptions = {},
-    ) -> baml_py.BamlStream[stream_types.ReviewerDecision, types.ReviewerDecision]:
+    ) -> baml_py.BamlStream[typing.Union["stream_types.ToolDecision", "stream_types.ReviewerDecision", "stream_types.QuestionDecision"], typing.Union["types.ToolDecision", "types.ReviewerDecision", "types.QuestionDecision"]]:
         __ctx__, __result__ = self.__options.merge_options(baml_options).create_async_stream(function_name="ReviewerStep", args={
             "instructions": instructions,"tools": tools,"trusted": trusted,"data": data,
         })
-        return baml_py.BamlStream[stream_types.ReviewerDecision, types.ReviewerDecision](
+        return baml_py.BamlStream[typing.Union["stream_types.ToolDecision", "stream_types.ReviewerDecision", "stream_types.QuestionDecision"], typing.Union["types.ToolDecision", "types.ReviewerDecision", "types.QuestionDecision"]](
           __result__,
-          lambda x: typing.cast(stream_types.ReviewerDecision, x.cast_to(types, types, stream_types, True, __runtime__)),
-          lambda x: typing.cast(types.ReviewerDecision, x.cast_to(types, types, stream_types, False, __runtime__)),
+          lambda x: typing.cast(typing.Union["stream_types.ToolDecision", "stream_types.ReviewerDecision", "stream_types.QuestionDecision"], x.cast_to(types, types, stream_types, True, __runtime__)),
+          lambda x: typing.cast(typing.Union["types.ToolDecision", "types.ReviewerDecision", "types.QuestionDecision"], x.cast_to(types, types, stream_types, False, __runtime__)),
           __ctx__,
         )
     

@@ -22,7 +22,7 @@ import sys
 
 from pydantic import PrivateAttr
 
-from navora.contracts.model import ProviderRecord, Usage
+from navora.contracts.model import ProviderDiagnostic, ProviderRecord, Usage
 from navora.graph.models import (
     Cancellation,
     DeadlineExceeded,
@@ -45,6 +45,16 @@ from navora.sandbox.process import (
     scrub,
 )
 from navora.tools.contracts import TransientFailure
+
+
+def _diagnostic(value: object) -> ProviderDiagnostic | None:
+    """The child's diagnostic, held to the closed contract: an invalid one is dropped, never echoed."""
+    if value is None:
+        return None
+    try:
+        return ProviderDiagnostic.model_validate(value)
+    except ValueError:
+        return None
 
 
 class IsolatedResponse(ModelResponse):
@@ -102,6 +112,7 @@ class IsolatedModelAdapter:
             raise ValueError("an admitted sandbox is required")
         self.sandbox, self.factory, self.scratch = sandbox, factory, scratch
         self.capacity, self.output_reserve, self.mock = capacity, output_reserve, mock
+        self.stop_on_overrun = not mock
         self.provider, self.model_name, self._counts = (
             provider,
             model_name,
@@ -123,7 +134,13 @@ class IsolatedModelAdapter:
             f"IsolatedModelAdapter({self.factory!r}, {self.provider}/{self.model_name})"
         )
 
-    def _job(self, op: str, request: ModelRequest, seconds: float) -> bytes:
+    def _job(
+        self,
+        op: str,
+        request: ModelRequest,
+        seconds: float,
+        relay_fds: tuple[int, int] | None,
+    ) -> bytes:
         declared = {
             "capacity": self.capacity,
             "output_reserve": self.output_reserve,
@@ -135,7 +152,11 @@ class IsolatedModelAdapter:
             {
                 "op": op,
                 "factory": self.factory,
-                "kwargs": json.loads(self._kwargs),
+                "kwargs": (
+                    json.loads(self._kwargs) | {"relay_fds": relay_fds}
+                    if relay_fds is not None
+                    else json.loads(self._kwargs)
+                ),
                 "declared": declared,
                 "counts_input": self._counts,
                 "request": request.model_dump_json(),
@@ -144,19 +165,26 @@ class IsolatedModelAdapter:
         ).encode()
 
     def _call(
-        self, op: str, request: ModelRequest, cancel: Cancellation, seconds: float
+        self,
+        op: str,
+        request: ModelRequest,
+        cancel: Cancellation,
+        seconds: float,
+        *,
+        relay_fds: tuple[int, int] | None = None,
     ) -> tuple[dict, Termination | None]:
         ended: list[Termination] = []
         try:
             raw = run_isolated(
                 self.sandbox,
                 [sys.executable, "-s", "-P", "-m", "navora.sandbox.child"],
-                self._job(op, request, seconds),
+                self._job(op, request, seconds, relay_fds),
                 seconds=seconds,
                 cancel=cancel,
                 env=self._env,
                 scratch=self.scratch,
                 ended=ended.append,
+                relay_fds=relay_fds,
             )
         except WorkerError as error:
             raise self._failure(error) from None
@@ -235,6 +263,7 @@ class IsolatedModelAdapter:
             if error["provider"]
             else None
         )
+        diagnostic = _diagnostic(error["diagnostic"])
         match error["type"]:
             case "InvalidDecision":
                 return InvalidDecision(message, usage, provider)
@@ -249,6 +278,7 @@ class IsolatedModelAdapter:
                     usage=usage,
                     unbilled=error["unbilled"],
                     provider=provider,
+                    diagnostic=diagnostic,
                 )
             case "ProviderFailure" | "ProviderCancelled" | "DeadlineExceeded" as name:
                 cls = {
@@ -257,6 +287,10 @@ class IsolatedModelAdapter:
                     "DeadlineExceeded": DeadlineExceeded,
                 }[name]
                 return cls(
-                    message, usage=usage, unbilled=error["unbilled"], provider=provider
+                    message,
+                    usage=usage,
+                    unbilled=error["unbilled"],
+                    provider=provider,
+                    diagnostic=diagnostic,
                 )
         raise ValueError("unknown failure type")

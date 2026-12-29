@@ -1,0 +1,50 @@
+{
+  "approval_id": "7cd15917-ba0f-43dd-9732-4b003f8e9ce3",
+  "project_id": "ec3af21f-84b4-4a00-8e7d-9531edfdc5e7",
+  "run_ids": [
+    "f7437ca5-ebce-4fc4-ba0b-302df95fd370"
+  ],
+  "workflow_hashes": {
+    "f7437ca5-ebce-4fc4-ba0b-302df95fd370": "ceb3f5976c50924144570aa77cdf6812c24971ac7d52d70d0f6b11736f3d963f"
+  },
+  "repository_ref": "repository:spec-003.6-structured-role-smoke-synthetic",
+  "policy_version": "cfg-8d1d4e50e4aa8a3718698130",
+  "fixture_sha": "60ec59e980332d8d0e7bcf81578efa5e4c2fcabf4c0a4d5c84ba5f28bfe88712",
+  "rubric_sha": "f38abb7f5ca37526deb39b1559d6f0746b85b7f87f64b1c1d43b8e4c7e52cc70",
+  "preflight_sha": "91a7f8b103df9f9376805dc00bffc9f6d6e62fef6ac1caa80c8d81af9c451616",
+  "model": "claude-haiku-4-5-20251001",
+  "price": {
+    "input_per_mtok": 1.0,
+    "output_per_mtok": 5.0
+  },
+  "spend_usd": 0.124,
+  "admission_usd": 0.124,
+  "max_input_tokens": 16000,
+  "max_output_tokens": 3000,
+  "max_counts": 4,
+  "max_completions": 4,
+  "completion_limits": {
+    "workflow": 0,
+    "prompt": 4,
+    "judge": 0
+  },
+  "judge_minimum": 0.8,
+  "structured_outputs": {
+    "orchestrator": {
+      "schema_sha": "93b0dc4c1d55e96a453dca0eb9d0fdada3102355e16ade903f4f574431fc48c9",
+      "format_sha": "dac55067e3b4f173ef545b8b412237c50a14915664066a53578c88ef6ec4dd71"
+    },
+    "builder": {
+      "schema_sha": "4b165a4bb3aa8950e3c0572258e43231c3e05f6a72c764dfa6db97b46753dfde",
+      "format_sha": "8106011372f1e8393a3d787b28b0b7551bb20e800210db184ac1dd4a8685eabe"
+    },
+    "reviewer": {
+      "schema_sha": "1f7fb679fabf5972e3874f8341807c2298d4a1005cdb9e806e1e31e146af6afc",
+      "format_sha": "2afce2f7a9109db97eb4fab150154863acd06a71e7f93df475fd0216073008f3"
+    },
+    "planner": {
+      "schema_sha": "a77a229668a81de6629bad5abe30ee97a37b249bef462acd44ea7808ef57fe53",
+      "format_sha": "0d18f79965271c89fb0549e5037117adf12a8d913c9aa53a8dbe65e82055b88b"
+    }
+  }
+}

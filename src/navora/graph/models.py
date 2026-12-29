@@ -8,14 +8,19 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 from pydantic import JsonValue
 
 from navora.config import AgentConfig
 from navora.context.builder import ContextItem
-from navora.contracts.model import ModelResponse, ProviderRecord, Usage
+from navora.contracts.model import (
+    ModelResponse,
+    ProviderDiagnostic,
+    ProviderRecord,
+    Usage,
+)
 from navora.contracts.state import Record, Role
 from navora.tools.contracts import TransientFailure
 
@@ -80,9 +85,11 @@ class ProviderFailure(Exception):
         usage: Usage | None = None,
         unbilled: bool = False,
         provider: ProviderRecord | None = None,
+        diagnostic: ProviderDiagnostic | None = None,
     ):
         super().__init__(message)
         self.usage, self.unbilled, self.provider = usage, unbilled, provider
+        self.diagnostic = diagnostic
 
 
 class ModelTransientFailure(TransientFailure):
@@ -95,9 +102,11 @@ class ModelTransientFailure(TransientFailure):
         usage: Usage | None = None,
         unbilled: bool = False,
         provider: ProviderRecord | None = None,
+        diagnostic: ProviderDiagnostic | None = None,
     ):
         super().__init__(*args, retry_after=retry_after)
         self.usage, self.unbilled, self.provider = usage, unbilled, provider
+        self.diagnostic = diagnostic
 
 
 class LiveInferenceDisabled(ProviderFailure):
@@ -113,6 +122,10 @@ class ProviderCancelled(ProviderFailure):
 
 class DeadlineExceeded(ProviderFailure):
     """The total deadline passed (PC08). Unbilled only when it passed before the request was sent."""
+
+    def __init__(self, message: str = "", **kwargs: Any) -> None:
+        super().__init__(message, **kwargs)
+        self.diagnostic = ProviderDiagnostic(kind="operation_deadline")
 
 
 class Cancellation(Protocol):

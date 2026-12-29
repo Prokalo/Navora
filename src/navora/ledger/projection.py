@@ -1095,7 +1095,9 @@ MODEL_CHARGE_EVENTS = (
 )
 
 
-def model_charges(state: RunProjection, events, *, spec_id, task_id) -> ChargeTotals:
+def model_charges(
+    state: RunProjection, events, *, spec_id, task_id, detect_overrun=False
+) -> ChargeTotals:
     """What the model calls of a run have cost so far (SPEC-003.2), from the MODEL_CHARGE_EVENTS of its log.
 
     An operation with a `model.reserved` is charged per dispatch: the settlement's usage, else the reservation's
@@ -1112,6 +1114,7 @@ def model_charges(state: RunProjection, events, *, spec_id, task_id) -> ChargeTo
     # charge key -> (spec, task, usage); a dispatch's key is its event key, shared by reserved and settled
     charges: dict[str, tuple[str, str | None, Usage]] = {}
     steps: set[str] = set()
+    overrun = False
     for event in events:
         data, scope = event.data, str(event.spec_id)
         execution = str(data.get("execution_id"))
@@ -1132,8 +1135,17 @@ def model_charges(state: RunProjection, events, *, spec_id, task_id) -> ChargeTo
             usage = Reservation.model_validate(data["reservation"]).worst_case
             charges[event.key] = (scope, str(data["task_id"]), usage)
         elif event.type == "model.settled":
-            owner, task, _ = charges[event.key]  # a settlement follows its reservation
+            owner, task, held = charges[event.key]
             usage = Settlement.model_validate(data["settlement"]).usage
+            overrun |= (
+                detect_overrun
+                and held.cost_usd > 0
+                and (
+                    usage.input_tokens > held.input_tokens
+                    or usage.output_tokens > held.output_tokens
+                    or usage.cost_usd > held.cost_usd
+                )
+            )
             charges[event.key] = (owner, task, usage)
         elif (
             event.type == "model.responded" and str(event.operation_id) not in reserved
@@ -1164,4 +1176,4 @@ def model_charges(state: RunProjection, events, *, spec_id, task_id) -> ChargeTo
             cost["task_cost_usd"] += usage.cost_usd
     # Nano-dollars, so float sums of cents compare exactly against a ceiling.
     cost = {name: round(value, 9) for name, value in cost.items()}
-    return ChargeTotals(task_steps=len(steps), **totals, **cost)
+    return ChargeTotals(task_steps=len(steps), run_overrun=overrun, **totals, **cost)
