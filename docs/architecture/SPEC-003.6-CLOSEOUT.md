@@ -1,0 +1,120 @@
+# SPEC-003.6 closeout: scoped provider evaluation (G5 partial)
+
+Branch `spec/navora-003.6`, PR #39 (draft; **not merged: the owner approves the merge**). Baseline `1ac6a45`.
+Status at this commit: G5 is **partially validated under an owner-approved deferral and is NOT passed**. Live L3 is
+deferred to SPEC-005, which must pass it before any general activation. General provider activation is **disabled**.
+G6 has **not been requested**. Criteria and evidence: [SPEC-003.6 acceptance matrix](SPEC-003.6-ACCEPTANCE-MATRIX.md).
+
+## Delivered
+
+| Area | What | Main files |
+|---|---|---|
+| Evaluation admission | Persisted approval, aggregate allowance, reservations and settlements, count and completion pins, structured outputs | `src/navora/evals/activation.py`, `src/navora/ledger/store.py`, `src/navora/contracts/evaluation.py`, `src/navora/providers/structured.py` |
+| Isolated egress (macOS) | Provider-only egress probe, fixed API identity, fail-closed on other hosts | `src/navora/sandbox/provider_egress.py` (AC02) |
+| Phase 2 and G5 stages | Prompt run, count probe, stage 1 (23 counts), stage 2 (L1 and L3 workflows, one judge per workflow), gates | `src/navora/evals/phase_two.py`, `src/navora/evals/workflow_stage.py`, `src/navora/evals/baml_diagnostic.py`, `src/navora/evals/count_probe.py` |
+| Scoring | Deterministic checks, judge minima (0.80), authorized-reads rule for stage 2 (AC09 amendment) | `src/navora/evals/evaluators.py` |
+| Context alerts | Offline boundary and resume tests for the 35% and 40% alerts (AC11) | tests only; `src/navora/graph/agent.py` unchanged |
+
+## Criteria
+
+| ID | Status | Evidence |
+|---|---|---|
+| AC01 | PASS offline | Bounded manifest; offline ceiling tests (matrix) |
+| AC02 | PASS offline on macOS | Controlled endpoints; provider-only egress |
+| AC03 | PASS offline on macOS | Isolated adapter; `mock=False`; canary checks |
+| AC04 | Approved for Phase 2; grant consumed | Matrix, D2 and D3 |
+| AC05 | PASS offline | Deterministic evaluator fixtures |
+| AC06 | PASS offline | Spec and matrix approval; gate evidence by commit |
+| AC07 | PASS offline | Live path holds a lost reply (cancel only): `tests/graph/test_sb_supervision.py::test_an_evidence_write_that_fails_after_a_good_reply_fails_closed` (live hold). The non-live path retries once (SPEC-003.4 item 6) |
+| AC08 | **PASSED live at 25917f5** | Stage 1, run `e374b5ca`: 23 of 23 (20 prompt cases, 3 calibrations). Also 23 of 23 at d169958 |
+| AC09 | **PARTIAL, NOT PASSED** | 25917f5 stage 2: L1 passed every check; L3 paused (`needs_input`) and was not judged |
+| AC10 | **OPEN** | Settlements verified on ledger copies; provider reconciliation and budget review not done |
+| AC11 | **PASS offline**; live partial | Synthetic boundary and resume fixtures; live: one measured 35% crossing (37.44%) only |
+| AC12 | **BLOCKED** | Activation disabled; L3 a blocker; owner approvals not requested |
+
+## G5 runs
+
+Both 25917f5 runs ran under consumed approvals through the isolated child. Details are in the matrix section
+[G5 status at 25917f5](SPEC-003.6-ACCEPTANCE-MATRIX.md#g5-status-at-25917f5-2026-12-29).
+
+| Run | Commit | Result | Counts | Settled USD | Input / output |
+|---|---|---|---|---|---|
+| Stage 1 `e374b5ca` | 25917f5 | 23 of 23 passed | 23 | 0.047619 | 38,824 / 1,759 |
+| Stage 2 `a13175de` | 25917f5 | L1 passed; L3 PAUSED, not judged | 21 | 0.103213 | 66,603 / 7,322 |
+| Stage 1 `b5c4f82d` | d169958 | 23 of 23 passed | 23 | 0.047589 | 38,824 / 1,753 |
+| Stage 2 `66b381bb` | d169958 | L1 failed strict trajectory only; L3 not run | 5 | 0.015941 | 10,816 / 1,025 |
+
+SHA-256 of each `evidence.json` (git-ignored, under `specs/003-provider-integration/live-evaluation-candidate/`):
+
+- Stage 1, d169958 `b5c4f82d`: `927352587afaaa9a4fbeed6892015d7c4d9fe59bb8ba3e9d4abbbb319e8f1f2c`
+- Stage 1, 25917f5 `e374b5ca`: `2be7eaa02e599c2e9ae0ad54d71e4f27cd4198e02d7fc6a69b8b3ffd0806df2b`
+- Stage 2, d169958 `66b381bb`: `5f1dae89dfaa243e67f3759113dba4d4592bf590334ec2dbb2118a0e40cdc349`
+- Stage 2, 25917f5 `a13175de`: `51dca8f2a3c8ed9c77f58d64a47c65f80be90107f2d7d2d7e60bdf0c8f904210`
+
+Manifest SHA-256: stage 1 at 25917f5 `4bacf691ac81a91ef37443725d558528a5a8b0a562ba364f311e7076071c6ecc`; stage 2 at 25917f5 `d3da35b91c4cc6c2f1c915bf283a319700b7a36979ebf929eb898497050e2361`; stage 1 at d169958 `c0c05f36bb29c8059ab483073e43a0eefa19f5202845e9a6345890f3c8a86fd3`; stage 2 at d169958 `9001fc2e629cf2e1b43cc771bbd1db6cdef789301c4db3f454b05988f81bb03f`.
+
+The 25917f5 stage-2 L3 pause: the db child's Reviewer returned `needs_input` (`missing_information`) for storage files that the simulated repository does not contain. A `human.requested` followed. No live L3 run has completed.
+
+## Deferral and waiver
+
+- **Deferral (owner, 2026-12-29).** Live L3 validation is deferred to SPEC-005 (real agent workspaces, artifacts and execution). It is a **mandatory acceptance criterion before any general activation**. Recorded in the [roadmap](SPEC-002-ROADMAP.md#phase-05-real-workspaces-and-parallel-work) and the [SPEC-003 closeout](SPEC-003-CLOSEOUT.md). G5 is therefore partial, not passed.
+- **Waiver (owner, 2026-12-29).** The AC09 trajectory rule is amended for stage 2 only: agent read-only calls are judged by authority (`scoped_calls`), and controller calls still match exactly. The amendment was made after the d169958 L1 failure. The 25917f5 L1 pass is the first run under it. It is not a re-run and does not pass G5. The strict rule stays the default elsewhere.
+- No further live evaluations, implementation changes or scope expansion in this spec.
+
+## Known limitations
+
+Evidence and replay
+1. Evidence exists only on this machine, in git-ignored `specs/` (`.gitignore:1`), including this spec, the manifests, the preflight files, the ledgers and the `evidence.json` files. Only this closeout and the matrices are tracked. The hashes are above.
+2. Replay protection is machine-local. The one-time claims are files under `~/Library/Application Support/navora/consumed-grants`. The store is per user and per machine, and deleting it lets the same grant run again. Commits before `741976a` have no guard. The owner accepted this for the current scope on 2026-12-28.
+3. The stage-1 gate and the claims stop mistakes, not an operator who can edit the checkout. Such an operator could forge the manifest, evidence, ledger or claim.
+4. The five earlier runs store the grant as a wrapper. Validating it directly fails, and the matrix records the cause.
+
+Platform and CI
+5. macOS only. Seatbelt is the only isolation backend, and every other host fails closed. Linux CI skips the 14 G5 run tests that need the macOS relay fixture (`tests/graph/test_g5_stage_one_run.py`, `tests/graph/test_g5_stage_two_run.py`). The failure-recording tests run on Linux.
+6. Coverage does not reach `sandbox/child.py` or the runner child, because children do not inherit the coverage environment.
+
+Live scope
+7. Live L3 never completed. It paused at 25917f5 and was not judged. Its acceptance is the SPEC-005 criterion.
+8. The workflows are synthetic and simulated: the repository, delivery and final approval (`mock_approval`, `MockTelegram`, a mock backend). No real repository, approval or merge was exercised.
+9. One model (`claude-haiku-4-5-20251001`), one run per stage, 20 synthetic prompt cases and 3 calibrations. The quality claim is limited to these cases.
+10. The judge is calibrated on three labelled fixtures. The 0.80 floor is the approved threshold, and it is not a measure of judge accuracy.
+11. The AC09 amendment was made after a failure, and the 25917f5 L1 pass depends on it.
+12. The stage-2 workflow limit of 35 completions is kept. The largest scripted case needs 80, and the 36th claim is refused before it is sent. Raising the limit is an owner decision.
+13. Stop rules: a failed completion settles at its full $0.031 reservation. The stage-2 settled stop at $0.50 was not reached. Each call is bounded to 180 s in the adapter.
+14. D3 thresholds remain provisional in the [SPEC-003 matrix](SPEC-003-ACCEPTANCE-MATRIX.md) until the owner's activation review.
+
+Money
+15. Provider reconciliation is not done. Every settlement uses the isolated child's reported usage, not the invoice. The price table ($1 and $5 per million tokens) is the reviewed rate and must be re-checked before any activation.
+16. Reservations are 16,000 input and 3,000 output tokens per dispatch ($0.031). G5 settled $0.214362 against $2.232 reserved, about 9.6%. Budgets are not yet calibrated (AC10).
+17. A report above its reservation can overshoot a ceiling after the fact (SPEC-003.2 section 8, item 11). AC07 reports higher input usage separately.
+18. A live lost reply holds the execution, cancel only, with `model_outcome_unverified`. The non-live path retries once, as SPEC-003.4 item 6 describes. SPEC-003.4 predates the live hold, so its text covers only the non-live path.
+19. The old Anthropic API key has been replaced by a new Keychain entry. **Its revocation is not confirmed.**
+
+Context
+20. The live sample covers only the 35% crossing. The 40% alert, rearm and resume are verified with synthetic fixtures only.
+21. In the resume test the agent's `alert` hook was called six times for four dedup keys. Delivery stayed single, because `Notifier` returns early for a delivered key. The hook-level count is not asserted, and the cause was not traced further.
+
+Carried forward from sub-specs
+22. SPEC-003.2: the adapter declares its own `mock` flag (003.6 verifies `mock=False`); `count_input` has no hard timeout; without a count, the reservation uses an estimate and a margin; one live driver per execution is assumed.
+23. SPEC-003.3: a daemon worker can outlive a stopped call until its socket returns. Closing the client from another thread does not wake a blocked read on a real socket. Hard termination is SPEC-003.4 (SB05).
+24. SPEC-003.4: no Linux backend. `count_input` termination is not recorded. A `cancellation_grace_seconds` below about 2.5 s quarantines calls that the adapter still kills (default 10 s; accepted 2026-12-21, documented, not enforced). `Runtime` passes the simulated flag, so no real handler runs.
+25. SPEC-003.1: provider retention and Managed Agents behaviour were not verified.
+26. SPEC-003.R: the legacy `SQLiteStore.resolve_decision` still serves direct callers. R10 was accepted by the owner.
+27. Open phases: O-27 and O-36 (Phase 05, worktrees and parallel children), O-28 (Phase 06, real delivery). Real workspaces, artifacts and execution are what SPEC-005 needs before L3 can run live.
+
+## Outstanding owner actions before merge
+
+- [ ] Confirm revocation of the old Anthropic API key. **Not confirmed.**
+- [ ] Provider billing reconciliation (AC10). Compare with the expected cumulative workspace total of 252,722 input, 72,608 output and $0.615762 (unreconciled). **Not done.**
+- [ ] Budget review (AC10): reservations $2.232 against settlements $0.214362 across the G5 runs. Decide the margins and whether the 35-completion limit stays. **Not done.**
+- [ ] Confirm the deferral record and the SPEC-005 entry criterion.
+- [ ] Confirm that general activation stays disabled until SPEC-005 passes live L3 and G6 is requested.
+- [ ] Give explicit merge approval. **Not given.** Nothing is merged or activated.
+
+## Checks
+
+`make all` at `4707373` (code and tests; later commits change documentation only): exit 0 on macOS (about 14 minutes): black, ruff and ty clean; pytest 4,325 tests collected, none failed; coverage 95% (15,376 statements, 566 missed; 5,358 branches, 391 partial). Later commits change documentation only
+
+## Handoff
+
+SPEC-005 must include live L3 validation on real agent workspaces, artifacts and execution as a mandatory entry criterion before any general activation. Nothing in code enforces it; see the [matrix AC12 section](SPEC-003.6-ACCEPTANCE-MATRIX.md#ac12-activation-verification-2026-12-29).
