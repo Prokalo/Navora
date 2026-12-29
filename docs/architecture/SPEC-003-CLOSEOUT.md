@@ -72,7 +72,7 @@ Found in the 2026-12-29 fact-check
 - No operator idle stop in stage 2: staged-05 had a 120 s idle stop, shorter than the 180 s call bound, and it interrupted a billed call. Stage 2 has only the 180 s adapter bound and the $0.50 settled stop.
 - Unisolated HTTP 400: the 2026-12-23 structured count was refused with HTTP 400 `invalid_request_error`. The cause is unproven. The leading candidate (the root `anyOf` of bare `$ref`s) is not isolated.
 - Judge review: D3 requires the owner to review judge verdicts (spot-checks) before activation. None is recorded.
-- AC06: an independent read-only review of this spec and matrix is not recorded. The replay-guard review at `b18b124` covers code, not this spec.
+- AC06 (003.6): independent read-only review done 2026-12-29; the matrix approval is not recorded ([details](SPEC-003.6-CLOSEOUT.md#ac06-independent-review-2026-12-29)).
 
 Carried forward
 - SPEC-003.2: the adapter declares its own `mock` flag; `count_input` has no hard timeout; without a count, the reservation uses an estimate and a margin.
@@ -84,7 +84,9 @@ Carried forward
 
 ## SPEC-005 entry criterion (mandatory)
 
-**Live L3 validation on real agent workspaces, artifacts and execution, before any general activation.** Recorded in the [roadmap](SPEC-002-ROADMAP.md#phase-05-real-workspaces-and-parallel-work). No code enforces it; it is a process requirement.
+**Live L3 validation on real agent workspaces, artifacts and execution, before any general activation.** Recorded in the [roadmap](SPEC-002-ROADMAP.md#phase-05-real-workspaces-and-parallel-work). No code enforces it today; it is a process requirement.
+
+**Enforceable L3 activation gating is a mandatory prerequisite before general activation** (owner, 2026-12-29). See the [roadmap](SPEC-002-ROADMAP.md#phase-05-real-workspaces-and-parallel-work).
 
 ## Outstanding owner actions before merge
 
@@ -96,7 +98,7 @@ Carried forward
 - [ ] Decide whether to require a verified hard invoice cap before live (E9; the one-run acceptance no longer covers G5).
 - [ ] Spot-check judge verdicts before activation (D3). **None recorded.**
 - [ ] Decide whether stage 2 needs an operator idle stop, or accepts the 180 s bound alone.
-- [ ] Decide on AC06: an independent read-only review of this spec and matrix, or record the gap as accepted.
+- [ ] AC06: approve the 003.6 matrix, and accept or ask to fix the open review findings.
 - [ ] Give explicit merge approval. **Not given.**
 
 ## Checks

@@ -13,7 +13,7 @@ G6 has **not been requested**. Criteria and evidence: [SPEC-003.6 acceptance mat
 | Isolated egress (macOS) | Provider-only egress probe, fixed API identity, fail-closed on other hosts | `src/navora/sandbox/provider_egress.py` (AC02) |
 | Phase 2 and G5 stages | Prompt run, count probe, stage 1 (23 counts), stage 2 (L1 and L3 workflows, one judge per workflow), gates | `src/navora/evals/phase_two.py`, `src/navora/evals/workflow_stage.py`, `src/navora/evals/baml_diagnostic.py`, `src/navora/evals/count_probe.py` |
 | Scoring | Deterministic checks, judge minima (0.80), authorized-reads rule for stage 2 (AC09 amendment) | `src/navora/evals/evaluators.py` |
-| Context alerts | Offline boundary and resume tests for the 35% and 40% alerts (AC11) | tests only; `src/navora/graph/agent.py` unchanged |
+| Context alerts | Offline boundary and resume tests for the 35% and 40% alerts (AC11) | alert recording and rearm in `src/navora/graph/agent.py` (`39e87fb`); boundary and resume tests |
 
 ## Criteria
 
@@ -24,7 +24,7 @@ G6 has **not been requested**. Criteria and evidence: [SPEC-003.6 acceptance mat
 | AC03 | PASS offline on macOS | Isolated adapter; `mock=False`; canary checks |
 | AC04 | Approved for Phase 2; grant consumed | Matrix, D2 and D3 |
 | AC05 | PASS offline | Deterministic evaluator fixtures |
-| AC06 | OPEN | The spec header records owner approval for offline implementation. No independent read-only review of this spec or matrix is recorded; the matrix approval is not recorded. Gate evidence is identified by commit |
+| AC06 | OPEN | Spec approval for offline implementation is recorded. Independent read-only review done 2026-12-29 ([below](#ac06-independent-review-2026-12-29)). Matrix approval is not recorded. Gate evidence is identified by commit |
 | AC07 | PASS offline | Live path holds a lost reply (cancel only): `tests/graph/test_sb_supervision.py::test_an_evidence_write_that_fails_after_a_good_reply_fails_closed` (live hold). The non-live path retries once (SPEC-003.4 item 6) |
 | AC08 | **PASSED live at 25917f5** | Stage 1, run `e374b5ca`: 23 of 23 (20 prompt cases, 3 calibrations). Also 23 of 23 at d169958 |
 | AC09 | **PARTIAL, NOT PASSED** | 25917f5 stage 2: L1 passed every check; L3 paused (`needs_input`) and was not judged |
@@ -109,7 +109,6 @@ Found in the 2026-12-29 fact-check
 - No operator idle stop in stage 2: staged-05 had a 120 s idle stop, shorter than the 180 s call bound, and it interrupted a billed call. Stage 2 has only the 180 s adapter bound and the $0.50 settled stop.
 - Unisolated HTTP 400: the 2026-12-23 structured count was refused with HTTP 400 `invalid_request_error`. The cause is unproven. The leading candidate (the root `anyOf` of bare `$ref`s) is not isolated.
 - Judge review: D3 requires the owner to review judge verdicts (spot-checks) before activation. None is recorded.
-- AC06: an independent read-only review of this spec and matrix is not recorded. The replay-guard review at `b18b124` covers code, not this spec.
 
 ## Outstanding owner actions before merge
 
@@ -122,7 +121,7 @@ Found in the 2026-12-29 fact-check
 - [ ] Decide whether to require a verified hard invoice cap before live (E9; the one-run acceptance no longer covers G5).
 - [ ] Spot-check judge verdicts before activation (D3). **None recorded.**
 - [ ] Decide whether stage 2 needs an operator idle stop, or accepts the 180 s bound alone.
-- [ ] Decide on AC06: an independent read-only review of this spec and matrix, or record the gap as accepted.
+- [ ] AC06: approve the matrix, and accept or ask to fix the open review findings.
 - [ ] Give explicit merge approval. **Not given.** Nothing is merged or activated.
 
 ## Checks
@@ -131,4 +130,22 @@ Found in the 2026-12-29 fact-check
 
 ## Handoff
 
-SPEC-005 must include live L3 validation on real agent workspaces, artifacts and execution as a mandatory entry criterion before any general activation. Nothing in code enforces it; see the [matrix AC12 section](SPEC-003.6-ACCEPTANCE-MATRIX.md#ac12-activation-verification-2026-12-29).
+SPEC-005 must include live L3 validation on real agent workspaces, artifacts and execution as a mandatory entry criterion before any general activation. Nothing in code enforces it today; see the [matrix AC12 section](SPEC-003.6-ACCEPTANCE-MATRIX.md#ac12-activation-verification-2026-12-29).
+
+Enforceable L3 activation gating is a mandatory prerequisite before general activation (owner, 2026-12-29). The requirement is in the [roadmap](SPEC-002-ROADMAP.md#phase-05-real-workspaces-and-parallel-work). It is not built here.
+
+## AC06 independent review (2026-12-29)
+
+A separate Haiku 5.5 agent reviewed the spec, matrices, closeouts, roadmap and activation code at `dd0af24`, read-only. Verdict: pass with findings. It reported 540 focused tests passing; `make all` was not re-run.
+
+One merge blocker, fixed: this closeout said `src/navora/graph/agent.py` was unchanged.
+
+Addressed by the L3 gating text: activation is a constructor flag, and the SPEC-005 entry had no pass rule.
+
+Open, not merge blockers:
+
+- AC02 lists denials (shared-IP hostnames, address changes, child DNS, external proxies) that no test isolates; they rest on the default-deny profile.
+- The [SPEC-003 matrix](SPEC-003-ACCEPTANCE-MATRIX.md) "Entry to SPEC-003.6" table is the 2026-12-21 state and reads as current.
+- The 003.6 matrix keeps superseded statements (the replay guard as a merge blocker; the five runs "cannot be replayed").
+- The local spec says approval closes AC06's specification requirement, and allows continuation after interruption; the code treats an interrupted grant as consumed, which is stricter.
+- The d169958 manifests are no longer on disk; only their SHA-256 values remain.
