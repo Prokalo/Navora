@@ -119,7 +119,9 @@ def responder(relay_log: list):
         text = (
             "I will answer later."
             if fault == "invalid"
-            else json.dumps({"kind": "FINAL", "final": answer})
+            else json.dumps(
+                PENDING.get("decision") or {"kind": "FINAL", "final": answer}
+            )
         )
         return anthropic_fake.stream(text, model=body["model"], input_tokens=COUNTED)
 
